@@ -1679,7 +1679,7 @@ if [ $optCompInst == $TRUE -a "x$TAUCOMP" == "xclang" ] ; then
             exit 1
         fi
 	echo "Warning: the plugin supposed to be installed at ${TAU_PLUGIN_DIR}/${TAU_LLVM_PLUGIN} does not exist."
-        echo "Warning: Falling back to compiler-based instrumentation (-finstrument-functions) for C/C++."
+        echo "Warning: Falling back to compiler-based instrumentation ($optCompInstOption) for C/C++."
         tau_llvm_plugin_missing=yes
     else
         tau_llvm_plugin_missing=no
@@ -1697,7 +1697,15 @@ if [ $optCompInst == $TRUE -a "x$TAUCOMP" == "xclang" ] ; then
       # avoid the field-position ambiguity that breaks awk on distro prefixes.
       clang_version=`$compilerSpecified --version | grep -E "flang(-new|-classic)? version" | sed 's/.*version \([0-9][0-9]*\)\..*/\1/'`
     fi
-    if [[ "$clang_version" -ge "14" ]] ; then    
+    if [ $groupType == $group_f_F ] && [ "x$clang_version" = "x" ]; then
+        if [ $optLLVMPluginInst == $TRUE ]; then
+            echo "Error: -optLLVMPluginInst was specified but Fortran compiler ($compilerSpecified) is not an LLVM/flang compiler."
+            exit 1
+        fi
+        # Non-LLVM Fortran compiler (e.g. gfortran, ifx, ifort) in a clang configuration:
+        # skip the LLVM plugin and use TAU_FORTRAN_COMPINST_OPTION instead.
+        tau_llvm_plugin_missing=yes
+    elif [[ "$clang_version" -ge "14" ]] ; then    
        CLANG_PLUGIN_OPTION="-fpass-plugin"
     else
        CLANG_PLUGIN_OPTION="-fplugin"
@@ -2483,12 +2491,12 @@ else
          	if [ "$useCompInst" = yes ]; then
                    if [ `echo $optCompInstOption | grep finstrument-functions | wc -l ` != 0 ]; then
                        echoIfDebug "Has GNU CompInst option"
-		     if [ "x$tauSelectFile" != "x" ] && [ "x$TAUCOMP" == "xclang" ] ; then
-                        # clang has no GNU exclude list; only TAU's LLVM plugin applies function lists
-                        if [ "$tau_llvm_plugin_missing" = "yes" ] && [ "x$selectFuncListWarned" = "x" ] && \
+		     if [ "x$tauSelectFile" != "x" ] && ( [ "x$TAUCOMP" == "xclang" ] || echo "$optCompInstOption" | grep -q "finstrument-functions-after-inlining" ) ; then
+                        # LLVM/clang-based compilers have no GNU exclude list; only TAU's LLVM plugin applies function lists
+                        if ( [ "$tau_llvm_plugin_missing" = "yes" ] || [ "x$TAUCOMP" != "xclang" ] ) && [ "x$selectFuncListWarned" = "x" ] && \
                            grep -Eqs '^[[:space:]]*BEGIN_(EXCLUDE|INCLUDE)_LIST' "$tauSelectFile"; then
                           echo "Warning: function lists in the select file are not applied at compile time"
-                          echo "  with clang compiler instrumentation; use TAU_SELECT_FILE at run time instead."
+                          echo "  with LLVM/clang compiler instrumentation; use TAU_SELECT_FILE at run time instead."
                           selectFuncListWarned=yes
                         fi
 		     elif [ "x$tauSelectFile" != "x" ] ; then
@@ -2506,10 +2514,15 @@ else
                      fi
                      if [ "x$optExcludeFuncsList" != "x" ]; then
                        optExcludeFuncs="-finstrument-functions-exclude-function-list='$optExcludeFuncsList'"
-                         optCompInstOption="$optExcludeFuncs $optCompInstOption"
-                         echoIfDebug "$optCompInstOption=$optCompInstOption"
-                       fi
+                       case " $optCompInstOption " in
+                         *"-finstrument-functions-exclude-function-list="*) ;;
+                         *)
+                           optCompInstOption="$optExcludeFuncs $optCompInstOption"
+                           echoIfDebug "$optCompInstOption=$optCompInstOption"
+                           ;;
+                       esac
                      fi
+                   fi
 	
 		   if [ "x$TAUCOMP" == "xclang" ]; then
 		       apply_llvm_plugin_compinst

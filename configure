@@ -6850,7 +6850,7 @@ case ${fortran_compiler##*/} in
         then
             echo "Default Fortran compiler will be Intel efc"
             fixmakeargs="$fixmakeargs INTEL_FORTRAN"
-        elif [ $cxx_compiler = icpx -o "x$inteloneapi" = "xyes" ]
+        elif [ "$fortran_compiler" != "ifort" ] && [ $cxx_compiler = icpx -o "x$inteloneapi" = "xyes" ]
         then
             # oneAPI: prefer ifx over ifort; ifort is not part of oneAPI 2024+
             intelifx=`which ifx 2>/dev/null`
@@ -14028,6 +14028,19 @@ else
     fixmakeargs="$fixmakeargs QUICKEXITSTUB"
 fi
 /bin/rm -f tau_quick_exit_check.o tau_quick_exit_check.cpp
+
+if [ "$machine" != "default" ] ; then
+    # Clang >= 6 (Apple Clang >= 10), Intel oneAPI icx/icpx, AMD amdclang/hipcc,
+    # and Cray Clang all define __clang_major__ >= 6 and support
+    # -finstrument-functions-after-inlining.
+    _after_inline_chk='#if !defined(__clang_major__) || (defined(__apple_build_version__) ? (__clang_major__ < 10) : (__clang_major__ < 6))
+#error unsupported
+#endif'
+    if printf '%s\n' "$_after_inline_chk" | $c_compiler -x c -E - >/dev/null 2>&1 && \
+       printf '%s\n' "$_after_inline_chk" | $cxx_compiler -x c++ -E - >/dev/null 2>&1; then
+        fixmakeargs="$fixmakeargs COMPINST_AFTER_INLINING"
+    fi
+fi
 
 if [ $plugins = no ] ; then
     fixmakeargs="$fixmakeargs NOPLUGINS"
