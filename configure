@@ -13755,14 +13755,21 @@ fi
 
 
 if [ "x$fortran_compiler" = "xintel" ] ; then
-    intelifort=`which ifort 2>/dev/null`
-    if [ "y$intelifort" != "y" ] ; then
-        if [ -x $intelifort ]
-        then
-            echo "Using Intel ifort as the Fortran Compiler"
-            fixmakeargs="$fixmakeargs INTELIFORT"
-        fi
-    fi
+    # Preserve INTEL_IFX / INTEL_MPIIFX when oneAPI already selected ifx/mpiifx;
+    # otherwise INTELIFORT in Makefile.skel would overwrite TAU_F90 back to ifort.
+    case " $fixmakeargs " in
+        *" INTEL_IFX "*|*" INTEL_MPIIFX "*) ;;
+        *)
+            intelifort=`which ifort 2>/dev/null`
+            if [ "y$intelifort" != "y" ] ; then
+                if [ -x $intelifort ]
+                then
+                    echo "Using Intel ifort as the Fortran Compiler"
+                    fixmakeargs="$fixmakeargs INTELIFORT"
+                fi
+            fi
+            ;;
+    esac
 fi
 
 

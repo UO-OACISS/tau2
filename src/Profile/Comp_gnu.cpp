@@ -126,11 +126,29 @@ static void issueBfdWarningIfNecessary()
 #endif
 }
 
+static bool isIfxCallsiteThunk(char const * funcname)
+{
+  // Intel ifx with -finstrument-functions emits synthetic call-site forwarding
+  // thunks named <callee>.t<N>p[.t<M>p...] (e.g. binvcrhs_.t2768p.t2769p.t2770p).
+  for (const char *p = strstr(funcname, ".t"); p != NULL; p = strstr(p + 2, ".t")) {
+    const char *q = p + 2;
+    if (*q >= '0' && *q <= '9') {
+      while (*q >= '0' && *q <= '9') ++q;
+      if (*q == 'p' && (q[1] == '\0' || q[1] == '.')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool isExcluded(char const * funcname)
 {
   return funcname && (
       // Intel compiler static initializer
       (strcmp(funcname, "__sti__$E") == 0)
+      // Intel ifx compiler-generated call-site forwarding thunks
+      || isIfxCallsiteThunk(funcname)
       // Tau Profile wrappers
       || strstr(funcname, "Tau_Profile_Wrapper"));
 }
@@ -350,6 +368,9 @@ void __cyg_profile_func_enter(void* func, void* callsite)
 
         //Do not profile this routine, causes crashes with the intel compilers.
         node->excluded = isExcluded(node->info.funcname);
+        if (node->excluded) {
+          return;
+        }
 
 	// TBB: sometimes we get a null filename and function name. In that case
 	// exclude that routine.
