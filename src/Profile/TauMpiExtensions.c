@@ -140,6 +140,12 @@ void mpi_type_get_envelope( MPI_Fint *  datatype, MPI_Fint *  num_integers, MPI_
   return ; 
 }
 
+void mpi_type_get_envelope_f08_( MPI_Fint *  datatype, MPI_Fint *  num_integers, MPI_Fint *  num_addresses, MPI_Fint *  num_datatypes, MPI_Fint *  combiner, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_ENVELOPE( datatype, num_integers, num_addresses, num_datatypes, combiner, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_get_envelope wrapper function 
 ******************************************************/
@@ -195,6 +201,13 @@ void mpi_type_get_contents( MPI_Fint *  datatype, MPI_Fint *  max_integers, MPI_
   return ; 
 }
 
+void mpi_type_get_contents_f08_( MPI_Fint *  datatype, MPI_Fint *  max_integers, MPI_Fint *  max_addresses, MPI_Fint *  max_datatypes, MPI_Fint *  array_of_integers, MPI_Aint * array_of_addresses, MPI_Fint * array_of_datatypes, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_CONTENTS( datatype, max_integers, max_addresses, max_datatypes, array_of_integers, array_of_addresses, array_of_datatypes, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Type_get_contents wrapper function 
 ******************************************************/
@@ -244,6 +257,12 @@ void MPI_TYPE_CREATE_KEYVAL( MPI_Type_copy_attr_function * type_copy_attr_fn, MP
 ***      MPI_Type_create_keyval wrapper function 
 ******************************************************/
 void mpi_type_create_keyval( MPI_Type_copy_attr_function * type_copy_attr_fn, MPI_Type_delete_attr_function * type_delete_attr_fn, MPI_Fint *  type_keyval, MPI_Aint * extra_state, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_KEYVAL( type_copy_attr_fn, type_delete_attr_fn, type_keyval, extra_state, ierr) ; 
+  return ; 
+}
+
+void mpi_type_create_keyval_f08_( MPI_Type_copy_attr_function * type_copy_attr_fn, MPI_Type_delete_attr_function * type_delete_attr_fn, MPI_Fint *  type_keyval, MPI_Aint * extra_state, MPI_Fint * ierr)
 {
   MPI_TYPE_CREATE_KEYVAL( type_copy_attr_fn, type_delete_attr_fn, type_keyval, extra_state, ierr) ; 
   return ; 
@@ -304,6 +323,12 @@ void mpi_type_delete_attr( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Fint *
   return ; 
 }
 
+void mpi_type_delete_attr_f08_( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Fint * ierr)
+{
+  MPI_TYPE_DELETE_ATTR( type, type_keyval, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_delete_attr wrapper function 
 ******************************************************/
@@ -352,6 +377,12 @@ void MPI_TYPE_FREE_KEYVAL( MPI_Fint *  type_keyval, MPI_Fint * ierr)
 ***      MPI_Type_free_keyval wrapper function 
 ******************************************************/
 void mpi_type_free_keyval( MPI_Fint *  type_keyval, MPI_Fint * ierr)
+{
+  MPI_TYPE_FREE_KEYVAL( type_keyval, ierr) ; 
+  return ; 
+}
+
+void mpi_type_free_keyval_f08_( MPI_Fint *  type_keyval, MPI_Fint * ierr)
 {
   MPI_TYPE_FREE_KEYVAL( type_keyval, ierr) ; 
   return ; 
@@ -411,6 +442,12 @@ void mpi_type_get_attr( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Aint * at
   return ; 
 }
 
+void mpi_type_get_attr_f08_( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Aint * attribute_val, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_ATTR( type, type_keyval, attribute_val, flag, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_get_attr wrapper function 
 ******************************************************/
@@ -459,6 +496,12 @@ void MPI_TYPE_SET_ATTR( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Aint * at
 ***      MPI_Type_set_attr wrapper function 
 ******************************************************/
 void mpi_type_set_attr( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Aint * attribute_val, MPI_Fint * ierr)
+{
+  MPI_TYPE_SET_ATTR( type, type_keyval, attribute_val, ierr) ; 
+  return ; 
+}
+
+void mpi_type_set_attr_f08_( MPI_Fint *  type, MPI_Fint *  type_keyval, MPI_Aint * attribute_val, MPI_Fint * ierr)
 {
   MPI_TYPE_SET_ATTR( type, type_keyval, attribute_val, ierr) ; 
   return ; 
@@ -522,6 +565,12 @@ void mpi_type_dup( MPI_Fint *  type, MPI_Fint * newtype, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_type_dup_f08_( MPI_Fint *  type, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_DUP( type, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_dup wrapper function 
 ******************************************************/
@@ -579,6 +628,12 @@ void mpi_type_create_hindexed( MPI_Fint *  count, MPI_Fint *  array_of_blockleng
   return ; 
 }
 
+void mpi_type_create_hindexed_f08_( MPI_Fint *  count, MPI_Fint *  array_of_blocklengths, MPI_Aint * array_of_displacements, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_HINDEXED( count, array_of_blocklengths, array_of_displacements, oldtype, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_hindexed wrapper function 
 ******************************************************/
@@ -629,6 +684,12 @@ void MPI_TYPE_CREATE_HVECTOR( MPI_Fint *  count, MPI_Fint *  blocklength, MPI_Ai
 ***      MPI_Type_create_hvector wrapper function 
 ******************************************************/
 void mpi_type_create_hvector( MPI_Fint *  count, MPI_Fint *  blocklength, MPI_Aint *  stride, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_HVECTOR( count, blocklength, stride, oldtype, newtype, ierr) ; 
+  return ; 
+}
+
+void mpi_type_create_hvector_f08_( MPI_Fint *  count, MPI_Fint *  blocklength, MPI_Aint *  stride, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
 {
   MPI_TYPE_CREATE_HVECTOR( count, blocklength, stride, oldtype, newtype, ierr) ; 
   return ; 
@@ -691,6 +752,12 @@ void mpi_type_create_struct( MPI_Fint *  count, MPI_Fint *  array_of_blocklength
   return ; 
 }
 
+void mpi_type_create_struct_f08_( MPI_Fint *  count, MPI_Fint *  array_of_blocklengths, MPI_Aint * array_of_displacements, MPI_Fint * array_of_types, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_STRUCT( count, array_of_blocklengths, array_of_displacements, array_of_types, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_struct wrapper function 
 ******************************************************/
@@ -739,6 +806,12 @@ void MPI_TYPE_GET_EXTENT( MPI_Fint *  datatype, MPI_Aint * lb, MPI_Aint * extent
 ***      MPI_Type_get_extent wrapper function 
 ******************************************************/
 void mpi_type_get_extent( MPI_Fint *  datatype, MPI_Aint * lb, MPI_Aint * extent, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_EXTENT( datatype, lb, extent, ierr) ; 
+  return ; 
+}
+
+void mpi_type_get_extent_f08_( MPI_Fint *  datatype, MPI_Aint * lb, MPI_Aint * extent, MPI_Fint * ierr)
 {
   MPI_TYPE_GET_EXTENT( datatype, lb, extent, ierr) ; 
   return ; 
@@ -802,6 +875,12 @@ void mpi_type_create_f90_real( MPI_Fint *  p, MPI_Fint *  r, MPI_Fint * newtype,
   return ; 
 }
 
+void mpi_type_create_f90_real_f08_( MPI_Fint *  p, MPI_Fint *  r, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_F90_REAL( p, r, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_f90_real wrapper function 
 ******************************************************/
@@ -857,6 +936,12 @@ void mpi_type_create_f90_complex( MPI_Fint *  p, MPI_Fint *  r, MPI_Fint * newty
   return ; 
 }
 
+void mpi_type_create_f90_complex_f08_( MPI_Fint *  p, MPI_Fint *  r, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_F90_COMPLEX( p, r, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_f90_complex wrapper function 
 ******************************************************/
@@ -907,6 +992,12 @@ void MPI_TYPE_CREATE_F90_INTEGER( MPI_Fint *  r, MPI_Fint * newtype, MPI_Fint * 
 ***      MPI_Type_create_f90_integer wrapper function 
 ******************************************************/
 void mpi_type_create_f90_integer( MPI_Fint *  r, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_F90_INTEGER( r, newtype, ierr) ; 
+  return ; 
+}
+
+void mpi_type_create_f90_integer_f08_( MPI_Fint *  r, MPI_Fint * newtype, MPI_Fint * ierr)
 {
   MPI_TYPE_CREATE_F90_INTEGER( r, newtype, ierr) ; 
   return ; 
@@ -971,6 +1062,12 @@ void mpi_type_match_size( MPI_Fint *  typeclass, MPI_Fint *  size, MPI_Fint * ty
   return ; 
 }
 
+void mpi_type_match_size_f08_( MPI_Fint *  typeclass, MPI_Fint *  size, MPI_Fint * type, MPI_Fint * ierr)
+{
+  MPI_TYPE_MATCH_SIZE( typeclass, size, type, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_match_size wrapper function 
 ******************************************************/
@@ -1015,6 +1112,12 @@ int MPI_Alltoallw( TAU_MPICH3_CONST void * sendbuf, TAU_MPICH3_CONST int * sendc
 ***      MPI_Alltoallw wrapper function 
 ******************************************************/
 void mpi_alltoallw( MPI_Aint * sendbuf, MPI_Fint *  sendcounts, MPI_Fint *  sdispls, MPI_Fint * sendtypes, MPI_Aint * recvbuf, MPI_Fint *  recvcounts, MPI_Fint *  rdispls, MPI_Fint * recvtypes, MPI_Fint *  comm, MPI_Fint * ierr)
+{
+  MPI_ALLTOALLW( sendbuf, sendcounts, sdispls, sendtypes, recvbuf, recvcounts, rdispls, recvtypes, comm, ierr) ; 
+  return ; 
+}
+
+void mpi_alltoallw_f08_( MPI_Aint * sendbuf, MPI_Fint *  sendcounts, MPI_Fint *  sdispls, MPI_Fint * sendtypes, MPI_Aint * recvbuf, MPI_Fint *  recvcounts, MPI_Fint *  rdispls, MPI_Fint * recvtypes, MPI_Fint *  comm, MPI_Fint * ierr)
 {
   MPI_ALLTOALLW( sendbuf, sendcounts, sdispls, sendtypes, recvbuf, recvcounts, rdispls, recvtypes, comm, ierr) ; 
   return ; 
@@ -1095,6 +1198,13 @@ void mpi_comm_create_errhandler( TAU_MPI_COMM_ERRHANDLER_FUNCTION * function, MP
   return ; 
 }
 
+void mpi_comm_create_errhandler_f08_( TAU_MPI_COMM_ERRHANDLER_FUNCTION * function, MPI_Errhandler * errhandler, MPI_Fint * ierr)
+{
+  MPI_COMM_CREATE_ERRHANDLER( function, errhandler, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Comm_create_errhandler wrapper function 
 ******************************************************/
@@ -1152,6 +1262,13 @@ void mpi_comm_get_errhandler( MPI_Fint *  comm, MPI_Fint * errhandler, MPI_Fint 
   return ; 
 }
 
+void mpi_comm_get_errhandler_f08_( MPI_Fint *  comm, MPI_Fint * errhandler, MPI_Fint * ierr)
+{
+  MPI_COMM_GET_ERRHANDLER( comm, errhandler, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Comm_get_errhandler wrapper function 
 ******************************************************/
@@ -1204,6 +1321,13 @@ void mpi_comm_set_errhandler( MPI_Fint *  comm, MPI_Fint *  errhandler, MPI_Fint
   MPI_COMM_SET_ERRHANDLER( comm, errhandler, ierr) ; 
   return ; 
 }
+
+void mpi_comm_set_errhandler_f08_( MPI_Fint *  comm, MPI_Fint *  errhandler, MPI_Fint * ierr)
+{
+  MPI_COMM_SET_ERRHANDLER( comm, errhandler, ierr) ; 
+  return ; 
+}
+
 
 /******************************************************
 ***      MPI_Comm_set_errhandler wrapper function 
@@ -1261,6 +1385,13 @@ void mpi_comm_create_keyval( MPI_Comm_copy_attr_function * comm_copy_attr_fn, MP
   return ; 
 }
 
+void mpi_comm_create_keyval_f08_( MPI_Comm_copy_attr_function * comm_copy_attr_fn, MPI_Comm_delete_attr_function * comm_delete_attr_fn, MPI_Fint *  comm_keyval, MPI_Aint * extra_state, MPI_Fint * ierr)
+{
+  MPI_COMM_CREATE_KEYVAL( comm_copy_attr_fn, comm_delete_attr_fn, comm_keyval, extra_state, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Comm_create_keyval wrapper function 
 ******************************************************/
@@ -1311,6 +1442,12 @@ void MPI_COMM_DELETE_ATTR( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Fint *
 ***      MPI_Comm_delete_attr wrapper function 
 ******************************************************/
 void mpi_comm_delete_attr( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Fint * ierr)
+{
+  MPI_COMM_DELETE_ATTR( comm, comm_keyval, ierr) ; 
+  return ; 
+}
+
+void mpi_comm_delete_attr_f08_( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Fint * ierr)
 {
   MPI_COMM_DELETE_ATTR( comm, comm_keyval, ierr) ; 
   return ; 
@@ -1369,6 +1506,12 @@ void mpi_comm_free_keyval( MPI_Fint *  comm_keyval, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_comm_free_keyval_f08_( MPI_Fint *  comm_keyval, MPI_Fint * ierr)
+{
+  MPI_COMM_FREE_KEYVAL( comm_keyval, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Comm_free_keyval wrapper function 
 ******************************************************/
@@ -1417,6 +1560,12 @@ void MPI_COMM_GET_ATTR( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Aint * at
 ***      MPI_Comm_get_attr wrapper function 
 ******************************************************/
 void mpi_comm_get_attr( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Aint * attribute_val, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_COMM_GET_ATTR( comm, comm_keyval, attribute_val, flag, ierr) ; 
+  return ; 
+}
+
+void mpi_comm_get_attr_f08_( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Aint * attribute_val, MPI_Fint *  flag, MPI_Fint * ierr)
 {
   MPI_COMM_GET_ATTR( comm, comm_keyval, attribute_val, flag, ierr) ; 
   return ; 
@@ -1475,6 +1624,12 @@ void mpi_comm_set_attr( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Aint * at
   return ; 
 }
 
+void mpi_comm_set_attr_f08_( MPI_Fint *  comm, MPI_Fint *  comm_keyval, MPI_Aint * attribute_val, MPI_Fint * ierr)
+{
+  MPI_COMM_SET_ATTR( comm, comm_keyval, attribute_val, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Comm_set_attr wrapper function 
 ******************************************************/
@@ -1523,6 +1678,12 @@ void MPI_GET_VERSION( MPI_Fint *  version, MPI_Fint *  subversion, MPI_Fint * ie
 ***      MPI_Get_version wrapper function 
 ******************************************************/
 void mpi_get_version( MPI_Fint *  version, MPI_Fint *  subversion, MPI_Fint * ierr)
+{
+  MPI_GET_VERSION( version, subversion, ierr) ; 
+  return ; 
+}
+
+void mpi_get_version_f08_( MPI_Fint *  version, MPI_Fint *  subversion, MPI_Fint * ierr)
 {
   MPI_GET_VERSION( version, subversion, ierr) ; 
   return ; 
@@ -1585,6 +1746,12 @@ void mpi_win_create( MPI_Aint * base, MPI_Aint *  size, MPI_Fint *  disp_unit, M
   return ; 
 }
 
+void mpi_win_create_f08_( MPI_Aint * base, MPI_Aint *  size, MPI_Fint *  disp_unit, MPI_Fint *  info, MPI_Fint *  comm, MPI_Fint * win, MPI_Fint * ierr)
+{
+  MPI_WIN_CREATE( base, size, disp_unit, info, comm, win, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_create wrapper function 
 ******************************************************/
@@ -1637,6 +1804,12 @@ void MPI_WIN_FREE( MPI_Win * win, MPI_Fint * ierr)
 ***      MPI_Win_free wrapper function 
 ******************************************************/
 void mpi_win_free( MPI_Win * win, MPI_Fint * ierr)
+{
+  MPI_WIN_FREE( win, ierr) ; 
+  return ; 
+}
+
+void mpi_win_free_f08_( MPI_Win * win, MPI_Fint * ierr)
 {
   MPI_WIN_FREE( win, ierr) ; 
   return ; 
@@ -1699,6 +1872,12 @@ void mpi_win_get_group( MPI_Fint *  win, MPI_Fint * group, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_win_get_group_f08_( MPI_Fint *  win, MPI_Fint * group, MPI_Fint * ierr)
+{
+  MPI_WIN_GET_GROUP( win, group, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_get_group wrapper function 
 ******************************************************/
@@ -1747,6 +1926,12 @@ void MPI_PUT( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  orig
 ***      MPI_Put wrapper function 
 ******************************************************/
 void mpi_put( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  origin_datatype, MPI_Fint *  target_rank, MPI_Aint *  target_disp, MPI_Fint *  target_count, MPI_Fint *  target_datatype, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_PUT( origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win, ierr) ; 
+  return ; 
+}
+
+void mpi_put_f08_( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  origin_datatype, MPI_Fint *  target_rank, MPI_Aint *  target_disp, MPI_Fint *  target_count, MPI_Fint *  target_datatype, MPI_Fint *  win, MPI_Fint * ierr)
 {
   MPI_PUT( origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win, ierr) ; 
   return ; 
@@ -1805,6 +1990,12 @@ void mpi_get( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  orig
   return ; 
 }
 
+void mpi_get_f08_( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  origin_datatype, MPI_Fint *  target_rank, MPI_Aint *  target_disp, MPI_Fint *  target_count, MPI_Fint *  target_datatype, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_GET( origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Get wrapper function 
 ******************************************************/
@@ -1853,6 +2044,12 @@ void MPI_ACCUMULATE( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint 
 ***      MPI_Accumulate wrapper function 
 ******************************************************/
 void mpi_accumulate( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  origin_datatype, MPI_Fint *  target_rank, MPI_Aint *  target_disp, MPI_Fint *  target_count, MPI_Fint *  target_datatype, MPI_Fint *  op, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_ACCUMULATE( origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, op, win, ierr) ; 
+  return ; 
+}
+
+void mpi_accumulate_f08_( MPI_Aint * origin_addr, MPI_Fint *  origin_count, MPI_Fint *  origin_datatype, MPI_Fint *  target_rank, MPI_Aint *  target_disp, MPI_Fint *  target_count, MPI_Fint *  target_datatype, MPI_Fint *  op, MPI_Fint *  win, MPI_Fint * ierr)
 {
   MPI_ACCUMULATE( origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, op, win, ierr) ; 
   return ; 
@@ -1911,6 +2108,12 @@ void mpi_win_fence( MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_win_fence_f08_( MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_FENCE( assert, win, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_fence wrapper function 
 ******************************************************/
@@ -1964,6 +2167,13 @@ void mpi_win_start( MPI_Fint *  group, MPI_Fint *  assert, MPI_Fint *  win, MPI_
   return ; 
 }
 
+void mpi_win_start_f08_( MPI_Fint *  group, MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_START( group, assert, win, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Win_start wrapper function 
 ******************************************************/
@@ -2013,6 +2223,12 @@ void MPI_WIN_COMPLETE( MPI_Fint *  win, MPI_Fint * ierr)
 ***      MPI_Win_complete wrapper function 
 ******************************************************/
 void mpi_win_complete( MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_COMPLETE( win, ierr) ; 
+  return ; 
+}
+
+void mpi_win_complete_f08_( MPI_Fint *  win, MPI_Fint * ierr)
 {
   MPI_WIN_COMPLETE( win, ierr) ; 
   return ; 
@@ -2071,6 +2287,12 @@ void mpi_win_post( MPI_Fint *  group, MPI_Fint *  assert, MPI_Fint *  win, MPI_F
   return ; 
 }
 
+void mpi_win_post_f08_( MPI_Fint *  group, MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_POST( group, assert, win, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_post wrapper function 
 ******************************************************/
@@ -2119,6 +2341,12 @@ void MPI_WIN_WAIT( MPI_Fint *  win, MPI_Fint * ierr)
 ***      MPI_Win_wait wrapper function 
 ******************************************************/
 void mpi_win_wait( MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_WAIT( win, ierr) ; 
+  return ; 
+}
+
+void mpi_win_wait_f08_( MPI_Fint *  win, MPI_Fint * ierr)
 {
   MPI_WIN_WAIT( win, ierr) ; 
   return ; 
@@ -2177,6 +2405,12 @@ void mpi_win_test( MPI_Fint *  win, MPI_Fint *  flag, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_win_test_f08_( MPI_Fint *  win, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_WIN_TEST( win, flag, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_test wrapper function 
 ******************************************************/
@@ -2225,6 +2459,12 @@ void MPI_WIN_LOCK( MPI_Fint *  lock_type, MPI_Fint *  rank, MPI_Fint *  assert, 
 ***      MPI_Win_lock wrapper function 
 ******************************************************/
 void mpi_win_lock( MPI_Fint *  lock_type, MPI_Fint *  rank, MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_LOCK( lock_type, rank, assert, win, ierr) ; 
+  return ; 
+}
+
+void mpi_win_lock_f08_( MPI_Fint *  lock_type, MPI_Fint *  rank, MPI_Fint *  assert, MPI_Fint *  win, MPI_Fint * ierr)
 {
   MPI_WIN_LOCK( lock_type, rank, assert, win, ierr) ; 
   return ; 
@@ -2283,6 +2523,12 @@ void mpi_win_unlock( MPI_Fint *  rank, MPI_Fint *  win, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_win_unlock_f08_( MPI_Fint *  rank, MPI_Fint *  win, MPI_Fint * ierr)
+{
+  MPI_WIN_UNLOCK( rank, win, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_unlock wrapper function 
 ******************************************************/
@@ -2331,6 +2577,12 @@ void MPI_WIN_GET_ATTR( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Aint * attri
 ***      MPI_Win_get_attr wrapper function 
 ******************************************************/
 void mpi_win_get_attr( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Aint * attribute_val, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_WIN_GET_ATTR( win, win_keyval, attribute_val, flag, ierr) ; 
+  return ; 
+}
+
+void mpi_win_get_attr_f08_( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Aint * attribute_val, MPI_Fint *  flag, MPI_Fint * ierr)
 {
   MPI_WIN_GET_ATTR( win, win_keyval, attribute_val, flag, ierr) ; 
   return ; 
@@ -2389,6 +2641,12 @@ void mpi_win_set_attr( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Aint * attri
   return ; 
 }
 
+void mpi_win_set_attr_f08_( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Aint * attribute_val, MPI_Fint * ierr)
+{
+  MPI_WIN_SET_ATTR( win, win_keyval, attribute_val, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_set_attr wrapper function 
 ******************************************************/
@@ -2439,6 +2697,12 @@ void MPI_WIN_CREATE_KEYVAL( MPI_Win_copy_attr_function * win_copy_attr_fn, MPI_W
 ***      MPI_Win_create_keyval wrapper function 
 ******************************************************/
 void mpi_win_create_keyval( MPI_Win_copy_attr_function * win_copy_attr_fn, MPI_Win_delete_attr_function * win_delete_attr_fn, MPI_Fint *  win_keyval, MPI_Aint * extra_state, MPI_Fint * ierr)
+{
+  MPI_WIN_CREATE_KEYVAL( win_copy_attr_fn, win_delete_attr_fn, win_keyval, extra_state, ierr) ; 
+  return ; 
+}
+
+void mpi_win_create_keyval_f08_( MPI_Win_copy_attr_function * win_copy_attr_fn, MPI_Win_delete_attr_function * win_delete_attr_fn, MPI_Fint *  win_keyval, MPI_Aint * extra_state, MPI_Fint * ierr)
 {
   MPI_WIN_CREATE_KEYVAL( win_copy_attr_fn, win_delete_attr_fn, win_keyval, extra_state, ierr) ; 
   return ; 
@@ -2501,6 +2765,12 @@ void mpi_win_delete_attr( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Fint * ie
   return ; 
 }
 
+void mpi_win_delete_attr_f08_( MPI_Fint *  win, MPI_Fint *  win_keyval, MPI_Fint * ierr)
+{
+  MPI_WIN_DELETE_ATTR( win, win_keyval, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_delete_attr wrapper function 
 ******************************************************/
@@ -2549,6 +2819,12 @@ void MPI_WIN_FREE_KEYVAL( MPI_Fint *  win_keyval, MPI_Fint * ierr)
 ***      MPI_Win_free_keyval wrapper function 
 ******************************************************/
 void mpi_win_free_keyval( MPI_Fint *  win_keyval, MPI_Fint * ierr)
+{
+  MPI_WIN_FREE_KEYVAL( win_keyval, ierr) ; 
+  return ; 
+}
+
+void mpi_win_free_keyval_f08_( MPI_Fint *  win_keyval, MPI_Fint * ierr)
 {
   MPI_WIN_FREE_KEYVAL( win_keyval, ierr) ; 
   return ; 
@@ -2611,6 +2887,13 @@ void mpi_win_create_errhandler( TAU_MPI_WIN_ERRHANDLER_FUNCTION * function, MPI_
   return ; 
 }
 
+void mpi_win_create_errhandler_f08_( TAU_MPI_WIN_ERRHANDLER_FUNCTION * function, MPI_Errhandler * errhandler, MPI_Fint * ierr)
+{
+  MPI_WIN_CREATE_ERRHANDLER( function, errhandler, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Win_create_errhandler wrapper function 
 ******************************************************/
@@ -2659,6 +2942,12 @@ void MPI_WIN_SET_ERRHANDLER( MPI_Fint *  win, MPI_Fint *  err, MPI_Fint * ierr)
 ***      MPI_Win_set_errhandler wrapper function 
 ******************************************************/
 void mpi_win_set_errhandler( MPI_Fint *  win, MPI_Fint *  err, MPI_Fint * ierr)
+{
+  MPI_WIN_SET_ERRHANDLER( win, err, ierr) ; 
+  return ; 
+}
+
+void mpi_win_set_errhandler_f08_( MPI_Fint *  win, MPI_Fint *  err, MPI_Fint * ierr)
 {
   MPI_WIN_SET_ERRHANDLER( win, err, ierr) ; 
   return ; 
@@ -2722,6 +3011,13 @@ void mpi_win_get_errhandler( MPI_Fint *  win, MPI_Errhandler * errhandler, MPI_F
   return ; 
 }
 
+void mpi_win_get_errhandler_f08_( MPI_Fint *  win, MPI_Errhandler * errhandler, MPI_Fint * ierr)
+{
+  MPI_WIN_GET_ERRHANDLER( win, errhandler, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Win_get_errhandler wrapper function 
 ******************************************************/
@@ -2772,6 +3068,12 @@ void MPI_ALLOC_MEM( MPI_Aint *  size, MPI_Fint *  info, MPI_Aint * baseptr, MPI_
 ***      MPI_Alloc_mem wrapper function 
 ******************************************************/
 void mpi_alloc_mem( MPI_Aint *  size, MPI_Fint *  info, MPI_Aint * baseptr, MPI_Fint * ierr)
+{
+  MPI_ALLOC_MEM( size, info, baseptr, ierr) ; 
+  return ; 
+}
+
+void mpi_alloc_mem_f08_( MPI_Aint *  size, MPI_Fint *  info, MPI_Aint * baseptr, MPI_Fint * ierr)
 {
   MPI_ALLOC_MEM( size, info, baseptr, ierr) ; 
   return ; 
@@ -2829,6 +3131,13 @@ void mpi_free_mem( MPI_Aint * base, MPI_Fint * ierr)
   MPI_FREE_MEM( base, ierr) ; 
   return ; 
 }
+
+void mpi_free_mem_f08_( MPI_Aint * base, MPI_Fint * ierr)
+{
+  MPI_FREE_MEM( base, ierr) ; 
+  return ; 
+}
+
 
 /******************************************************
 ***      MPI_Free_mem wrapper function 
@@ -2894,6 +3203,12 @@ void mpi_file_open( MPI_Fint *  comm, char * filename, MPI_Fint *  amode, MPI_Fi
   return ; 
 }
 
+void mpi_file_open_f08_( MPI_Fint *  comm, char * filename, MPI_Fint *  amode, MPI_Fint *  info, MPI_Fint * fh, MPI_Fint * ierr, int filename_len)
+{
+  MPI_FILE_OPEN( comm, filename, amode, info, fh, ierr, filename_len) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_open wrapper function 
 ******************************************************/
@@ -2947,6 +3262,12 @@ void MPI_FILE_CLOSE( MPI_Fint * fh, MPI_Fint * ierr)
 ***      MPI_File_close wrapper function 
 ******************************************************/
 void mpi_file_close( MPI_Fint * fh, MPI_Fint * ierr)
+{
+  MPI_FILE_CLOSE( fh, ierr) ; 
+  return ; 
+}
+
+void mpi_file_close_f08_( MPI_Fint * fh, MPI_Fint * ierr)
 {
   MPI_FILE_CLOSE( fh, ierr) ; 
   return ; 
@@ -3009,6 +3330,12 @@ void mpi_file_delete( char * filename, MPI_Fint *  info, MPI_Fint * ierr, int fi
   return ; 
 }
 
+void mpi_file_delete_f08_( char * filename, MPI_Fint *  info, MPI_Fint * ierr, int filename_length)
+{
+  MPI_FILE_DELETE( filename, info, ierr, filename_length) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_delete wrapper function 
 ******************************************************/
@@ -3062,6 +3389,13 @@ void mpi_file_set_size( MPI_Fint *  fh, MPI_Offset *  size, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_file_set_size_f08_( MPI_Fint *  fh, MPI_Offset *  size, MPI_Fint * ierr)
+{
+  MPI_FILE_SET_SIZE( fh, size, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_set_size wrapper function 
 ******************************************************/
@@ -3111,6 +3445,12 @@ void MPI_FILE_GET_SIZE( MPI_Fint *  fh, MPI_Offset * size, MPI_Fint * ierr)
 ***      MPI_File_get_size wrapper function 
 ******************************************************/
 void mpi_file_get_size( MPI_Fint *  fh, MPI_Offset * size, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_SIZE( fh, size, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_size_f08_( MPI_Fint *  fh, MPI_Offset * size, MPI_Fint * ierr)
 {
   MPI_FILE_GET_SIZE( fh, size, ierr) ; 
   return ; 
@@ -3174,6 +3514,12 @@ void mpi_file_get_group( MPI_Fint *  fh, MPI_Fint * group, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_file_get_group_f08_( MPI_Fint *  fh, MPI_Fint * group, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_GROUP( fh, group, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_get_group wrapper function 
 ******************************************************/
@@ -3227,6 +3573,13 @@ void mpi_file_get_amode( MPI_Fint *  fh, MPI_Fint *  amode, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_file_get_amode_f08_( MPI_Fint *  fh, MPI_Fint *  amode, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_AMODE( fh, amode, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_get_amode wrapper function 
 ******************************************************/
@@ -3275,6 +3628,12 @@ void MPI_FILE_SET_INFO( MPI_Fint *  fh, MPI_Fint *  info, MPI_Fint * ierr)
 ***      MPI_File_set_info wrapper function 
 ******************************************************/
 void mpi_file_set_info( MPI_Fint *  fh, MPI_Fint *  info, MPI_Fint * ierr)
+{
+  MPI_FILE_SET_INFO( fh, info, ierr) ; 
+  return ; 
+}
+
+void mpi_file_set_info_f08_( MPI_Fint *  fh, MPI_Fint *  info, MPI_Fint * ierr)
 {
   MPI_FILE_SET_INFO( fh, info, ierr) ; 
   return ; 
@@ -3334,6 +3693,12 @@ void MPI_FILE_GET_INFO( MPI_Fint *  fh, MPI_Fint * info_used, MPI_Fint * ierr)
 ***      MPI_File_get_info wrapper function 
 ******************************************************/
 void mpi_file_get_info( MPI_Fint *  fh, MPI_Fint * info_used, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_INFO( fh, info_used, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_info_f08_( MPI_Fint *  fh, MPI_Fint * info_used, MPI_Fint * ierr)
 {
   MPI_FILE_GET_INFO( fh, info_used, ierr) ; 
   return ; 
@@ -3403,6 +3768,12 @@ void mpi_file_set_view( MPI_Fint *  fh, MPI_Offset *  disp, MPI_Fint *  etype, M
   return ; 
 }
 
+void mpi_file_set_view_f08_( MPI_Fint *  fh, MPI_Offset *  disp, MPI_Fint *  etype, MPI_Fint *  filetype, char * datarep, MPI_Fint *  info, MPI_Fint * ierr)
+{
+  MPI_FILE_SET_VIEW( fh, disp, etype, filetype, datarep, info, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_set_view wrapper function 
 ******************************************************/
@@ -3459,6 +3830,12 @@ void MPI_FILE_GET_VIEW( MPI_Fint *  fh, MPI_Offset * disp, MPI_Fint * etype, MPI
 ***      MPI_File_get_view wrapper function 
 ******************************************************/
 void mpi_file_get_view( MPI_Fint *  fh, MPI_Offset * disp, MPI_Fint * etype, MPI_Fint * filetype, char * datarep, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_VIEW( fh, disp, etype, filetype, datarep, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_view_f08_( MPI_Fint *  fh, MPI_Offset * disp, MPI_Fint * etype, MPI_Fint * filetype, char * datarep, MPI_Fint * ierr)
 {
   MPI_FILE_GET_VIEW( fh, disp, etype, filetype, datarep, ierr) ; 
   return ; 
@@ -3530,6 +3907,12 @@ void mpi_file_read_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI
   return ; 
 }
 
+void mpi_file_read_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_AT( fh, offset, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read_at wrapper function 
 ******************************************************/
@@ -3591,6 +3974,12 @@ void MPI_FILE_READ_AT_ALL( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf,
 ***      MPI_File_read_at_all wrapper function 
 ******************************************************/
 void mpi_file_read_at_all( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_AT_ALL( fh, offset, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
+void mpi_file_read_at_all_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
 {
   MPI_FILE_READ_AT_ALL( fh, offset, buf, count, datatype, status, ierr) ; 
   return ; 
@@ -3661,6 +4050,12 @@ void mpi_file_write_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MP
   return ; 
 }
 
+void mpi_file_write_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_AT( fh, offset, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_write_at wrapper function 
 ******************************************************/
@@ -3725,6 +4120,12 @@ void mpi_file_write_at_all( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf
   return ; 
 }
 
+void mpi_file_write_at_all_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_AT_ALL( fh, offset, buf, count, datatype, status, ierr) ; 
+  return ; 
+}s
+
 /******************************************************
 ***      MPI_File_write_at_all wrapper function 
 ******************************************************/
@@ -3786,6 +4187,12 @@ void mpi_file_iread_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MP
   return ; 
 }
 
+void mpi_file_iread_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD_AT( fh, offset, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iread_at wrapper function 
 ******************************************************/
@@ -3841,6 +4248,12 @@ void MPI_FILE_IWRITE_AT( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, M
 ***      MPI_File_iwrite_at wrapper function 
 ******************************************************/
 void mpi_file_iwrite_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE_AT( fh, offset, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+void mpi_file_iwrite_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
 {
   MPI_FILE_IWRITE_AT( fh, offset, buf, count, datatype, request, ierr) ; 
   return ; 
@@ -3907,6 +4320,13 @@ void mpi_file_iread_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MP
   return ; 
 }
 
+void mpi_file_iread_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD_AT( fh, offset, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_iread_at wrapper function 
 ******************************************************/
@@ -3967,6 +4387,12 @@ void mpi_file_iwrite_at( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, M
   return ; 
 }
 
+void mpi_file_iwrite_at_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE_AT( fh, offset, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iwrite_at wrapper function 
 ******************************************************/
@@ -4021,6 +4447,12 @@ void mpi_file_get_atomicity( MPI_Fint *  fh, MPI_Fint *  flag, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_file_get_atomicity_f08_( MPI_Fint *  fh, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_ATOMICITY( fh, flag, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_get_atomicity wrapper function 
 ******************************************************/
@@ -4069,6 +4501,12 @@ void MPI_FILE_SYNC( MPI_Fint *  fh, MPI_Fint * ierr)
 ***      MPI_File_sync wrapper function 
 ******************************************************/
 void mpi_file_sync( MPI_Fint *  fh, MPI_Fint * ierr)
+{
+  MPI_FILE_SYNC( fh, ierr) ; 
+  return ; 
+}
+
+void mpi_file_sync_f08_( MPI_Fint *  fh, MPI_Fint * ierr)
 {
   MPI_FILE_SYNC( fh, ierr) ; 
   return ; 
@@ -4133,6 +4571,13 @@ void mpi_type_create_subarray( MPI_Fint *  ndims, MPI_Fint *  array_of_sizes, MP
   return ; 
 }
 
+void mpi_type_create_subarray_f08_( MPI_Fint *  ndims, MPI_Fint *  array_of_sizes, MPI_Fint *  array_of_subsizes, MPI_Fint *  array_of_starts, MPI_Fint *  order, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_SUBARRAY( ndims, array_of_sizes, array_of_subsizes, array_of_starts, order, oldtype, newtype, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Type_create_subarray wrapper function 
 ******************************************************/
@@ -4183,6 +4628,12 @@ void MPI_TYPE_CREATE_DARRAY( MPI_Fint *  size, MPI_Fint *  rank, MPI_Fint *  ndi
 ***      MPI_Type_create_darray wrapper function 
 ******************************************************/
 void mpi_type_create_darray( MPI_Fint *  size, MPI_Fint *  rank, MPI_Fint *  ndims, MPI_Fint *  array_of_gsizes, MPI_Fint *  array_of_distribs, MPI_Fint *  array_of_dargs, MPI_Fint *  array_of_psizes, MPI_Fint *  order, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_DARRAY( size, rank, ndims, array_of_gsizes, array_of_distribs, array_of_dargs, array_of_psizes, order, oldtype, newtype, ierr) ; 
+  return ; 
+}
+
+void mpi_type_create_darray_f08_( MPI_Fint *  size, MPI_Fint *  rank, MPI_Fint *  ndims, MPI_Fint *  array_of_gsizes, MPI_Fint *  array_of_distribs, MPI_Fint *  array_of_dargs, MPI_Fint *  array_of_psizes, MPI_Fint *  order, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
 {
   MPI_TYPE_CREATE_DARRAY( size, rank, ndims, array_of_gsizes, array_of_distribs, array_of_dargs, array_of_psizes, order, oldtype, newtype, ierr) ; 
   return ; 
@@ -4245,6 +4696,12 @@ void mpi_file_create_errhandler( TAU_MPI_FILE_ERRHANDLER_FUNCTION * function, MP
   return ; 
 }
 
+void mpi_file_create_errhandler_f08_( TAU_MPI_FILE_ERRHANDLER_FUNCTION * function, MPI_Fint * errhandler, MPI_Fint * ierr)
+{
+  MPI_FILE_CREATE_ERRHANDLER( function, errhandler, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_create_errhandler wrapper function 
 ******************************************************/
@@ -4293,6 +4750,12 @@ void MPI_FILE_SET_ERRHANDLER( MPI_Fint *  fh, MPI_Fint *  errhandler, MPI_Fint *
 ***      MPI_File_set_errhandler wrapper function 
 ******************************************************/
 void mpi_file_set_errhandler( MPI_Fint *  fh, MPI_Fint *  errhandler, MPI_Fint * ierr)
+{
+  MPI_FILE_SET_ERRHANDLER( fh, errhandler, ierr) ; 
+  return ; 
+}
+
+void mpi_file_set_errhandler_f08_( MPI_Fint *  fh, MPI_Fint *  errhandler, MPI_Fint * ierr)
 {
   MPI_FILE_SET_ERRHANDLER( fh, errhandler, ierr) ; 
   return ; 
@@ -4351,6 +4814,12 @@ void MPI_FILE_GET_ERRHANDLER( MPI_Fint *  fh, MPI_Fint * errhandler, MPI_Fint * 
 ***      MPI_File_get_errhandler wrapper function 
 ******************************************************/
 void mpi_file_get_errhandler( MPI_Fint *  fh, MPI_Fint * errhandler, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_ERRHANDLER( fh, errhandler, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_errhandler_f08_( MPI_Fint *  fh, MPI_Fint * errhandler, MPI_Fint * ierr)
 {
   MPI_FILE_GET_ERRHANDLER( fh, errhandler, ierr) ; 
   return ; 
@@ -4415,6 +4884,12 @@ void mpi_file_get_byte_offset( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Offset 
   return ; 
 }
 
+void mpi_file_get_byte_offset_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Offset * disp, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_BYTE_OFFSET( fh, offset, disp, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_get_byte_offset wrapper function 
 ******************************************************/
@@ -4468,6 +4943,12 @@ void MPI_FILE_GET_POSITION( MPI_Fint *  fh, MPI_Offset * offset, MPI_Fint * ierr
 ***      MPI_File_get_position wrapper function 
 ******************************************************/
 void mpi_file_get_position( MPI_Fint *  fh, MPI_Offset * offset, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_POSITION( fh, offset, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_position_f08_( MPI_Fint *  fh, MPI_Offset * offset, MPI_Fint * ierr)
 {
   MPI_FILE_GET_POSITION( fh, offset, ierr) ; 
   return ; 
@@ -4529,6 +5010,12 @@ void mpi_file_get_position_shared( MPI_Fint *  fh, MPI_Offset * offset, MPI_Fint
   return ; 
 }
 
+void mpi_file_get_position_shared_f08_( MPI_Fint *  fh, MPI_Offset * offset, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_POSITION_SHARED( fh, offset, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_get_position_shared wrapper function 
 ******************************************************/
@@ -4577,6 +5064,12 @@ void MPI_FILE_GET_TYPE_EXTENT( MPI_Fint *  fh, MPI_Fint *  datatype, MPI_Aint * 
 ***      MPI_File_get_type_extent wrapper function 
 ******************************************************/
 void mpi_file_get_type_extent( MPI_Fint *  fh, MPI_Fint *  datatype, MPI_Aint * extent, MPI_Fint * ierr)
+{
+  MPI_FILE_GET_TYPE_EXTENT( fh, datatype, extent, ierr) ; 
+  return ; 
+}
+
+void mpi_file_get_type_extent_f08_( MPI_Fint *  fh, MPI_Fint *  datatype, MPI_Aint * extent, MPI_Fint * ierr)
 {
   MPI_FILE_GET_TYPE_EXTENT( fh, datatype, extent, ierr) ; 
   return ; 
@@ -4644,6 +5137,12 @@ void mpi_file_iread( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint
   return ; 
 }
 
+void mpi_file_iread_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iread wrapper function 
 ******************************************************/
@@ -4700,6 +5199,12 @@ void MPI_FILE_IREAD_SHARED( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, M
 ***      MPI_File_iread_shared wrapper function 
 ******************************************************/
 void mpi_file_iread_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD_SHARED( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+void mpi_file_iread_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
 {
   MPI_FILE_IREAD_SHARED( fh, buf, count, datatype, request, ierr) ; 
   return ; 
@@ -4763,6 +5268,12 @@ void mpi_file_iwrite( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fin
   return ; 
 }
 
+void mpi_file_iwrite_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iwrite wrapper function 
 ******************************************************/
@@ -4816,6 +5327,12 @@ void MPI_FILE_IWRITE_SHARED( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, 
 ***      MPI_File_iwrite_shared wrapper function 
 ******************************************************/
 void mpi_file_iwrite_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE_SHARED( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+void mpi_file_iwrite_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
 {
   MPI_FILE_IWRITE_SHARED( fh, buf, count, datatype, request, ierr) ; 
   return ; 
@@ -4882,6 +5399,12 @@ void mpi_file_iread( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint
   return ; 
 }
 
+void mpi_file_iread_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iread wrapper function 
 ******************************************************/
@@ -4943,6 +5466,13 @@ void mpi_file_iread_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, M
   return ; 
 }
 
+void mpi_file_iread_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IREAD_SHARED( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_iread_shared wrapper function 
 ******************************************************/
@@ -4996,6 +5526,12 @@ void MPI_FILE_IWRITE( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fin
 ***      MPI_File_iwrite wrapper function 
 ******************************************************/
 void mpi_file_iwrite( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
+void mpi_file_iwrite_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
 {
   MPI_FILE_IWRITE( fh, buf, count, datatype, request, ierr) ; 
   return ; 
@@ -5060,6 +5596,12 @@ void mpi_file_iwrite_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, 
   return ; 
 }
 
+void mpi_file_iwrite_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_FILE_IWRITE_SHARED( fh, buf, count, datatype, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_iwrite_shared wrapper function 
 ******************************************************/
@@ -5108,6 +5650,12 @@ void MPI_FILE_PREALLOCATE( MPI_Fint *  fh, MPI_Fint *  size, MPI_Fint * ierr)
 ***      MPI_File_preallocate wrapper function 
 ******************************************************/
 void mpi_file_preallocate( MPI_Fint *  fh, MPI_Fint *  size, MPI_Fint * ierr)
+{
+  MPI_FILE_PREALLOCATE( fh, size, ierr) ; 
+  return ; 
+}
+
+void mpi_file_preallocate_f08_( MPI_Fint *  fh, MPI_Fint *  size, MPI_Fint * ierr)
 {
   MPI_FILE_PREALLOCATE( fh, size, ierr) ; 
   return ; 
@@ -5178,6 +5726,12 @@ void mpi_file_read( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint 
   return ; 
 }
 
+void mpi_file_read_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read wrapper function 
 ******************************************************/
@@ -5241,6 +5795,12 @@ void mpi_file_read_all( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_F
   return ; 
 }
 
+void mpi_file_read_all_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ALL( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read_all wrapper function 
 ******************************************************/
@@ -5291,6 +5851,12 @@ void MPI_FILE_READ_ALL_BEGIN( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count,
 ***      MPI_File_read_all_begin wrapper function 
 ******************************************************/
 void mpi_file_read_all_begin( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ALL_BEGIN( fh, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
+void mpi_file_read_all_begin_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
 {
   MPI_FILE_READ_ALL_BEGIN( fh, buf, count, datatype, ierr) ; 
   return ; 
@@ -5353,6 +5919,12 @@ void mpi_file_read_all_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, M
   return ; 
 }
 
+void mpi_file_read_all_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ALL_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read_all_end wrapper function 
 ******************************************************/
@@ -5401,6 +5973,12 @@ void MPI_FILE_READ_AT_ALL_BEGIN( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint * 
 ***      MPI_File_read_at_all_begin wrapper function 
 ******************************************************/
 void mpi_file_read_at_all_begin( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_AT_ALL_BEGIN( fh, offset, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
+void mpi_file_read_at_all_begin_f08_( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
 {
   MPI_FILE_READ_AT_ALL_BEGIN( fh, offset, buf, count, datatype, ierr) ; 
   return ; 
@@ -5460,6 +6038,12 @@ void MPI_FILE_READ_AT_ALL_END( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status
 ***      MPI_File_read_at_all_end wrapper function 
 ******************************************************/
 void mpi_file_read_at_all_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_AT_ALL_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
+void mpi_file_read_at_all_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
 {
   MPI_FILE_READ_AT_ALL_END( fh, buf, status, ierr) ; 
   return ; 
@@ -5526,6 +6110,12 @@ void mpi_file_read_ordered( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, M
   return ; 
 }
 
+void mpi_file_read_ordered_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ORDERED( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read_ordered wrapper function 
 ******************************************************/
@@ -5578,6 +6168,13 @@ void mpi_file_read_ordered_begin( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  co
   MPI_FILE_READ_ORDERED_BEGIN( fh, buf, count, datatype, ierr) ; 
   return ; 
 }
+
+void mpi_file_read_ordered_begin_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ORDERED_BEGIN( fh, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
 
 /******************************************************
 ***      MPI_File_read_ordered_begin wrapper function 
@@ -5632,6 +6229,12 @@ void MPI_FILE_READ_ORDERED_END( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * statu
 ***      MPI_File_read_ordered_end wrapper function 
 ******************************************************/
 void mpi_file_read_ordered_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_ORDERED_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
+void mpi_file_read_ordered_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
 {
   MPI_FILE_READ_ORDERED_END( fh, buf, status, ierr) ; 
   return ; 
@@ -5698,6 +6301,12 @@ void mpi_file_read_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MP
   return ; 
 }
 
+void mpi_file_read_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_READ_SHARED( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_read_shared wrapper function 
 ******************************************************/
@@ -5746,6 +6355,12 @@ void MPI_FILE_SEEK( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Fint *  whence, MPI_
 ***      MPI_File_seek wrapper function 
 ******************************************************/
 void mpi_file_seek( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Fint *  whence, MPI_Fint * ierr)
+{
+  MPI_FILE_SEEK( fh, offset, whence, ierr) ; 
+  return ; 
+}
+
+void mpi_file_seek_f08_( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Fint *  whence, MPI_Fint * ierr)
 {
   MPI_FILE_SEEK( fh, offset, whence, ierr) ; 
   return ; 
@@ -5804,6 +6419,13 @@ void mpi_file_seek_shared( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Fint *  whenc
   return ; 
 }
 
+void mpi_file_seek_shared_f08_( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Fint *  whence, MPI_Fint * ierr)
+{
+  MPI_FILE_SEEK_SHARED( fh, offset, whence, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_seek_shared wrapper function 
 ******************************************************/
@@ -5852,6 +6474,12 @@ void MPI_FILE_SET_ATOMICITY( MPI_Fint *  fh, MPI_Fint *  flag, MPI_Fint * ierr)
 ***      MPI_File_set_atomicity wrapper function 
 ******************************************************/
 void mpi_file_set_atomicity( MPI_Fint *  fh, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_FILE_SET_ATOMICITY( fh, flag, ierr) ; 
+  return ; 
+}
+
+void mpi_file_set_atomicity_f08_( MPI_Fint *  fh, MPI_Fint *  flag, MPI_Fint * ierr)
 {
   MPI_FILE_SET_ATOMICITY( fh, flag, ierr) ; 
   return ; 
@@ -5924,6 +6552,13 @@ void mpi_file_write( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint
   return ; 
 }
 
+void mpi_file_write_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_write wrapper function 
 ******************************************************/
@@ -5992,6 +6627,12 @@ void mpi_file_write_all( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_
   return ; 
 }
 
+void mpi_file_write_all_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ALL( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_write_all wrapper function 
 ******************************************************/
@@ -6041,6 +6682,12 @@ void MPI_FILE_WRITE_ALL_BEGIN( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count
 ***      MPI_File_write_all_begin wrapper function 
 ******************************************************/
 void mpi_file_write_all_begin( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ALL_BEGIN( fh, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
+void mpi_file_write_all_begin_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
 {
   MPI_FILE_WRITE_ALL_BEGIN( fh, buf, count, datatype, ierr) ; 
   return ; 
@@ -6104,6 +6751,12 @@ void mpi_file_write_all_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, 
   return ; 
 }
 
+void mpi_file_write_all_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ALL_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_write_all_end wrapper function 
 ******************************************************/
@@ -6152,6 +6805,12 @@ void MPI_FILE_WRITE_AT_ALL_BEGIN( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint *
 ***      MPI_File_write_at_all_begin wrapper function 
 ******************************************************/
 void mpi_file_write_at_all_begin( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_AT_ALL_BEGIN( fh, offset, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
+void mpi_file_write_at_all_begin_f08_( MPI_Fint *  fh, MPI_Fint *  offset, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
 {
   MPI_FILE_WRITE_AT_ALL_BEGIN( fh, offset, buf, count, datatype, ierr) ; 
   return ; 
@@ -6215,6 +6874,13 @@ void mpi_file_write_at_all_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * statu
   return ; 
 }
 
+void mpi_file_write_at_all_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_AT_ALL_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_write_at_all_end wrapper function 
 ******************************************************/
@@ -6277,6 +6943,12 @@ void mpi_file_write_ordered( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, 
   return ; 
 }
 
+void mpi_file_write_ordered_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ORDERED( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_File_write_ordered wrapper function 
 ******************************************************/
@@ -6329,6 +7001,13 @@ void mpi_file_write_ordered_begin( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  c
   MPI_FILE_WRITE_ORDERED_BEGIN( fh, buf, count, datatype, ierr) ; 
   return ; 
 }
+
+void mpi_file_write_ordered_begin_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ORDERED_BEGIN( fh, buf, count, datatype, ierr) ; 
+  return ; 
+}
+
 
 /******************************************************
 ***      MPI_File_write_ordered_begin wrapper function 
@@ -6383,6 +7062,12 @@ void MPI_FILE_WRITE_ORDERED_END( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * stat
 ***      MPI_File_write_ordered_end wrapper function 
 ******************************************************/
 void mpi_file_write_ordered_end( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_ORDERED_END( fh, buf, status, ierr) ; 
+  return ; 
+}
+
+void mpi_file_write_ordered_end_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint * status, MPI_Fint * ierr)
 {
   MPI_FILE_WRITE_ORDERED_END( fh, buf, status, ierr) ; 
   return ; 
@@ -6450,6 +7135,13 @@ void mpi_file_write_shared( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, M
   return ; 
 }
 
+void mpi_file_write_shared_f08_( MPI_Fint *  fh, MPI_Aint * buf, MPI_Fint *  count, MPI_Fint *  datatype, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_FILE_WRITE_SHARED( fh, buf, count, datatype, status, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_File_write_shared wrapper function 
 ******************************************************/
@@ -6501,6 +7193,12 @@ void MPI_REGISTER_DATAREP( char * datarep, MPI_Datarep_conversion_function * rea
 ***      MPI_Register_datarep wrapper function 
 ******************************************************/
 void mpi_register_datarep( char * datarep, MPI_Datarep_conversion_function * read_conversion_fn, MPI_Datarep_conversion_function * write_conversion_fn, MPI_Datarep_extent_function * dtype_file_extent_fn, MPI_Aint * extra_state, MPI_Fint * ierr)
+{
+  MPI_REGISTER_DATAREP( datarep, read_conversion_fn, write_conversion_fn, dtype_file_extent_fn, extra_state, ierr) ; 
+  return ; 
+}
+
+void mpi_register_datarep_f08_( char * datarep, MPI_Datarep_conversion_function * read_conversion_fn, MPI_Datarep_conversion_function * write_conversion_fn, MPI_Datarep_extent_function * dtype_file_extent_fn, MPI_Aint * extra_state, MPI_Fint * ierr)
 {
   MPI_REGISTER_DATAREP( datarep, read_conversion_fn, write_conversion_fn, dtype_file_extent_fn, extra_state, ierr) ; 
   return ; 
@@ -6563,6 +7261,12 @@ void mpi_info_create( MPI_Fint * info, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_info_create_f08_( MPI_Fint * info, MPI_Fint * ierr)
+{
+  MPI_INFO_CREATE( info, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Info_create wrapper function 
 ******************************************************/
@@ -6619,6 +7323,12 @@ void mpi_info_set( MPI_Fint *  Info, TAU_CONST char * key, TAU_CONST char * valu
   MPI_INFO_SET( Info, key, value, ierr) ; 
   return ; 
 }
+
+void mpi_info_set_f08_( MPI_Fint *  Info, TAU_CONST char * key, TAU_CONST char * value, MPI_Fint * ierr)
+{
+  MPI_INFO_SET( Info, key, value, ierr) ; 
+  return ; 
+}
 */
 /******************************************************
 ***      MPI_Info_set wrapper function 
@@ -6671,6 +7381,12 @@ void MPI_INFO_DELETE( MPI_Fint *  info, TAU_CONST2 char * key, MPI_Fint * ierr)
 ***      MPI_Info_delete wrapper function 
 ******************************************************/
 void mpi_info_delete( MPI_Fint *  info, TAU_CONST2 char * key, MPI_Fint * ierr)
+{
+  MPI_INFO_DELETE( info, key, ierr) ; 
+  return ; 
+}
+
+void mpi_info_delete_f08_( MPI_Fint *  info, TAU_CONST2 char * key, MPI_Fint * ierr)
 {
   MPI_INFO_DELETE( info, key, ierr) ; 
   return ; 
@@ -6737,6 +7453,13 @@ void mpi_info_get( MPI_Fint *  info, TAU_CONST char * key, MPI_Fint *  valuelen,
   MPI_INFO_GET( info, key, valuelen, value, flag, ierr) ; 
   return ; 
 }
+
+void mpi_info_get_f08_( MPI_Fint *  info, TAU_CONST char * key, MPI_Fint *  valuelen, TAU_CONST char * value, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  printf("F invocation: incoming key [%s] with length %d\n", key, *valuelen);
+  MPI_INFO_GET( info, key, valuelen, value, flag, ierr) ; 
+  return ; 
+}
 */
 /******************************************************
 ***      MPI_Info_get wrapper function 
@@ -6796,6 +7519,12 @@ void mpi_info_get_valuelen( MPI_Fint *  info, TAU_CONST2 char * key, MPI_Fint * 
   return ; 
 }
 
+void mpi_info_get_valuelen_f08_( MPI_Fint *  info, TAU_CONST2 char * key, MPI_Fint *  valuelen, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_INFO_GET_VALUELEN( info, key, valuelen, flag, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Info_get_valuelen wrapper function 
 ******************************************************/
@@ -6850,6 +7579,12 @@ void mpi_info_get_nkeys( MPI_Fint *  info, MPI_Fint *  nkeys, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_info_get_nkeys_f08_( MPI_Fint *  info, MPI_Fint *  nkeys, MPI_Fint * ierr)
+{
+  MPI_INFO_GET_NKEYS( info, nkeys, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Info_get_nkeys wrapper function 
 ******************************************************/
@@ -6899,6 +7634,12 @@ void MPI_INFO_GET_NTHKEY( MPI_Fint *  info, MPI_Fint *  n, char * key, MPI_Fint 
 ***      MPI_Info_get_nthkey wrapper function 
 ******************************************************/
 void mpi_info_get_nthkey( MPI_Fint *  info, MPI_Fint *  n, char * key, MPI_Fint * ierr)
+{
+  MPI_INFO_GET_NTHKEY( info, n, key, ierr) ; 
+  return ; 
+}
+
+void mpi_info_get_nthkey_f08_( MPI_Fint *  info, MPI_Fint *  n, char * key, MPI_Fint * ierr)
 {
   MPI_INFO_GET_NTHKEY( info, n, key, ierr) ; 
   return ; 
@@ -6962,6 +7703,12 @@ void mpi_info_dup( MPI_Fint *  info, MPI_Fint * newinfo, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_info_dup_f08_( MPI_Fint *  info, MPI_Fint * newinfo, MPI_Fint * ierr)
+{
+  MPI_INFO_DUP( info, newinfo, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Info_dup wrapper function 
 ******************************************************/
@@ -7012,6 +7759,12 @@ void MPI_INFO_FREE( MPI_Fint * info, MPI_Fint * ierr)
 ***      MPI_Info_free wrapper function 
 ******************************************************/
 void mpi_info_free( MPI_Fint * info, MPI_Fint * ierr)
+{
+  MPI_INFO_FREE( info, ierr) ; 
+  return ; 
+}
+
+void mpi_info_free_f08_( MPI_Fint * info, MPI_Fint * ierr)
 {
   MPI_INFO_FREE( info, ierr) ; 
   return ; 
@@ -7071,6 +7824,12 @@ void mpi_add_error_class( MPI_Fint *  errorclass, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_add_error_class_f08_( MPI_Fint *  errorclass, MPI_Fint * ierr)
+{
+  MPI_ADD_ERROR_CLASS( errorclass, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Add_error_class wrapper function 
 ******************************************************/
@@ -7119,6 +7878,12 @@ void MPI_ADD_ERROR_CODE( MPI_Fint *  errorclass, MPI_Fint *  errorcode, MPI_Fint
 ***      MPI_Add_error_code wrapper function 
 ******************************************************/
 void mpi_add_error_code( MPI_Fint *  errorclass, MPI_Fint *  errorcode, MPI_Fint * ierr)
+{
+  MPI_ADD_ERROR_CODE( errorclass, errorcode, ierr) ; 
+  return ; 
+}
+
+void mpi_add_error_code_f08_( MPI_Fint *  errorclass, MPI_Fint *  errorcode, MPI_Fint * ierr)
 {
   MPI_ADD_ERROR_CODE( errorclass, errorcode, ierr) ; 
   return ; 
@@ -7181,6 +7946,13 @@ void mpi_add_error_string( MPI_Fint *  errorcode, char * string, MPI_Fint * ierr
   return ; 
 }
 
+void mpi_add_error_string_f08_( MPI_Fint *  errorcode, char * string, MPI_Fint * ierr)
+{
+  MPI_ADD_ERROR_STRING( errorcode, string, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Add_error_string wrapper function 
 ******************************************************/
@@ -7233,6 +8005,12 @@ void MPI_COMM_CALL_ERRHANDLER( MPI_Fint *  comm, MPI_Fint *  errorcode, MPI_Fint
 ***      MPI_Comm_call_errhandler wrapper function 
 ******************************************************/
 void mpi_comm_call_errhandler( MPI_Fint *  comm, MPI_Fint *  errorcode, MPI_Fint * ierr)
+{
+  MPI_COMM_CALL_ERRHANDLER( comm, errorcode, ierr) ; 
+  return ; 
+}
+
+void mpi_comm_call_errhandler_f08_( MPI_Fint *  comm, MPI_Fint *  errorcode, MPI_Fint * ierr)
 {
   MPI_COMM_CALL_ERRHANDLER( comm, errorcode, ierr) ; 
   return ; 
@@ -7302,6 +8080,12 @@ void mpi_comm_set_name( MPI_Fint *  comm, char * comm_name, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_comm_set_name_f08_( MPI_Fint *  comm, char * comm_name, MPI_Fint * ierr)
+{
+  MPI_COMM_SET_NAME( comm, comm_name, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Comm_set_name wrapper function 
 ******************************************************/
@@ -7350,6 +8134,12 @@ void MPI_COMM_GET_NAME( MPI_Fint *  comm, char * comm_name, MPI_Fint *  resultle
 ***      MPI_Comm_get_name wrapper function 
 ******************************************************/
 void mpi_comm_get_name( MPI_Fint *  comm, char * comm_name, MPI_Fint *  resultlen, MPI_Fint * ierr)
+{
+  MPI_COMM_GET_NAME( comm, comm_name, resultlen, ierr) ; 
+  return ; 
+}
+
+void mpi_comm_get_name_f08_( MPI_Fint *  comm, char * comm_name, MPI_Fint *  resultlen, MPI_Fint * ierr)
 {
   MPI_COMM_GET_NAME( comm, comm_name, resultlen, ierr) ; 
   return ; 
@@ -7406,6 +8196,12 @@ void MPI_FILE_CALL_ERRHANDLER( MPI_Fint *  fh, MPI_Fint *  errorcode, MPI_Fint *
 ***      MPI_File_call_errhandler wrapper function 
 ******************************************************/
 void mpi_file_call_errhandler( MPI_Fint *  fh, MPI_Fint *  errorcode, MPI_Fint * ierr)
+{
+  MPI_FILE_CALL_ERRHANDLER( fh, errorcode, ierr) ; 
+  return ; 
+}
+
+void mpi_file_call_errhandler_f08_( MPI_Fint *  fh, MPI_Fint *  errorcode, MPI_Fint * ierr)
 {
   MPI_FILE_CALL_ERRHANDLER( fh, errorcode, ierr) ; 
   return ; 
@@ -7468,6 +8264,12 @@ void mpi_type_set_name( MPI_Fint *  type, char * type_name, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_type_set_name_f08_( MPI_Fint *  type, char * type_name, MPI_Fint * ierr)
+{
+  MPI_TYPE_SET_NAME( type, type_name, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_set_name wrapper function 
 ******************************************************/
@@ -7517,6 +8319,12 @@ void MPI_TYPE_GET_NAME( MPI_Fint *  type, char * type_name, MPI_Fint *  resultle
 ***      MPI_Type_get_name wrapper function 
 ******************************************************/
 void mpi_type_get_name( MPI_Fint *  type, char * type_name, MPI_Fint *  resultlen, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_NAME( type, type_name, resultlen, ierr) ; 
+  return ; 
+}
+
+void mpi_type_get_name_f08_( MPI_Fint *  type, char * type_name, MPI_Fint *  resultlen, MPI_Fint * ierr)
 {
   MPI_TYPE_GET_NAME( type, type_name, resultlen, ierr) ; 
   return ; 
@@ -7572,6 +8380,12 @@ void MPI_WIN_CALL_ERRHANDLER( MPI_Fint *  win, MPI_Fint *  errorcode, MPI_Fint *
 ***      MPI_Win_call_errhandler wrapper function 
 ******************************************************/
 void mpi_win_call_errhandler( MPI_Fint *  win, MPI_Fint *  errorcode, MPI_Fint * ierr)
+{
+  MPI_WIN_CALL_ERRHANDLER( win, errorcode, ierr) ; 
+  return ; 
+}
+
+void mpi_win_call_errhandler_f08_( MPI_Fint *  win, MPI_Fint *  errorcode, MPI_Fint * ierr)
 {
   MPI_WIN_CALL_ERRHANDLER( win, errorcode, ierr) ; 
   return ; 
@@ -7633,6 +8447,13 @@ void mpi_win_set_name( MPI_Fint *  win, char * win_name, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_win_set_name_f08_( MPI_Fint *  win, char * win_name, MPI_Fint * ierr)
+{
+  MPI_WIN_SET_NAME( win, win_name, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Win_set_name wrapper function 
 ******************************************************/
@@ -7687,6 +8508,12 @@ void mpi_win_get_name( MPI_Fint *  win, char * win_name, MPI_Fint *  resultlen, 
   return ; 
 }
 
+void mpi_win_get_name_f08_( MPI_Fint *  win, char * win_name, MPI_Fint *  resultlen, MPI_Fint * ierr)
+{
+  MPI_WIN_GET_NAME( win, win_name, resultlen, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Win_get_name wrapper function 
 ******************************************************/
@@ -7736,6 +8563,12 @@ void MPI_INIT_THREAD( MPI_Fint *  argc, char *** argv, MPI_Fint *  required, MPI
 ***      MPI_Init_thread wrapper function 
 ******************************************************/
 void mpi_init_thread( MPI_Fint *  argc, char *** argv, MPI_Fint *  required, MPI_Fint *  provided, MPI_Fint * ierr)
+{
+  MPI_INIT_THREAD( argc, argv, required, provided, ierr) ; 
+  return ; 
+}
+
+void mpi_init_thread_f08_( MPI_Fint *  argc, char *** argv, MPI_Fint *  required, MPI_Fint *  provided, MPI_Fint * ierr)
 {
   MPI_INIT_THREAD( argc, argv, required, provided, ierr) ; 
   return ; 
@@ -7796,6 +8629,12 @@ void mpi_query_thread( MPI_Fint *  provided, MPI_Fint * ierr)
   return ; 
 }
 
+void mpi_query_thread_f08_( MPI_Fint *  provided, MPI_Fint * ierr)
+{
+  MPI_QUERY_THREAD( provided, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Query_thread wrapper function 
 ******************************************************/
@@ -7844,6 +8683,12 @@ void MPI_IS_THREAD_MAIN( MPI_Fint *  flag, MPI_Fint * ierr)
 ***      MPI_Is_thread_main wrapper function 
 ******************************************************/
 void mpi_is_thread_main( MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_IS_THREAD_MAIN( flag, ierr) ; 
+  return ; 
+}
+
+void mpi_is_thread_main_f08_( MPI_Fint *  flag, MPI_Fint * ierr)
 {
   MPI_IS_THREAD_MAIN( flag, ierr) ; 
   return ; 
@@ -7905,6 +8750,12 @@ void mpi_grequest_start( MPI_Grequest_query_function * grequest_query_fn, MPI_Gr
   return ; 
 }
 
+void mpi_grequest_start_f08_( MPI_Grequest_query_function * grequest_query_fn, MPI_Grequest_free_function * grequest_free_fn, MPI_Grequest_cancel_function * grequest_cancel_fn, MPI_Aint * extra_state, MPI_Fint * request, MPI_Fint * ierr)
+{
+  MPI_GREQUEST_START( grequest_query_fn, grequest_free_fn, grequest_cancel_fn, extra_state, request, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Grequest_start wrapper function 
 ******************************************************/
@@ -7953,6 +8804,12 @@ void MPI_GREQUEST_COMPLETE( MPI_Fint *  request, MPI_Fint * ierr)
 ***      MPI_Grequest_complete wrapper function 
 ******************************************************/
 void mpi_grequest_complete( MPI_Fint *  request, MPI_Fint * ierr)
+{
+  MPI_GREQUEST_COMPLETE( request, ierr) ; 
+  return ; 
+}
+
+void mpi_grequest_complete_f08_( MPI_Fint *  request, MPI_Fint * ierr)
 {
   MPI_GREQUEST_COMPLETE( request, ierr) ; 
   return ; 
@@ -8017,6 +8874,13 @@ void mpi_status_set_elements( MPI_Fint * status, MPI_Fint *  datatype, MPI_Fint 
   return ; 
 }
 
+void mpi_status_set_elements_f08_( MPI_Fint * status, MPI_Fint *  datatype, MPI_Fint *  count, MPI_Fint * ierr)
+{
+  MPI_STATUS_SET_ELEMENTS( status, datatype, count, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Status_set_elements wrapper function 
 ******************************************************/
@@ -8073,6 +8937,12 @@ void mpi_status_set_cancelled( MPI_Fint * status, MPI_Fint *  flag, MPI_Fint * i
   return ; 
 }
 
+void mpi_status_set_cancelled_f08_( MPI_Fint * status, MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_STATUS_SET_CANCELLED( status, flag, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Status_set_cancelled wrapper function 
 ******************************************************/
@@ -8121,6 +8991,12 @@ void MPI_FINALIZED( MPI_Fint *  flag, MPI_Fint * ierr)
 ***      MPI_Finalized wrapper function 
 ******************************************************/
 void mpi_finalized( MPI_Fint *  flag, MPI_Fint * ierr)
+{
+  MPI_FINALIZED( flag, ierr) ; 
+  return ; 
+}
+
+void mpi_finalized_f08_( MPI_Fint *  flag, MPI_Fint * ierr)
 {
   MPI_FINALIZED( flag, ierr) ; 
   return ; 
@@ -8181,6 +9057,12 @@ void mpi_type_create_indexed_block( MPI_Fint *  count, MPI_Fint *  blocklength, 
   return ; 
 }
 
+void mpi_type_create_indexed_block_f08_( MPI_Fint *  count, MPI_Fint *  blocklength, MPI_Fint *  array_of_displacements, MPI_Fint *  oldtype, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_INDEXED_BLOCK( count, blocklength, array_of_displacements, oldtype, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_indexed_block wrapper function 
 ******************************************************/
@@ -8236,6 +9118,13 @@ void mpi_request_get_status( MPI_Fint *  request, MPI_Fint *  flag, MPI_Fint * s
   return ; 
 }
 
+void mpi_request_get_status_f08_( MPI_Fint *  request, MPI_Fint *  flag, MPI_Fint * status, MPI_Fint * ierr)
+{
+  MPI_REQUEST_GET_STATUS( request, flag, status, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Request_get_status wrapper function 
 ******************************************************/
@@ -8284,6 +9173,12 @@ void MPI_GET_ADDRESS( MPI_Aint * location, MPI_Aint * address, MPI_Fint * ierr)
 ***      MPI_Get_address wrapper function 
 ******************************************************/
 void mpi_get_address( MPI_Aint * location, MPI_Aint * address, MPI_Fint * ierr)
+{
+  MPI_GET_ADDRESS( location, address, ierr) ; 
+  return ; 
+}
+
+void mpi_get_address_f08_( MPI_Aint * location, MPI_Aint * address, MPI_Fint * ierr)
 {
   MPI_GET_ADDRESS( location, address, ierr) ; 
   return ; 
@@ -8344,6 +9239,12 @@ void mpi_type_create_resized( MPI_Fint *  oldtype, MPI_Aint *  lb, MPI_Aint *  e
   return ; 
 }
 
+void mpi_type_create_resized_f08_( MPI_Fint *  oldtype, MPI_Aint *  lb, MPI_Aint *  extent, MPI_Fint * newtype, MPI_Fint * ierr)
+{
+  MPI_TYPE_CREATE_RESIZED( oldtype, lb, extent, newtype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Type_create_resized wrapper function 
 ******************************************************/
@@ -8399,6 +9300,13 @@ void mpi_type_get_true_extent( MPI_Fint *  datatype, MPI_Aint * true_lb, MPI_Ain
   return ; 
 }
 
+void mpi_type_get_true_extent_f08_( MPI_Fint *  datatype, MPI_Aint * true_lb, MPI_Aint * true_extent, MPI_Fint * ierr)
+{
+  MPI_TYPE_GET_TRUE_EXTENT( datatype, true_lb, true_extent, ierr) ; 
+  return ; 
+}
+
+
 /******************************************************
 ***      MPI_Type_get_true_extent wrapper function 
 ******************************************************/
@@ -8449,6 +9357,12 @@ void MPI_PACK_EXTERNAL( char * datarep, MPI_Aint * inbuf, MPI_Fint *  incount, M
 ***      MPI_Pack_external wrapper function 
 ******************************************************/
 void mpi_pack_external( char * datarep, MPI_Aint * inbuf, MPI_Fint *  incount, MPI_Fint *  datatype, MPI_Aint * outbuf, MPI_Aint *  outsize, MPI_Aint * position, MPI_Fint * ierr)
+{
+  MPI_PACK_EXTERNAL( datarep, inbuf, incount, datatype, outbuf, outsize, position, ierr) ; 
+  return ; 
+}
+
+void mpi_pack_external_f08_( char * datarep, MPI_Aint * inbuf, MPI_Fint *  incount, MPI_Fint *  datatype, MPI_Aint * outbuf, MPI_Aint *  outsize, MPI_Aint * position, MPI_Fint * ierr)
 {
   MPI_PACK_EXTERNAL( datarep, inbuf, incount, datatype, outbuf, outsize, position, ierr) ; 
   return ; 
@@ -8507,6 +9421,12 @@ void mpi_unpack_external( char * datarep, MPI_Aint * inbuf, MPI_Aint *  insize, 
   return ; 
 }
 
+void mpi_unpack_external_f08_( char * datarep, MPI_Aint * inbuf, MPI_Aint *  insize, MPI_Aint * position, MPI_Aint * outbuf, MPI_Fint *  outcount, MPI_Fint *  datatype, MPI_Fint * ierr)
+{
+  MPI_UNPACK_EXTERNAL( datarep, inbuf, insize, position, outbuf, outcount, datatype, ierr) ; 
+  return ; 
+}
+
 /******************************************************
 ***      MPI_Unpack_external wrapper function 
 ******************************************************/
@@ -8560,6 +9480,13 @@ void mpi_pack_external_size( char * datarep, MPI_Fint *  incount, MPI_Fint *  da
   MPI_PACK_EXTERNAL_SIZE( datarep, incount, datatype, size, ierr) ; 
   return ; 
 }
+
+void mpi_pack_external_size_f08_( char * datarep, MPI_Fint *  incount, MPI_Fint *  datatype, MPI_Aint * size, MPI_Fint * ierr)
+{
+  MPI_PACK_EXTERNAL_SIZE( datarep, incount, datatype, size, ierr) ; 
+  return ; 
+}
+
 
 /******************************************************
 ***      MPI_Pack_external_size wrapper function 
