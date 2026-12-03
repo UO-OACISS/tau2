@@ -4124,7 +4124,7 @@ void mpi_file_write_at_all_f08_( MPI_Fint *  fh, MPI_Offset *  offset, MPI_Aint 
 {
   MPI_FILE_WRITE_AT_ALL( fh, offset, buf, count, datatype, status, ierr) ; 
   return ; 
-}s
+}
 
 /******************************************************
 ***      MPI_File_write_at_all wrapper function 
