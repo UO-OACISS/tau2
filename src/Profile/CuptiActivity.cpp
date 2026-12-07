@@ -2861,7 +2861,12 @@ void Tau_openacc_process_cupti_activity(CUpti_Activity *record);
             id == CUPTI_RUNTIME_TRACE_CBID_cudaEventSynchronize_v3020 ||
             //id == CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020 ||
             //driverAPI
+	#if CUDA_VERSION >= 13050
+	    id == CUPTI_DRIVER_TRACE_CBID_cuMemcpy ||
+	#else
             id == CUPTI_DRIVER_TRACE_CBID_cuMemcpy_v2 ||
+	#endif
+	
             id == CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2 ||
             id == CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoH_v2 ||
             id == CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2 ||
