@@ -729,7 +729,7 @@ usage() {
     echo "         armclang|pathcc|orcc|pgc|hipcc|amdclang]."
     echo "-fortran=<compiler> ..................... specify the Fortran compiler."
     echo "   options    [gnu|sgi|ibm|ibm64|hp|cray|pgi|absoft|fujitsu|sun|compaq|"
-    echo "   flang|f18|xlflang|armflang|g95|open64|kai|nec|hitachi|intel|absoft|lahey|"
+    echo "   flang|f18|xlflang|armflang|g95|open64|kai|nec|hitachi|intel|lahey|"
     echo "                nagware|pathscale|gfortran|gfortran-*|gfortran4|amdflang]"
     echo "   -cc, -c++ and -fortran take a compiler name or a full path."
     echo "-pdt=<dir> ........ Specify location of PDT (Program Database Toolkit)."
@@ -744,7 +744,7 @@ usage() {
     echo "    Note: 'download' will download and build the library automatically."
     echo "-unwind=<dir | download> ... Specify a libunwind directory or download."
     echo "    Note: 'download' will download and build the library automatically."
-    echo "-unwind_gcc ............ Specify gcc as the compiler to build libuwind."
+    echo "-unwind_gcc ........... Specify gcc as the compiler to build libunwind."
     echo "-static_libunwind ............ Use libunwind.a instead of libunwind.so."
     echo "-zlib=<dir | download> .......... Specify a zlib directory or download."
     echo "    Note: 'download' will download and build the library automatically."
@@ -765,8 +765,8 @@ usage() {
     echo ""
     echo "OpenACC Options:"
     echo "-openacc ................................................. Use OpenACC."
-    echo "-openacclib=<dir> .... Specify location of the OpenACC library and use."
-    echo "                           the TAU MPI Profiling and Tracing Interface."
+    echo "-openacclib=<dir> ..... Specify location of the OpenACC library and use"
+    echo "                       the TAU OpenACC Profiling and Tracing Interface."
     echo ""
     echo "GPGPU Options:"
     echo "-cuda=<dir> ............... Specify location of the top level CUDA SDK."
@@ -813,11 +813,11 @@ usage() {
     echo "-phiprof ................................... Activate Phiprof bindings."
     echo "-llvm_src=<dir> ......................... Path to the LLVM source tree."
     echo "                            (necessary for the instrumentation plugin)."
-    echo "-llvm_cxx=<dir................. Compiler that was used to compile LLVM."
+    echo "-llvm_cxx=<compiler> .......... Compiler that was used to compile LLVM."
     echo "                            (necessary for the instrumentation plugin)."
     echo "-syscall ......................................  Build SYSCALL Wrapper."
-    echo "-nccl_library=<dir> ........... Specify location of NICL lib directory."
-    echo "-nccl_include=<dir> ....... Specify location of NICL include directory."
+    echo "-nccl_library=<dir> ........... Specify location of NCCL lib directory."
+    echo "-nccl_include=<dir> ....... Specify location of NCCL include directory."
     echo "-help ...................................... display this help message."
     echo "-fullhelp .............................. display the full help message."
     echo ""
@@ -851,14 +851,14 @@ for arg in "$@"; do
         echo "  where [OPTIONS] are:"
         echo "-c++=<compiler>  ............................ specify the C++ compiler."
         echo "   options [CC|KCC|g++|*xlC*|cxx|pgc++|pgcpp|FCC|guidec++|aCC|c++|ecpc|"
-        echo "       armclang++|clang++|bgclang++|hcc|hipcc|icpc|icpx|scgcc|scpathCC|"
+        echo "       armclang++|clang++|bgclang++|hcc|icpc|icpx|scgcc|scpathCC|"
         echo "       pathCC|orCC|hipcc|amdclang++].                                  "
         echo "-cc=<compiler> ................................ specify the C compiler."
         echo "   options [cc|gcc|gcc4|scgcc|clang|hcc|pgcc|guidec|*xlc*|ecc|pathcc|  "
         echo "           orcc| armclang|hipcc|amdclang].                             "
         echo "-fortran=<compiler> ..................... specify the Fortran compiler."
         echo "   options    [gnu|sgi|ibm|ibm64|hp|cray|pgi|absoft|fujitsu|sun|compaq|"
-        echo "   g95|open64|kai|nec|hitachi|intel|absoft|lahey|nag|nagware|pathscale|"
+        echo "   g95|open64|kai|nec|hitachi|intel|lahey|nag|nagware|pathscale|"
         echo "   flang|f18|xlflang|armflang|gfortran|gfortran-*|gfortran4|amdflang]  "
         echo "   -cc, -c++ and -fortran take a compiler name or a full path."
         echo "-upc=<compiler> ............................. specify the UPC compiler."
@@ -905,7 +905,7 @@ for arg in "$@"; do
         echo "-opari1 .................................................... Use Opari."
         echo "-opari_region .........Only report performance data for OpenMP regions."
         echo "-opari_construct .. Only report performance data for OpenMP constructs."
-        echo "-oparicomp=<compiler>...Specify which compiler sutie to compile Opari2."
+        echo "-oparicomp=<compiler>...Specify which compiler suite to compile Opari2."
         echo "     options [gcc|ibm|intel|pathscale|pgi|studio]."
         echo "-ompt ............................................ Enable OMPT support."
         echo "-omptlib=<dir> ...................... Specify location of OMPT library."
@@ -913,7 +913,6 @@ for arg in "$@"; do
         echo "-papi=<dir> ............... Specify location of PAPI (Performance API)."
         echo "-likwid=<dir> ............................. Specify location of LIKWID."
         echo "-beacon=<dir> ............................. Specify location of BEACON."
-        echo "-pdt=<dir> ........ Specify location of PDT (Program Database Toolkit)."
         echo "-pin=<dir> ..... Specify location of Intel PIN instrumentation toolkit."
         echo "-jdk=<dir>  Build a library for profiling Java code with specified jdk."
         echo "-android_sdk=<dir> ................ Android SDK used for APK injection."
@@ -922,7 +921,7 @@ for arg in "$@"; do
         echo "-asmdex=<dir | download> ...... Specify a asmdex directory or download."
         echo "-boost=<dir> ....................... Specify location of Boost package."
         echo "-apex ......................................... Build the APEX package."
-        echo "-apex=<dir> ,,,...................... Specify location of APEX package."
+        echo "-apex=<dir> ......................... Specify location of APEX package."
         echo "-zerosum ................................... Build the ZeroSum package."
         echo "-zerosum=<dir> ................... Specify location of ZeroSum package."
         echo "-sycl=<dir> ..................................... Path to SYCL include."
@@ -935,13 +934,13 @@ for arg in "$@"; do
         echo "-elf=<dir> .................... Specify location of the libelf package."
         echo "-bfd=<dir | download> ....... Specify a binutils directory or download."
         echo "    Note: 'download' will download and build the library automatically."
-        echo "-unwinder ....... Stack unwinder [libunwind,stackealker,backtrace,none]"
+        echo "-unwinder ....... Stack unwinder [libunwind,stackwalker,backtrace,none]"
         echo "-unwindextras ............................. Link options for -unwinder."
         echo "-unwindinc=<dir> ...... Specify location of unwinder include directory."
         echo "-unwindlib=<dir> ................ Specify location of unwinder library."
         echo "-unwind=<dir | download> ... Specify a libunwind directory or download."
         echo "    Note: 'download' will download and build the library automatically."
-        echo "-unwind_gcc ............ Specify gcc as the compiler to build libuwind."
+        echo "-unwind_gcc ........... Specify gcc as the compiler to build libunwind."
         echo "-static_libunwind ............ Use libunwind.a instead of libunwind.so."
         echo "-zlib=<dir | download> .......... Specify a zlib directory or download."
         echo "    Note: 'download' will download and build the library automatically."
@@ -965,7 +964,7 @@ for arg in "$@"; do
         echo "-shmeminc=<dir> ......... Specify location of SHMEM include dir and use"
         echo "                         the TAU SHMEM Profiling and Tracing Interface."
         echo "-shmemlib=<dir> ......... Specify location of SHMEM library dir and use"
-        echo "                           the TAU MPI Profiling and Tracing Interface."
+        echo "                         the TAU SHMEM Profiling and Tracing Interface."
         echo "-shmemlibrary=<library> ............ Specify a different SHMEM library."
         echo "            e.g., -shmemlibrary=-lsmac                                 "
         echo "-shmemmpiinc=<dir> ... Specify location of SHMEM MPI include directory."
@@ -986,7 +985,6 @@ for arg in "$@"; do
         #echo "-rocprofilerinc=<dir> .... Specify location of rocprofiler include dir."
         #echo "-rocprofilerlibrary=<library> .... Specify name of rocprofiler library."
         echo "-roctracer=<dir> .................. Specify location of ROCm roctracer."
-        echo "-rocm-core=<dir> ....................... Specify location of ROCm Core."
         echo "-hip=<dir> .................... Specify location of ROCm HIP directory."
         echo "-level_zero[=<dir>]  ................ Specify path to Intel Level Zero."
         echo "-level_metrics[=<dir>] .. Specify path to Level Zero Metrics Discovery."
@@ -1026,7 +1024,7 @@ for arg in "$@"; do
         echo "-llvm_cc   Compiler to build TAU LLVM selective instrumentation plugin."
         echo "-llvm_src=<dir> ......................... Path to the LLVM source tree "
         echo "                             (necessary for the instrumentation plugin)"
-        echo "-llvm_cxx=<dir.................. Compiler that was used to compile LLVM"
+        echo "-llvm_cxx=<compiler> ........... Compiler that was used to compile LLVM"
         echo "                             (necessary for the instrumentation plugin)"
         echo "-tag=<unique name> ........ Specify a tag to identify the installation."
         echo "-perfinc=<dir> ............. Specify a Perflib[LANL] include directory."
@@ -1045,7 +1043,7 @@ for arg in "$@"; do
         echo "-stff=<dir> .... Location of RENCI Scalable Time-series filter library."
         echo "-sddf=<dir> ...... SDDF library location; Only required for RENCI STFF."
         echo "-sos=<dir | download>................. Use Scalable Observation System."
-        echo "-soscomm=<comm>..communicatiors between SOS daemons[mpi,sockets,evpath]"
+        echo "-soscomm=<comm>..communicators between SOS daemons [mpi,sockets,evpath]"
             #    echo "-TRACE ..................................... Generate TAU event traces."
             #    echo "-MPITRACE ... Generate event traces for MPI events and their ancestors."
             #    echo "-PROFILE ............ Generate profiles (summary statistics) (default)."
@@ -1110,8 +1108,8 @@ for arg in "$@"; do
         echo "-tbb ......................................... Specify location of TBB."
         echo "-xlsmp ............................. Specify location of xlsmp library."
         echo "-syscall ....................................... Build SYSCALL Wrapper."
-        echo "-nccl_library=<dir> ........... Specify location of NICL lib directory."
-        echo "-nccl_include=<dir> ....... Specify location of NICL include directory."
+        echo "-nccl_library=<dir> ........... Specify location of NCCL lib directory."
+        echo "-nccl_include=<dir> ....... Specify location of NCCL include directory."
         echo "-help ...................................... display this help message."
         echo "-fullhelp .............................. display the full help message."
         exit
@@ -1729,7 +1727,7 @@ for arg in "$@"; do
 
         -pdt_c++=*)
             pdt_cxx_full_path=`echo $arg | sed 's@-pdt_c++=@@g'`
-            myarg=`echo $arg |  echo $arg | sed 's@-pdt_c++=@@g' | sed 's@.*/@@g'`
+            myarg=`echo $arg | sed 's@-pdt_c++=@@g' | sed 's@.*/@@g'`
             pdt_cxx_compiler=$myarg
 
             shift
@@ -3462,7 +3460,6 @@ for arg in "$@"; do
            l0_iga_lib=`echo $arg | sed -e 's/-intel_iga_lib=//' -e 's/ /#/g'`
            if [ -r ${l0_iga_lib}/libiga64.so ]; then
               fixmakeargs="$fixmakeargs L0_IGA l0_iga_lib=$l0_iga_lib"
-              echo "No"
            else
              echo "TAU: libiga64.so not found. Install Intel Graphics Assembler or disable flag."
              exit 1
@@ -5394,7 +5391,7 @@ fi
 
 if [ "x$PE_ENV" = "xCRAY" -o $ugni = yes ]; then
     if [ "x$CRAY_UGNI_INCLUDE_OPTS" = "x" ] ; then
-        echo "TAU: Please load the dmapp module on Cray to set CRAY_DMAPP_INCLUDE_OPTS environment variable and reconfigure TAU with the -dmapp configure option"
+        echo "TAU: Please load the ugni module on Cray to set CRAY_UGNI_INCLUDE_OPTS environment variable and reconfigure TAU with the -ugni configure option"
     else
         if [ $tauoptions_has_ugni = no ]; then
             fixmakeargs="$fixmakeargs UGNI"
@@ -12164,7 +12161,7 @@ EOF
                         fi
                     fi
                     fixmakeargs="$fixmakeargs CUPTI TAU_USE_GPU cuptiinclude=${cupti_path}/include"
-                    echo "Using CUPTI library found in $cupti."
+                    echo "Using CUPTI library found in $cupti_path."
 		    cupti=yes
                     if [ $machine = craycnl ]; then
                         # check if -lcuda is available to the linker somehow
@@ -12314,8 +12311,8 @@ if [ $ebs2otf = yes ] ; then
         touch utils/ebs2otf/ebs2otf.so
     fi
     fixmakeargs="$fixmakeargs EBS2OTF "
-    if [ $otf = yes ] ; then
-        echo "Warning: -otf option enables TAU Tracing as a default. EBS will only work with TAU profiles. Please make sure Profiles are enabled before use."
+    if [ $trace = yes ] ; then
+        echo "Warning: TAU Tracing is enabled. EBS will only work with TAU profiles. Please make sure Profiles are enabled before use."
     fi
 fi
 
@@ -12529,7 +12526,7 @@ build_zerosum() {
     fi
     if [ "${level_zero}" = "yes" ] ; then
         if [ x${sycl_root_path} = "x" ]; then
-            echo "INFO For SYCL support provide the path to include/sycl/sycl.h using -sycl=PATH"
+            echo "INFO For SYCL support provide the path to include/sycl/sycl.hpp using -sycl=PATH"
         else
             echo "TAUSYCL=-DZeroSum_WITH_SYCL=TRUE -DSYCL_ROOT=${sycl_root_path} -DZeroSum_BUILD_EXAMPLES=OFF" >> ${zerosum_include_file}
         fi
