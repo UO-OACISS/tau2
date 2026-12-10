@@ -53,7 +53,7 @@ public class DeriveMetricsPane extends JScrollPane implements ActionListener {
    private static Trial selectTrial = null;
 
    private JButton derive = new JButton("Apply");
-   private JLabel trialsSelected = new JLabel("<html><p>No Trials Selected<br/ <br/ <br/ </p> ");
+   private JLabel trialsSelected = new JLabel("<html><p>No Trials Selected<br/><br/><br/></p>");
    //private JButton saveScript = new JButton("Save as Script");
 
    //private JFileChooser fc = new JFileChooser(System.getProperty("user.dir"));
@@ -372,7 +372,7 @@ public class DeriveMetricsPane extends JScrollPane implements ActionListener {
          selectApp = (Application) selection;
          trialsSelected.setText("<html><p>The selected expressions will be applied to \n "
 
-               +"<br/ all the trials in the all of the experiment <br/ in the \"" +selectApp.getName()+"\" application.</p>");
+               +"<br/>all the trials in all of the experiments <br/>in the \"" +selectApp.getName()+"\" application.</p>");
          DeriveMetricsPane.selectExp = null;
          DeriveMetricsPane.selectTrial = null;
       }else if(selection instanceof Experiment){
@@ -386,8 +386,8 @@ public class DeriveMetricsPane extends JScrollPane implements ActionListener {
          }
          DeriveMetricsPane.selectTrial = null;
          trialsSelected.setText("<html> <p> The selected expressions will be applied to \n "+
-               "<br/all the trials in the \""+selectExp.getName()
-               +"\" experiment \n<br/in the \""+selectApp.getName()+"\" application. \n </p> ");
+               "<br/>all the trials in the \""+selectExp.getName()
+               +"\" experiment \n<br/>in the \""+selectApp.getName()+"\" application. \n </p> ");
       }else if(selection instanceof Trial){
          selectTrial = (Trial)selection;
          ListIterator<Application> apps = server.getApplicationList();
@@ -405,8 +405,8 @@ public class DeriveMetricsPane extends JScrollPane implements ActionListener {
             }
          }
          trialsSelected.setText("<html> <p> The selected expressions will be applied to "+
-               "the \""+selectTrial.getName() +"\" trial \n <br/from the \""+selectExp.getName()
-               +"\" experiment\n <br/ from the \""+selectApp.getName()+"\" application.\n</p>");
+               "the \""+selectTrial.getName() +"\" trial \n <br/>from the \""+selectExp.getName()
+               +"\" experiment\n <br/> from the \""+selectApp.getName()+"\" application.\n</p>");
       }
 
       if(selectTrial !=null){
@@ -712,10 +712,10 @@ public class DeriveMetricsPane extends JScrollPane implements ActionListener {
          message += "all the trials in the \""+selectExp.getName()
          +"\" experiment in the \""+selectApp.getName()+"\" application?";
       }else if(selectApp !=null){
-         message += "all the trials in the all of the exepriments in the \"" +selectApp.getName()+"\" application?";
+         message += "all the trials in all of the experiments in the \"" +selectApp.getName()+"\" application?";
       }else{
          JOptionPane.showMessageDialog(this,
-               "Please select a trial, exerpriment, or application.",
+               "Please select a trial, experiment, or application.",
                "Warning",JOptionPane.WARNING_MESSAGE);
          return;
       }

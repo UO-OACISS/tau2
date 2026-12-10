@@ -104,7 +104,7 @@ public class ChartGUI extends JFrame implements ActionListener {
 	
 	public static ChartGUI getInstance(boolean createIfNot) {
 		if (theInstance == null && createIfNot) {
-			theInstance = new ChartGUI("Scalabilty Chart Control Center", PerfExplorerClient.getMainFrame().getListener());
+			theInstance = new ChartGUI("Scalability Chart Control Center", PerfExplorerClient.getMainFrame().getListener());
 		}
 		return theInstance;
 	}

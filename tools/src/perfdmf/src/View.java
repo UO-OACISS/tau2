@@ -253,7 +253,7 @@ public class View implements Serializable {
 	 public static final String STRING_CONTAINS = "contains";
 	 public static final String STRING_EXACTLY = "is exactly";
 	 public static final String STRING_NOT = "does not contain";
-	 public static final String STRING_BEGINS = "beings with";
+	 public static final String STRING_BEGINS = "begins with";
 	
 	 public static final String NUMBER_EQUAL = "is equal to";
 	 public static final String NUMBER_NOT = "is not equal to";

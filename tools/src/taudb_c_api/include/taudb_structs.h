@@ -3,7 +3,6 @@
 
 #include "time.h"
 #include "uthash.h"
-#include "taudb_structs.h"
 
 #if defined __TAUDB_POSTGRESQL__
 #include "libpq-fe.h"

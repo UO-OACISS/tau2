@@ -85,7 +85,7 @@ public class ChartPane extends JScrollPane implements ActionListener {
 
 	JRadioButton valueRB = new JRadioButton("Value Chart");
 	JRadioButton scalaRB = new JRadioButton("Scalability Chart");
-	JRadioButton efficRB = new JRadioButton("Efficency Chart");
+	JRadioButton efficRB = new JRadioButton("Efficiency Chart");
 	ButtonGroup chartType = new ButtonGroup();
 
 	JRadioButton strongScaling = new JRadioButton("Strong Scaling");

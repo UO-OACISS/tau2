@@ -7,7 +7,7 @@ import edu.uoregon.tau.perfdmf.Experiment;
 
 public class CreateExperiment {
 
-    private static String APP_USAGE = "USAGE: perfdmf_loadapp [{-g, --configFile} configFile] [{-c, --config} configuration_name] [{-h,--help}] {-a,--applicationid} applicationID {-n,--name} name\n";
+    private static String APP_USAGE = "USAGE: perfdmf_createexp [{-g, --configFile} configFile] [{-c, --config} configuration_name] [{-h,--help}] {-a,--applicationid} applicationID {-n,--name} name\n";
 
     private DatabaseAPI session;
 

@@ -247,7 +247,7 @@ public class Tau2Slog2
             return Integer.parseInt( size_str );
     }
 
-    private static String help_msg = "\nUsage: tau2slog "
+    private static String help_msg = "\nUsage: tau2slog2 "
                                    + "[options] <tau_trc_file> <tau_edf_file> -o <output.slog2>\n"
                                    + " options: \n"
                                    + "\t [-h|--h|-help|--help]             "

@@ -427,7 +427,7 @@ public class ParaProfUtils {
         	printLibjoglError(parentFrame,e);
         } catch (UnsupportedClassVersionError e) {
             JOptionPane.showMessageDialog(parentFrame,
-                    "Unsupported class version.  Are you sure you're using Java 1.4 or above?");
+                    "Unsupported class version.  Are you sure you're using Java 8 or above?");
         } catch (Exception gle) {
             new ParaProfErrorDialog("Unable to initialize OpenGL: ", gle);
         }
@@ -440,8 +440,8 @@ public class ParaProfUtils {
     
     public static void show3dVisualization(ParaProfTrial ppTrial,JFrame parentFrame){
         if (JVMDependent.version.equals("1.3")) {
-            JOptionPane.showMessageDialog(parentFrame, "3D Visualization requires Java 1.4 or above\n"
-                    + "Please make sure Java 1.4 is in your path, then reconfigure TAU and re-run ParaProf");
+            JOptionPane.showMessageDialog(parentFrame, "3D Visualization requires Java 8 or above\n"
+                    + "Please make sure Java 8 or above is in your path, then reconfigure TAU and re-run ParaProf");
             return;
         }
 
@@ -462,7 +462,7 @@ public class ParaProfUtils {
            printLibjoglError(parentFrame,e);
         } catch (UnsupportedClassVersionError e) {
             JOptionPane.showMessageDialog(parentFrame,
-                    "Unsupported class version.  Are you sure you're using Java 1.4 or above?");
+                    "Unsupported class version.  Are you sure you're using Java 8 or above?");
         } catch (Exception gle) {
             new ParaProfErrorDialog("Unable to initialize OpenGL: ", gle);
         }
