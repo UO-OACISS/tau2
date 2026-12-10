@@ -1,6 +1,4 @@
 #!/bin/bash
-TAUROOT=/Users/khuck/src/tau2
-MACHINE=apple
 
 if [ $# -ne 3 ]; then 
 	echo ""

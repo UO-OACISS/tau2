@@ -19,10 +19,10 @@ osname=`uname`
 # Usage message
 if [ $# -lt 2 ] ; then
     echo "Usage: $0 compiler [configure|build|test|clean] config"
-    echo "Exmple: $0 gcc configure base"
-    echo "Exmple: $0 icc build mpi"
-    echo "Exmple: $0 pgcc test cuda"
-    kill -INT $$
+    echo "Example: $0 gcc configure base"
+    echo "Example: $0 icc build mpi"
+    echo "Example: $0 pgcc test cuda"
+    return 1 2>/dev/null || exit 1
 fi
 
 compiler=$1
@@ -32,7 +32,7 @@ if [ -f ${tauroot}/tests/configs/${myhost}.${compiler}.settings ] ; then
     source ${tauroot}/tests/configs/${myhost}.${compiler}.settings
 else
     echo "${tauroot}/tests/configs/${myhost}.${compiler}.settings not found."
-    kill -INT $$
+    return 1 2>/dev/null || exit 1
 fi
 
 cd ${tauroot}

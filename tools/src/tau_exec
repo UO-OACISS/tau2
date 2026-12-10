@@ -127,13 +127,13 @@ usage()
   echo "        -cupti_pc     Track GPU events via CUPTI and enables PC Sampling(Also see env. variable TAU_CUPTI_API)"
   echo "        -nccl         Track NCCL events."
   echo "        -opencl       Track GPU events via OpenCL"
-  echo "        -openacc      Track GPU events via OpenACC (currently PGI only)"
+  echo "        -openacc      Track GPU events via OpenACC"
   echo "        -rocm         Track ROCm events via rocprofiler "
   echo "        -rocm_pc      Track ROCm PC Sampling events"
   echo "        -rocm_pc_host Track ROCm PC Sampling events using host trap approach."
-  echo "        -rocm_pc_stoc Track ROCm PC Sampling events using stochastic approach (detects issues instructions and stalls)."
+  echo "        -rocm_pc_stoc Track ROCm PC Sampling events using stochastic approach (detects issued instructions and stalls)."
   echo "        -l0           Track Intel GPU  events via Level Zero profiler."
-  echo "        -l0_pc        Track Intel GPU PC Sampling events events via Level Zero profiler (detects stalls)."
+  echo "        -l0_pc        Track Intel GPU PC Sampling events via Level Zero profiler (detects stalls)."
   echo "        -ompt         Track OpenMP events via OMPT interface"
   echo "        -oneapi       Track Intel OneAPI Level Zero events"
   echo "        -power        Track power events via PAPI's perf RAPL interface"
@@ -150,7 +150,7 @@ usage()
   echo "        -ptts-stop=<addr>  Address at which to stop a PTTS sampling region"
   echo "        -ptts-report-flags=<flags> Flags to pass to PTTS report_ts command. Overrides TAU_TS_REPORT_FLAGS env. var."
   echo "        -ebs          Enable event-based sampling"
-  echo "        -ebs_period=<count> Sampling period (default 1000)"
+  echo "        -ebs_period=<count> Sampling period (default 10000)"
   echo "        -ebs_source=<counter> Counter (default itimer)"
   echo "        -ebs_resolution=<file|function|line> Choose sampling granularity."
   echo "        -ebs_unwind   Enable callstack unwinding for sampling"
@@ -172,7 +172,7 @@ if [ $python_wrapper = "true" ] ; then
 fi
 if [ $julia_wrapper = "true" ] ; then
   echo "        -julia-llvm   Use the LLVM-plugin Julia instrumentation backend (default)"
-  echo "        -julia-legacy Use the legacy AbstractInterpreter Julia backend (requires a TAU build with -julia-legacy)"
+  echo "        -julia-legacy Use the legacy AbstractInterpreter Julia backend (requires a TAU build with -julia_legacy)"
   echo "        -tau-julia-interpreter=<\"julia\"> path of julia interpreter (default: the one TAU was configured with)"
   echo "        -[no-]timeroutputs  Whether to instrument TimerOutputs.jl regions"
 fi
@@ -1318,7 +1318,7 @@ fi
 # libunwind, albeit not in any of the functions that TAU itself uses,
 # so we can substitute TAU's libunwind with Julia's, but we *can't* go
 # the other way -- substituting Julia's libunwind with TAU's will cause
-# Julia to segfault. Optionally ontrolled with:
+# Julia to segfault. Optionally controlled with:
 #   TAU_JULIA_PRELOAD_UNWIND=0        disable
 #   TAU_JULIA_UNWIND_LIB=<a>[:<b>]    override discovery with explicit paths
 julia_target_bin=""
@@ -1748,7 +1748,7 @@ fi
 if [ $track_ompt = "true" -a -r $BASEDIR/lib/$theBinding/libomp$TAU_SHLIBX ]; then
   TAUEX_LD_PRELOAD=$TAUEX_LD_PRELOAD:$BASEDIR/lib/$theBinding/libomp$TAU_SHLIBX
   if [ $verbose = "true" ]; then
-    echo "Tracking with TAU's OMPT wrapper is enabled by preloading $BASEDIR/lib/$theBinding/libiomp5$TAU_SHLIBX"
+    echo "Tracking with TAU's OMPT wrapper is enabled by preloading $BASEDIR/lib/$theBinding/libomp$TAU_SHLIBX"
   fi
 fi
 

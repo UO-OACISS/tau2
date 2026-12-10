@@ -19,7 +19,7 @@ usage()
 {
     cmd=`basename $0`
     echo ""
-    echo " $cmd - C compiler wrapper for TAU"
+    echo " $cmd - UPC compiler wrapper for TAU"
     echo ""
     echo " Usage: $cmd [-tau_makefile=<tau_stub_makefile>]"
     echo "             [-tau_options=<tau_compiler_opts>] <opts> <file>"
@@ -39,7 +39,7 @@ usage()
     echo "   -tau:show            Do not invoke, just show what would be done"
     echo "   -tau:showcompiler    Show underlying compiler"
     echo "   -tau:showincludes    Show header file options used by the compiler"
-    echo "   -tau:libs    	  Show libraries used by the compiler"
+    echo "   -tau:showlibs        Show libraries used by the compiler"
     echo ""
     echo "TAU_OPTIONS (passed to tau_compiler.sh):"
     echo ""

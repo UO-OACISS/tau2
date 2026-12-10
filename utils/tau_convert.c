@@ -2530,7 +2530,7 @@ int main (int argc, char *argv[])
         fprintf (outfp, "%5ld %12I64u %6d %6d %12G %s\n",
                  intrc.numrec, event_GetTi(&intrc,erec,0), GetNodeId(&intrc,erec), event_GetTid(&intrc,erec,0), event_GetPar(&intrc,erec,0), ptr);
 #else
-        fprintf (outfp, "%5ld %12llu %6d %6d %12 %sG\n",
+        fprintf (outfp, "%5ld %12llu %6d %6d %12G %s\n",
                  intrc.numrec, event_GetTi(&intrc,erec,0), GetNodeId(&intrc,erec), event_GetTid(&intrc,erec,0), event_GetPar(&intrc,erec,0), ptr);
 #endif
         } else {

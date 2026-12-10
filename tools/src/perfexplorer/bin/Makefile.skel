@@ -256,34 +256,34 @@ remake: clean perfexplorer.jar
 ###
 
 runserver: perfexplorer.jar
-	perfexplorer -server
+	perfexplorer --server
 
 runclient: perfexplorer.jar
-	perfexplorer -client
+	perfexplorer --client
 
 runstandalone: perfexplorer.jar
 	perfexplorer
 
 test: perfexplorer.jar
-	perfexplorer -test=all
+	perfexplorer --test=all
 
 testchart: perfexplorer.jar
-	perfexplorer -test=chart
+	perfexplorer --test=chart
 
 testcluster: perfexplorer.jar
-	perfexplorer -test=cluster
+	perfexplorer --test=cluster
 
 testcorrelation: perfexplorer.jar
-	perfexplorer -test=correlation
+	perfexplorer --test=correlation
 
 testviz: perfexplorer.jar
-	perfexplorer -test=viz
+	perfexplorer --test=viz
 
 testviews: perfexplorer.jar
-	perfexplorer -test=views
+	perfexplorer --test=views
 
 testscript: perfexplorer.jar
-	perfexplorer -test=script
+	perfexplorer --test=script
 
 install_old: perfexplorer.jar
 	mkdir -p PerfExplorer-0.1
@@ -439,11 +439,13 @@ webstart: perfexplorer.jar
 
 BOTTOM = '<font size="-1">****************************************************************************<br>Copyright 1997-2009<br> Department of Computer and Information Science, University of Oregon<br> Advanced Computing Laboratory, Los Alamos National Laboratory<br> Juelich Supercomputing Centre, Research Center Juelich, Germany<br><a href="http://tau.uoregon.edu" target="new">http://tau.uoregon.edu</a><br>****************************************************************************<br>Permission to use, copy, modify, and distribute this software and its documentation for any purpose and without fee is hereby granted, provided that the above copyright notice appear in all copies and that both that copyright notice and this permission notice appear in supporting documentation, and that the name of University of Oregon (UO) and Los Alamos National Laboratory (LANL) not be used in advertising or publicity pertaining to distribution of the software without specific, written prior permission.  The University of Oregon and LANL makes no representations about the suitability of this software for any purpose.  It is provided "as is" without express or implied warranty.<br><br>THE UNIVERSITY OF OREGON AND LANL DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO EVENT SHALL THE UNIVERSITY OF OREGON OR LANL BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.<font>'
 
+DOCCHECK_JAR ?= /home/khuck/Download/doccheck1.2b2/doccheck.jar
+
 doccheck: Makefile src/overview.html ${CONSTANT_CLASSES} ${COMMON_CLASSES} ${CLUSTERING_CLASSES} ${SERVER_CLASSES} ${CLIENT_CLASSES} ${CQOS_CLASSES} ${GLUE_CLASSES}
 	rm -rf doccheckOut
 	mkdir doccheckOut
 	${JAVADOC} -sourcepath src \
-	-doclet com.sun.tools.doclets.doccheck.DocCheck -docletpath /home/khuck/Download/doccheck1.2b2/doccheck.jar -J-Xmx20M -d doccheckOut -classlist -docletID -title "DocCheck Sample Code" \
+	-doclet com.sun.tools.doclets.doccheck.DocCheck -docletpath ${DOCCHECK_JAR} -J-Xmx20M -d doccheckOut -classlist -docletID -title "DocCheck Sample Code" \
 	-overview src/overview.html \
 	-classpath ${GLUE_BUILD_CLASSPATH} \
 	-source 1.8 \

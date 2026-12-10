@@ -106,7 +106,7 @@ void print_help()
             "   -R   <filename>: read -c, -m, -i, -d options from options file\n"
             "                    before starting the timestamp corrections, they overwrite\n"
             "                    previous command line options.\n"
-            "                    Options file kann be generated with -w or -W option\n"
+            "                    Options file can be generated with -w or -W option\n"
             "   -r               same as -R but uses default options file name 'timecorrect.opt'\n" 
             "   -v             : output trace statistics\n"
             "   -W   <filename>: write analyzed 'clock difference', 'minimal message delay',\n"
@@ -2433,7 +2433,7 @@ void parse_option(const char ch, const char* val)
         AM_cldiff_default = atof(val);  /*[usec] */
 		if (AM_cldiff_default < 0) 
 		{
-            printf("'-c' option must be positive number");
+            printf("'-c' option must be positive number\n");
 			exit(EXIT_FAILURE);
 		}
         AM_cldiff_default *= 1e-6 / clock_period;
@@ -2442,7 +2442,7 @@ void parse_option(const char ch, const char* val)
         delta_default = atof(val);
         if (delta_default <= 0)
 		{
-            printf("'-d' option must be positive number");
+            printf("'-d' option must be positive number\n");
 			exit(EXIT_FAILURE);
 		}
         delta_default *= 1e-6 / clock_period;
@@ -2451,7 +2451,7 @@ void parse_option(const char ch, const char* val)
         AM_maxerr = atof(val) * 0.01 /*[1%] */ ;
         if (AM_maxerr < 0)
 		{
-            printf("'-e' option must be not negative number");
+            printf("'-e' option must be not negative number\n");
 			exit(EXIT_FAILURE);
 		}
         break;
@@ -2459,19 +2459,19 @@ void parse_option(const char ch, const char* val)
         mmd_factor = atof(val);
         if (mmd_factor <= 0)
 		{
-            printf("'-f' option must be positive number");
+            printf("'-f' option must be positive number\n");
 			exit(EXIT_FAILURE);
 		}
         break;
     case 'i':
         if (3 != sscanf(val, "%d_%d_%lf", &immd_from, &immd_to, &immd_us))
 		{
-            printf("'-i' option: invalid format");
+            printf("'-i' option: invalid format\n");
 			exit(EXIT_FAILURE);
 		}
         if (immd_us <= 0)
 		{
-            printf("'immd_us' must be positive");
+            printf("'immd_us' must be positive\n");
 			exit(EXIT_FAILURE);
 		}
         if ((immd = (immd_entry*) malloc(sizeof(immd_entry))) == NULL)
@@ -2491,7 +2491,7 @@ void parse_option(const char ch, const char* val)
         mmd_default = atof(val);        /*[usec] */
         if (mmd_default <= 0)
 		{
-            printf("'-m' option  must be positive number");
+            printf("'-m' option  must be positive number\n");
 			exit(EXIT_FAILURE);
 		}
         mmd_default *= 1e-6 / clock_period;
@@ -2521,7 +2521,7 @@ void parse_option(const char ch, const char* val)
 	break;
     default:
         print_usage();
-        printf("invalid option: '%c'", ch);
+        printf("invalid option: '%c'\n", ch);
 		exit(EXIT_FAILURE);
     }
 }
@@ -2540,7 +2540,7 @@ void read_options(const char* filename)
     optfile = fopen(filename, "r");
     if (optfile == NULL)
 	{ 
-	printf("Cannot open file %s for reading", filename); 
+	printf("Cannot open file %s for reading\n", filename); 
 	exit(EXIT_FAILURE);
 	} 
 
@@ -2548,7 +2548,7 @@ void read_options(const char* filename)
     {
         if (ret != 2)
 		{ 
-		printf("invalid options file '%s' optname='%s', optvalue='%s'",
+		printf("invalid options file '%s' optname='%s', optvalue='%s'\n",
 		    filename, optname, optvalue); 
 		exit(EXIT_FAILURE);
 		}

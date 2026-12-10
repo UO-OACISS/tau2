@@ -799,13 +799,13 @@ int main(int argc, char **argv)
     /* main program: Usage app <trc> <edf> [-a] [-nomessage] */
     if (argc < 4)
     {
-        printf("Usage: %s <TAU trace> <edf file> <out file> [-n streams] [-nomessage]  [-z] [-v]\n",
+        printf("Usage: %s <TAU trace> <edf file> <out file> [-nomessage] [-z] [-v]\n",
         argv[0]);
         //    printf(" -n <streams> : Specifies the number of output streams (default 1)\n");
         printf(" -nomessage : Suppress printing of message information in the trace\n");
         printf(" -z : Enable compression of trace files. By default it is uncompressed.\n");
         printf(" -v         : Verbose\n");
-        printf(" Trace format of <out file> is OTF \n");
+        printf(" Trace format of <out file> is OTF2 \n");
 
         printf(" e.g.,\n");
         printf(" %s merged.trc tau.edf app\n", argv[0]);
@@ -829,23 +829,27 @@ int main(int argc, char **argv)
         default:
             if (strcmp(argv[i], "-n")==0)
             {
-                num_streams = atoi(argv[i+1]);
-                i++;
+                if (i + 1 < argc) {
+                    num_streams = atoi(argv[i+1]);
+                    i++;
+                }
             }
-            if (strcmp(argv[i], "-s")==0)
+            else if (strcmp(argv[i], "-s")==0)
             {
-                num_nodes = atoi(argv[i+1]);
-                i++;
+                if (i + 1 < argc) {
+                    num_nodes = atoi(argv[i+1]);
+                    i++;
+                }
             }
-            if (strcmp(argv[i], "-nomessage")==0)
+            else if (strcmp(argv[i], "-nomessage")==0)
             {
                 no_message_flag = 1;
             }
-            if (strcmp(argv[i], "-z")==0)
+            else if (strcmp(argv[i], "-z")==0)
             {
                 compress_flag = OTF2_COMPRESSION_ZLIB;
             }
-            if (strcmp(argv[i], "-v") == 0)
+            else if (strcmp(argv[i], "-v") == 0)
             {
                 debugPrint = 1;
             }

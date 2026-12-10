@@ -30,7 +30,7 @@ install:
 
 # Compile the LLVM one separately
 llvm:
-	cd $(LLVM) && $(MAKE) "MAKE=$(MAKE)" install ) || exit $$?
+	( cd $(LLVM) && $(MAKE) "MAKE=$(MAKE)" install ) || exit $$?
 
 clean:
 	@for i in ${SUBDIR}; do (cd $$i; $(MAKE) "MAKE=$(MAKE)" clean || exit 0); done

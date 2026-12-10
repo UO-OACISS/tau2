@@ -155,8 +155,8 @@ printUsage () {
     echo -e "  -optDisable\t\t\tDisable instrumentation during compilation, do NOT link in the TAU libs"
     echo -e "  -optOpariDir=\"<path>\"\t\tSpecifies the location of the Opari directory"
     echo -e "  -optOpariOpts=\"\"\t\tSpecifies optional arguments to the Opari tool"
-    echo -e "  -optOpariNoInit=\"\"\t\t Do not initlize the POMP2 regions."
-    echo -e "  -optOpariLibs=\"\"\t\t Specifies the libraries that have POMP2 regions. (Overrides optOpariNoInit"
+    echo -e "  -optOpariNoInit\t\t Do not initialize the POMP2 regions."
+    echo -e "  -optOpariLibs=\"\"\t\t Specifies the libraries that have POMP2 regions. (Overrides optOpariNoInit)"
     echo -e "  -optOpariReset=\"\"\t\tResets options passed to the Opari tool"
     echo -e "  -optOpari2Tool=\"<path/opari2>\"\tSpecifies the location of the Opari tool"
     echo -e "  -optOpari2ConfigTool=\"<path/opari2-config>\"\tSpecifies the location of the Opari tool"
@@ -263,7 +263,7 @@ evalLLVMcompiler() {
 # Modifies globals: extraopt
 set_fortran_compinst_extraopt() {
     if echo "$optCompInstFortranOption" | grep -q "TAU_NO_FORTRAN_COMPINST"; then
-        echo "Error: Compiler-based instrumentation is not supported for this Fortran compiler. Use PDT source instrumentation (-optPDT) instead."
+        echo "Error: Compiler-based instrumentation is not supported for this Fortran compiler. Use PDT source instrumentation (-optPDTInst) instead."
         extraopt=""
         echoIfDebug "Cleared extraopt due to TAU_NO_FORTRAN_COMPINST sentinel"
         return 1
@@ -709,7 +709,7 @@ for arg in "$@" ; do
 
         	   -optNoTrackPthread)
         		trackPthread=$FALSE
-        		echoIfDebug "NOTE: turning TrackPthread on"
+        		echoIfDebug "NOTE: turning TrackPthread off"
         		# use the wrapper link_options.tau during linking
         		;;
 

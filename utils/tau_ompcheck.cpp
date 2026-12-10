@@ -1151,7 +1151,7 @@ void placeDirective(Directive directive)
 }
 void printHelp()
 {
-  cout << "Usage: tau_ompcheck pdbfile soucrefile [-v|-d|-o outfile]" << endl;
+  cout << "Usage: tau_ompcheck pdbfile sourcefile [-v|-d|-o outfile]" << endl;
   cout << endl;
   cout << "Finds uncompleted do/for omp directives and inserts closing" << endl;
   cout << "directives for each one uncompleted. do/for directives are" << endl;
@@ -1160,14 +1160,14 @@ void printHelp()
   cout << endl;
   cout << "Arguments: " << endl;
   cout << "pdbfile:     A pdbfile generated from the source file you wish to check." << endl;
-  cout << "             This pdbfile must contain comments form which the omp" << endl;
+  cout << "             This pdbfile must contain comments from which the omp" << endl;
   cout << "             directives are gathered. See pdbcomment for information on" << endl;
   cout << "             how to obtain comment from a pdbfile." << endl;
-  cout << "sourcefile:  A fortran, C or C++ source file to analyized." << endl;
+  cout << "sourcefile:  A Fortran source file to analyze." << endl;
   cout << endl;
   cout << "Options:" << endl; 
   cout << "-v           verbose output." << endl;
-  cout << "-d           debuging information, we suggest you pipe this" << endl;
+  cout << "-d           debugging information, we suggest you pipe this" << endl;
   cout << "             unrestrained output to a file." << endl;
   cout << "-o outfile   write the output to the specified outfile." << endl;
 }
@@ -1261,7 +1261,7 @@ int main(int argc, char *argv[])
             r!=p.getFRoutineVec().end(); r++)
           {
             if (verbosity >= Verbose)
-              cerr << "preprocesing rountine: " << (*r)->name() << endl;
+              cerr << "preprocessing routine: " << (*r)->name() << endl;
             if ((*r)->body() != NULL && (*r)->kind() != pdbItem::RO_EXT)
             {
               if (verbosity >= Verbose)
