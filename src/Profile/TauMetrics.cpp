@@ -120,8 +120,13 @@ static int nfunctions = 0;
 /* traceMetric in the index used for the trace metric (might not be zero) */
 static int traceMetric = 0;
 
-/* array of function pointers used to get metric data */
-static tau_function functionArray[TAU_MAX_METRICS];
+/* array of metric readers (function pointer + starting offset in values[])
+ * stored together so hot-path reads touch a single cache line */
+struct TauMetricReader {
+    tau_function fn;
+    int offset;
+};
+static TauMetricReader metricReaders[TAU_MAX_METRICS];
 
 /* gtod based initial timestamp, used for snapshots and other stuff */
 static x_uint64 initialTimeStamp = 0L;
@@ -197,8 +202,7 @@ static void metricv_add(const char *name) {
         // Check if metric is a CUPTI metric we can calculate on this device
         CUpti_MetricID metricID;
         result = cuptiMetricGetIdFromName(device, name, &metricID);
-        cupti_metric = (result == CUPTI_SUCCESS);
-        if (!cupti_metric) continue;
+        if (result != CUPTI_SUCCESS) continue;
 
         // Get the device name to be used in the event name below
         cudaGetDeviceProperties(&deviceProps, dev);
@@ -209,6 +213,7 @@ static void metricv_add(const char *name) {
         if (tau_cuda_device_name && strcmp(tau_cuda_device_name, device_name.c_str())) {
             continue;
         }
+        cupti_metric = 1;
 
         // Get the list of events required to calculate this metric on this device
         uint32_t numMetricEvents;
@@ -293,34 +298,77 @@ static void metricv_add(const char *name) {
 }
 
 /*********************************************************************
- * This routine will reorder the metrics so that the PAPI ones all come last
+ * Delete metric at index idx, keeping parallel arrays and traceMetric in sync
+ ********************************************************************/
+static void delete_metric(int idx) {
+    if (idx < 0 || idx >= nmetrics) {
+        return;
+    }
+    free(metricv[idx]);
+    for (int j = idx; j < nmetrics - 1; j++) {
+        metricv[j] = metricv[j + 1];
+        eventsv[j] = eventsv[j + 1];
+        cumetric[j] = cumetric[j + 1];
+        TauMetrics_atomicMetrics[j] = TauMetrics_atomicMetrics[j + 1];
+    }
+    nmetrics--;
+    metricv[nmetrics] = NULL;
+    eventsv[nmetrics] = 0;
+    cumetric[nmetrics] = TAU_METRIC_NOT_CUPTI;
+    TauMetrics_atomicMetrics[nmetrics] = NULL;
+
+    if (idx < traceMetric) {
+        traceMetric--;
+    } else if (idx == traceMetric) {
+        traceMetric = 0;
+    }
+}
+
+/*********************************************************************
+ * Reorder metrics so that entries matching pred() all come last,
+ * preserving relative order and keeping parallel arrays & traceMetric in sync.
  * Note: traceMetric must already be set
  ********************************************************************/
-static void reorder_metrics(const char *match) {
+typedef int (*metric_predicate_fn)(const char *);
+
+static void reorder_metrics(metric_predicate_fn pred) {
+    if (nmetrics <= 1) {
+        return;
+    }
     char *newMetricV[TAU_MAX_METRICS];
+    int newEventsV[TAU_MAX_METRICS];
+    TauMetricCuptiFlag newCuMetric[TAU_MAX_METRICS];
     int idx = 0;
     int newTraceMetric = 0;
 
     for (int i = 0; i < nmetrics; i++) {
-        if (strncmp(match, metricv[i], strlen(match)) != 0) {
-            newMetricV[idx++] = metricv[i];
+        if (!pred(metricv[i])) {
+            if (i == traceMetric) {
+                newTraceMetric = idx;
+            }
+            newMetricV[idx] = metricv[i];
+            newEventsV[idx] = eventsv[i];
+            newCuMetric[idx] = cumetric[i];
+            idx++;
         }
     }
 
     for (int i = 0; i < nmetrics; i++) {
-        if (strncmp(match, metricv[i], strlen(match)) == 0) {
-            newMetricV[idx++] = metricv[i];
-        }
-    }
-
-    for (int i = 0; i < nmetrics; i++) {
-        if (strcasecmp(newMetricV[i], metricv[traceMetric]) == 0) {
-            newTraceMetric = i;
+        if (pred(metricv[i])) {
+            if (i == traceMetric) {
+                newTraceMetric = idx;
+            }
+            newMetricV[idx] = metricv[i];
+            newEventsV[idx] = eventsv[i];
+            newCuMetric[idx] = cumetric[i];
+            idx++;
         }
     }
 
     for (int i = 0; i < nmetrics; i++) {
         metricv[i] = newMetricV[i];
+        eventsv[i] = newEventsV[i];
+        cumetric[i] = newCuMetric[i];
     }
 
     traceMetric = newTraceMetric;
@@ -333,8 +381,8 @@ static void read_env_vars() {
     const char *token;
     const char *taumetrics = TauEnv_get_metrics();
     char *ptr, *ptr2;
-    int len = strlen(taumetrics);
-    int i;
+    size_t len = taumetrics ? strlen(taumetrics) : 0;
+    size_t i;
     bool alt_delimiter_found = false;
 
     if (taumetrics && len == 0) {
@@ -352,11 +400,15 @@ static void read_env_vars() {
         }
         for (ptr = metrics; *ptr; ptr++) {
             if (*ptr == '\\') {
-                /* escaped, skip over */
-                for (ptr2 = ptr; *(ptr2); ptr2++) {
+                /* escaped, shift left over the backslash */
+                for (ptr2 = ptr; *ptr2; ptr2++) {
                     *ptr2 = *(ptr2 + 1);
                 }
-                ptr++;
+                /* *ptr is now the escaped char (skipped by the loop's ptr++),
+                   or '\0' if there was a trailing backslash. */
+                if (*ptr == '\0') {
+                    break;
+                }
             } else {
                 if (alt_delimiter_found) {
                     //printf("Alt_delimiter = %d, ptr = %c\n", alt_delimiter_found, *ptr);
@@ -379,9 +431,10 @@ static void read_env_vars() {
             metricv_add(token);
             token = strtok(NULL, "^");
         }
+        free(metrics);
     } else {
         char counterName[256];
-        for (int i = 1; i < 26; i++) {
+        for (int i = 1; i <= TAU_MAX_METRICS; i++) {
             snprintf(counterName, sizeof(counterName),  "COUNTER%d", i);
             char *metric = getenv(counterName);
             if (metric && strlen(metric) == 0) {
@@ -414,7 +467,7 @@ static void read_env_vars() {
 static void TauMetrics_initializeKTAU() {
     for (int i = 0; i < nmetrics; i++) {
         int cType = 0;
-        if (strncmp("KTAU", metricv[i], 4) == 0) {
+        if (strncmp("KTAU_", metricv[i], 5) == 0 && metricv[i][5] != '\0') {
             if (strstr(metricv[i], "KTAU_INCL_") != NULL) {
                 cType = KTAU_SHCTR_TYPE_INCL;
             } else if (strstr(metricv[i], "KTAU_NUM_") != NULL) {
@@ -422,18 +475,28 @@ static void TauMetrics_initializeKTAU() {
             } else {
                 cType = KTAU_SHCTR_TYPE_EXCL;
             }
-            char *metric = strdup(metricv[i]);
-            metric = metric + 5; /* strip "KTAU_" */
-            KtauCounters::addCounter(metric, cType);
+            char *metricDup = strdup(metricv[i]);
+            KtauCounters::addCounter(metricDup + 5, cType); /* strip "KTAU_" */
+            free(metricDup);
         }
     }
 }
 #endif
 
 /*********************************************************************
+ * Query if a string is a KTAU metric
+ ********************************************************************/
+static int is_ktau_metric(const char *str) {
+    if (strncmp("KTAU", str, 4) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/*********************************************************************
  * Query if a string is a PAPI metric
  ********************************************************************/
-static int is_papi_metric(char *str) {
+static int is_papi_metric(const char *str) {
     if (strncmp("PAPI", str, 4) == 0) {
         if (strcasecmp(str, "PAPI_TIME") != 0
                 && strcasecmp(str, "PAPI_VIRTUAL_TIME") != 0) {
@@ -446,7 +509,7 @@ static int is_papi_metric(char *str) {
 /*********************************************************************
  * Query if a string is a LIKWID metric
  ********************************************************************/
-static int is_likwid_metric(char *str) {
+static int is_likwid_metric(const char *str) {
     if (strncmp("LIKWID", str, 6) == 0) {
 
         return 1;
@@ -535,7 +598,6 @@ static void initialize_functionArray() {
 
     int likwid_available = 0;
 #ifdef TAU_LIKWID
-    int usingLIKWID = 0;
     likwid_available = 1;
     int add = 0;
     int temp[1] = {0};
@@ -544,29 +606,58 @@ static void initialize_functionArray() {
     TAU_VERBOSE("perfmon_init %d\n", ret);
     for (int i = 0; i < nmetrics; i++) {
         if (is_likwid_metric(metricv[i]) && (!strstr(metricv[i], ":"))) {
+            if (strncmp(metricv[i], "LIKWID_", 7) != 0 || metricv[i][7] == '\0') {
+                fprintf(stderr, "TAU: Error: Invalid LIKWID metric: %s\n", metricv[i]);
+                delete_metric(i);
+                i--;
+                continue;
+            }
             TAU_VERBOSE("Adding %s temporarily\n", &metricv[i][7]);
             int gid = perfmon_addEventSet(&metricv[i][7]);
-            TAU_VERBOSE("GID %d numEvents %d\n", gid, perfmon_getNumberOfEvents(gid));
-            for (int j = 0; j < perfmon_getNumberOfEvents(gid); j++)
-            {
+            int numEvents = (gid >= 0) ? perfmon_getNumberOfEvents(gid) : 0;
+            TAU_VERBOSE("GID %d numEvents %d\n", gid, numEvents);
+            if (gid < 0 || numEvents <= 0) {
+                fprintf(stderr, "TAU: Error: Invalid LIKWID event group: %s\n", metricv[i]);
+                delete_metric(i);
+                i--;
+                continue;
+            }
+            int addedHere = 0;
+            for (int j = 0; j < numEvents; j++) {
                 char foo[1024];
-                int ret = snprintf(foo, 1023, "LIKWID_%s:%s", perfmon_getEventName(gid, j), perfmon_getCounterName(gid, j));
-                if (ret > 0)
-                {
-                    foo[ret] = '\0';
-
+                int n = snprintf(foo, sizeof(foo), "LIKWID_%s:%s", perfmon_getEventName(gid, j), perfmon_getCounterName(gid, j));
+                if (n > 0) {
+                    if (nmetrics + add >= TAU_MAX_METRICS) {
+                        fprintf(stderr,
+                                "TAU: Error: Number of counters exceeds TAU_MAX_METRICS (%d), "
+                                "please rerun with fewer metrics or reconfigure TAU with -useropt=\"-DTAU_MAX_METRICS=<higher number> -DTAU_MAX_COUNTERS=<higher number>\".\n",
+                                TAU_MAX_METRICS);
+                        exit(EXIT_FAILURE);
+                    }
                     TAU_VERBOSE("Adding %s at %d\n", foo, nmetrics + add);
                     metricv[nmetrics + add] = strdup(foo);
+                    eventsv[nmetrics + add] = 0;
+                    cumetric[nmetrics + add] = TAU_METRIC_NOT_CUPTI;
                     add++;
+                    addedHere++;
                 }
             }
-            free(metricv[i]);
-            metricv[i] = metricv[nmetrics];
-            for (int j = nmetrics; j < nmetrics+add-1; j++)
-            {
-                metricv[j] = metricv[j+1];
+            if (addedHere > 0) {
+                int firstNew = nmetrics + add - addedHere;
+                free(metricv[i]);
+                metricv[i] = metricv[firstNew];
+                eventsv[i] = eventsv[firstNew];
+                cumetric[i] = cumetric[firstNew];
+                for (int j = firstNew; j < nmetrics + add - 1; j++) {
+                    metricv[j] = metricv[j + 1];
+                    eventsv[j] = eventsv[j + 1];
+                    cumetric[j] = cumetric[j + 1];
+                }
+                add--;
+            } else {
+                delete_metric(i);
+                i--;
             }
-            add--;
         }
     }
     perfmon_finalize();
@@ -574,63 +665,90 @@ static void initialize_functionArray() {
     nmetrics += add;
 #endif
 
+    /* Partition metricv[] into contiguous blocks:
+     *   [ non-batch metrics | PAPI hw counters | LIKWID counters | KTAU counters ]
+     * matching the order in which readers are registered in functionArray[]. */
+    reorder_metrics(is_papi_metric);
+    reorder_metrics(is_likwid_metric);
+    reorder_metrics(is_ktau_metric);
+
+    bool hadOffloadMetric = false;
 
     for (int i = 0; i < nmetrics; i++) {
         found = 1;
         if (strcasecmp(metricv[i], "LOGICAL_CLOCK") == 0) {
-            functionArray[pos++] = metric_read_logicalClock;
+            metricReaders[pos].fn = metric_read_logicalClock;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "USER_CLOCK") == 0) {
-            functionArray[pos++] = metric_read_userClock;
+            metricReaders[pos].fn = metric_read_userClock;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "GET_TIME_OF_DAY") == 0) {
-            functionArray[pos++] = metric_read_gettimeofday;
+            metricReaders[pos].fn = metric_read_gettimeofday;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "CLOCK_GET_TIME") == 0) {
-            functionArray[pos++] = metric_read_clock_gettime;
+            metricReaders[pos].fn = metric_read_clock_gettime;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "TIME") == 0) {
-            functionArray[pos++] = metric_read_gettimeofday;
+            metricReaders[pos].fn = metric_read_gettimeofday;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "CPU_TIME") == 0) {
-            functionArray[pos++] = metric_read_cputime;
+            metricReaders[pos].fn = metric_read_cputime;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "ENERGY") == 0) {
-            functionArray[pos++] = metric_read_cpuenergy;
+            metricReaders[pos].fn = metric_read_cpuenergy;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "ACCEL_ENERGY") == 0) {
-            functionArray[pos++] = metric_read_accelenergy;
+            metricReaders[pos].fn = metric_read_accelenergy;
+            metricReaders[pos++].offset = i;
 #ifdef TAU_LINUX_TIMERS
         } else if (strcasecmp(metricv[i], "LINUX_TIMERS") == 0) {
-            functionArray[pos++] = metric_read_linuxtimers;
+            metricReaders[pos].fn = metric_read_linuxtimers;
+            metricReaders[pos++].offset = i;
 #endif
         } else if (strcasecmp(metricv[i], "BGL_TIMERS") == 0) {
-            functionArray[pos++] = metric_read_bgtimers;
+            metricReaders[pos].fn = metric_read_bgtimers;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "BGP_TIMERS") == 0) {
-            functionArray[pos++] = metric_read_bgtimers;
+            metricReaders[pos].fn = metric_read_bgtimers;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "BGQ_TIMERS") == 0) {
-            functionArray[pos++] = metric_read_bgtimers;
+            metricReaders[pos].fn = metric_read_bgtimers;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "CRAY_TIMERS") == 0) {
-            functionArray[pos++] = metric_read_craytimers;
+            metricReaders[pos].fn = metric_read_craytimers;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "TAU_MPI_MESSAGE_SIZE") == 0) {
-            functionArray[pos++] = metric_read_messagesize;
+            metricReaders[pos].fn = metric_read_messagesize;
+            metricReaders[pos++].offset = i;
 #ifdef TAU_CUPTI
         } else if (is_cupti_event(metricv[i])) {
             /* CUPTI handled separately */
             /* setup CUPTI metrics */
             //functionArray[pos++] = metric_read_cupti;
-            Tau_CuptiLayer_register_string(metricv[i], pos);
-            TauMetrics_atomicMetrics[pos] = metricv[i];
-            functionArray[pos++] = metric_read_cupti;
+            Tau_CuptiLayer_register_string(metricv[i], i);
+            TauMetrics_atomicMetrics[i] = metricv[i];
+            metricReaders[pos].fn = metric_read_cupti;
+            metricReaders[pos++].offset = i;
         } else if(is_cupti_metric(metricv[i])) {
             /* Cupti metrics handled separately */
 #endif //TAU_CUPTI
 #ifdef TAU_PAPI
         } else if (strcasecmp(metricv[i], "P_WALL_CLOCK_TIME") == 0) {
             usingPAPI = 1;
-            functionArray[pos++] = metric_read_papiwallclock;
+            metricReaders[pos].fn = metric_read_papiwallclock;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "PAPI_TIME") == 0) {
             usingPAPI = 1;
-            functionArray[pos++] = metric_read_papiwallclock;
+            metricReaders[pos].fn = metric_read_papiwallclock;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "P_VIRTUAL_TIME") == 0) {
             usingPAPI = 1;
-            functionArray[pos++] = metric_read_papivirtual;
+            metricReaders[pos].fn = metric_read_papivirtual;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "PAPI_VIRTUAL_TIME") == 0) {
             usingPAPI = 1;
-            functionArray[pos++] = metric_read_papivirtual;
+            metricReaders[pos].fn = metric_read_papivirtual;
+            metricReaders[pos++].offset = i;
 #endif /* TAU_PAPI */
         //We don't want l0 metrics to be treated as other metrics
         // L0 hs the metric logic, we only want to detect the metric
@@ -639,43 +757,33 @@ static void initialize_functionArray() {
         } else if (is_l0_metric(metricv[i])){
             #ifdef L0METRICS
             TauEnv_set_l0_metric(metricv[i]);
-
-            /* Delete the metric */
-            for (int j = i; j < nmetrics - 1; j++) {
-                metricv[j] = metricv[j + 1];
-            }
-            nmetrics--;
+            hadOffloadMetric = true;
+            delete_metric(i);
             i--;
             found = 0;
             #endif //L0METRICS
         } else if (is_rocm_metric(metricv[i])){
             TauEnv_set_rocsdk_metric(metricv[i]);
-            /* Delete the metric */
-            for (int j = i; j < nmetrics - 1; j++) {
-                metricv[j] = metricv[j + 1];
-            }
-            nmetrics--;
+            hadOffloadMetric = true;
+            delete_metric(i);
             i--;
             found = 0;
         }else if (strcasecmp(metricv[i], "TAUGPU_TIME") == 0) {
-            functionArray[pos++] = metric_read_cudatime;
+            metricReaders[pos].fn = metric_read_cudatime;
+            metricReaders[pos++].offset = i;
         } else if (strcasecmp(metricv[i], "MEMORY_DELTA") == 0) {
-            functionArray[pos++] = metric_read_memory;
+            metricReaders[pos].fn = metric_read_memory;
+            metricReaders[pos++].offset = i;
         } else {
             if (papi_available && is_papi_metric(metricv[i])) {
                 /* PAPI handled separately */
             } else if (likwid_available && is_likwid_metric(metricv[i])) {
                 /* LIKWID handled separately */
-            } else if (ktau && strncmp("KTAU", metricv[i], 4) == 0) {
+            } else if (ktau && is_ktau_metric(metricv[i])) {
                 /* KTAU handled separately */
             } else {
                 fprintf(stderr, "TAU: Error: Unknown metric: %s\n", metricv[i]);
-
-                /* Delete the metric */
-                for (int j = i; j < nmetrics - 1; j++) {
-                    metricv[j] = metricv[j + 1];
-                }
-                nmetrics--;
+                delete_metric(i);
                 i--;
                 found = 0;
 
@@ -689,121 +797,105 @@ static void initialize_functionArray() {
         }
     }
 
-    /* check if we are using PAPI */
+#ifdef TAU_PAPI
+    /* Check if any PAPI hardware counter metrics were requested */
     for (int i = 0; i < nmetrics; i++) {
         if (is_papi_metric(metricv[i])) {
-            functionArray[pos++] = metric_read_papi;
-#ifdef TAU_PAPI
             usingPAPI = 1;
-#endif /* TAU_PAPI */
             break;
         }
     }
-        /* check if we are using LIKWID */
-        for (int i = 0; i < nmetrics; i++) {
-            if (is_likwid_metric(metricv[i])) {
-                functionArray[pos++] = metric_read_likwid;
-                //printf("Added Likwid to functionArray\n");
-#ifdef TAU_LIKWID
-                usingLIKWID = 1;
-#endif /* TAU_LIKWID */
-                break;
+    if (usingPAPI) {
+        PapiLayer::initializePapiLayer();
+    }
+
+    int firstPapiIdx = -1;
+    int numPapiEvents = 0;
+    for (int i = 0; i < nmetrics; i++) {
+        if (is_papi_metric(metricv[i])) {
+            char *metricString = strdup(metricv[i]);
+
+            if (strncmp(metricString, "PAPI_NATIVE_", 12) == 0) {
+                /* Fix the name for a native event */
+                memmove(metricString, metricString + 12, strlen(metricString + 12) + 1);
+            }
+
+            int counterID = PapiLayer::addCounter(metricString);
+            free(metricString);
+            if (counterID == -1) {
+                delete_metric(i);
+                i--;
+            } else {
+                if (firstPapiIdx < 0) {
+                    firstPapiIdx = i;
+                }
+                numPapiEvents++;
             }
         }
+    }
+    if (numPapiEvents > 0) {
+        metricReaders[pos].fn = metric_read_papi;
+        metricReaders[pos++].offset = firstPapiIdx;
+    }
+#endif /* TAU_PAPI */
+
+#ifdef TAU_LIKWID
+    int firstLikwidIdx = -1;
+    int numLikwidEvents = 0;
+    std::string likwidEventString;
+    for (int i = 0; i < nmetrics; i++) {
+        if (is_likwid_metric(metricv[i])) {
+            if (strncmp(metricv[i], "LIKWID_", 7) != 0 || metricv[i][7] == '\0') {
+                fprintf(stderr, "TAU: Error: Invalid LIKWID metric: %s\n", metricv[i]);
+                delete_metric(i);
+                i--;
+                continue;
+            }
+            if (firstLikwidIdx < 0) {
+                firstLikwidIdx = i;
+            }
+            if (numLikwidEvents == 0) {
+                likwidEventString = std::string(metricv[i] + 7);
+            } else {
+                likwidEventString += "," + std::string(metricv[i] + 7);
+            }
+            numLikwidEvents++;
+        }
+    }
+    if (numLikwidEvents > 0) {
+        LikwidLayer::initializeLikwidLayer();
+        LikwidLayer::addEvents(likwidEventString.c_str()); //"L2_LINES_IN_ALL:PMC0,L2_TRANS_L2_WB:PMC1");    LIKWID_L1D_REPLACEMENT:PMC0
+        metricReaders[pos].fn = metric_read_likwid;
+        metricReaders[pos++].offset = firstLikwidIdx;
+    }
+#endif /* TAU_LIKWID */
 
 #ifdef TAUKTAU_SHCTR
-        for (int i = 0; i < nmetrics; i++) {
-            if (strncmp("KTAU", metricv[i], 4) == 0) {
-                functionArray[pos++] = metric_read_ktau;
-                break;
-            }
+    int firstKtauIdx = -1;
+    for (int i = 0; i < nmetrics; i++) {
+        if (is_ktau_metric(metricv[i])) {
+            firstKtauIdx = i;
+            break;
         }
+    }
+    if (firstKtauIdx >= 0) {
+        metricReaders[pos].fn = metric_read_ktau;
+        metricReaders[pos++].offset = firstKtauIdx;
         TauMetrics_initializeKTAU();
+    }
 #endif
 
-#ifdef TAU_PAPI
-        if (usingPAPI) {
-            PapiLayer::initializePapiLayer();
+    if (nmetrics == 0) {
+        if (!hadOffloadMetric) {
+            fprintf(stderr, "TAU: Warning: No valid metrics remaining; falling back to TIME.\n");
         }
-#endif
-
-#ifdef TAU_LIKWID
-        if (usingLIKWID) {
-            LikwidLayer::initializeLikwidLayer();
-        }
-#endif
-        //printf("adding %d metrics\n", nmetrics);
-#ifdef TAU_LIKWID
-        bool firstLikwidString=true;
-        int numLikwidEvents=0;
-#endif
-        std::string likwidEventString;
-        for (int i = 0; i < nmetrics; i++) {
-
-            if (is_likwid_metric(metricv[i])) {
-                //printf("IS LIKWID METRIC: %s\n", metricv[i]);
-                if (strstr(metricv[i], "LIKWID") != NULL) {
-                    char *metricString = strdup(metricv[i]);
-                    int idx = 0;
-                    while (metricString[7 + idx] != '\0') {
-                        metricString[idx] = metricString[7 + idx];
-                        idx++;
-                    }
-                    metricString[idx] = '\0';
-#ifdef TAU_LIKWID
-                    if (usingLIKWID)
-                    {
-                        //printf("adding metric string: %s\n",metricString);
-                        if(firstLikwidString){
-                            likwidEventString = std::string(metricString);
-                            firstLikwidString=false;
-                          }
-                        else{
-                            likwidEventString=likwidEventString+","+std::string(metricString);
-                        }
-                        numLikwidEvents++;
-                    }
-#endif
-                    free(metricString);
-                }
-            } else if (is_papi_metric(metricv[i])) {
-                if (strstr(metricv[i], "PAPI") != NULL) {
-                    char *metricString = strdup(metricv[i]);
-
-                    if (strstr(metricString, "NATIVE") != NULL) {
-                        /* Fix the name for a native event */
-                        int idx = 0;
-                        while (metricString[12 + idx] != '\0') {
-                            metricString[idx] = metricString[12 + idx];
-                            idx++;
-                        }
-                        metricString[idx] = '\0';
-                    }
-
-#ifdef TAU_PAPI
-                    int counterID = PapiLayer::addCounter(metricString);
-                    if (counterID == -1) {
-                        /* Delete the metric */
-                        for (int j = i; j < nmetrics - 1; j++) {
-                            metricv[j] = metricv[j + 1];
-                        }
-                        nmetrics--;
-                    }
-#endif
-                    free(metricString);
-                }
-            }
-        }
-
-#ifdef TAU_LIKWID
-                    if (usingLIKWID)
-                    {
-                        LikwidLayer::addEvents(likwidEventString.c_str()); //"L2_LINES_IN_ALL:PMC0,L2_TRANS_L2_WB:PMC1");    LIKWID_L1D_REPLACEMENT:PMC0
-                    }
-#endif
+        metricv_add("TIME");
+        metricReaders[pos].fn = metric_read_gettimeofday;
+        metricReaders[pos++].offset = 0;
+        traceMetric = 0;
+    }
 
     nfunctions = pos;
-    functionsInitialized = true;
 }
 
 /*********************************************************************
@@ -831,7 +923,7 @@ extern "C" const char *TauMetrics_getMetricName(int metric) {
  * Query if a metric is used
  ********************************************************************/
 int TauMetrics_getMetricUsed(int metric) {
-    if (metric < nmetrics) {
+    if (metric >= 0 && metric < nmetrics) {
         return 1;
     } else {
         return 0;
@@ -897,11 +989,11 @@ void TauMetrics_getMetrics(int tid, double values[], int reversed) {
     if (functionsInitialized) {
         if (reversed) {
             for (int i=nfunctions-1; i >= 0; --i) {
-                functionArray[i](tid, i, values);
+                metricReaders[i].fn(tid, metricReaders[i].offset, values);
             }
         } else {
             for (int i=0; i < nfunctions; i++) {
-                functionArray[i](tid, i, values);
+                metricReaders[i].fn(tid, metricReaders[i].offset, values);
             }
         }
     } else {
@@ -922,11 +1014,11 @@ void TauMetrics_getMetrics(int tid, double values[], int reversed) {
 void TauMetrics_getDefaults(int tid, double values[], int reversed) {
     if (functionsInitialized) {
         if (reversed) {
-            for (int i=nfunctions-1; i >= 0; --i) {
+            for (int i=nmetrics-1; i >= 0; --i) {
                 values[i] = defaults[i];
             }
         } else {
-            for (int i=0; i < nfunctions; i++) {
+            for (int i=0; i < nmetrics; i++) {
                 values[i] = defaults[i];
             }
         }
@@ -936,7 +1028,7 @@ void TauMetrics_getDefaults(int tid, double values[], int reversed) {
 extern "C" void TauMetrics_internal_alwaysSafeToGetMetrics(int tid,
         double values[]) {
     for (int i = 0; i < nfunctions; i++) {
-        functionArray[i](tid, i, values);
+        metricReaders[i].fn(tid, metricReaders[i].offset, values);
     }
 }
 
@@ -969,6 +1061,13 @@ int TauMetrics_init() {
     // measurements until after metrics are ready.
     RtsLayer::LockDB();
 
+    static bool initializing = false;
+    if (functionsInitialized || initializing) {
+        RtsLayer::UnLockDB();
+        return 0;
+    }
+    initializing = true;
+
     TAU_VERBOSE("entering TauMetrics_init\n");
 
     int i;
@@ -994,18 +1093,24 @@ int TauMetrics_init() {
     //  printf("metricv[%d] = %s\n", i, metricv[i]);
 
     traceMetric = 0;
-    reorder_metrics("PAPI\0");
-    reorder_metrics("KTAU\0");
 
     initialize_functionArray();
     // set the "default" values for timers started before we were ready
-    TauMetrics_getMetrics(Tau_get_thread(), defaults, 0);
+    {
+        int tid = Tau_get_thread();
+        for (i = 0; i < nfunctions; i++) {
+            metricReaders[i].fn(tid, metricReaders[i].offset, defaults);
+        }
+    }
 
     Tau_Global_numCounters = nmetrics;
 
     /* Create atomic events for tracing */
     if (TauEnv_get_tracing()) {
         traceCounterEvents = new TauUserEvent *[nmetrics];
+        if (nmetrics > 0) {
+            traceCounterEvents[0] = NULL;
+        }
         /* We obtain the timestamp from COUNTER1, so we only need to trigger
          COUNTER2-N or i=1 through no. of active functions not through 0 */
         std::string illegalChars("/\\?%*:|\"<> ");
@@ -1024,6 +1129,9 @@ int TauMetrics_init() {
             /* the second arg is MonotonicallyIncreasing which is true (HW counters)*/
         }
     }
+
+    functionsInitialized = true;
+    initializing = false;
 
     TAU_VERBOSE("exiting TauMetrics_init\n");
     RtsLayer::UnLockDB();
@@ -1046,6 +1154,9 @@ void TauMetrics_triggerAtomicEvents(unsigned long long timestamp,
         double *values, int tid) {
     int i;
 #ifndef TAU_EPILOG
+    if (nmetrics <= 1 || !traceCounterEvents) {
+        return;
+    }
     for (i = 1; i < nmetrics; i++) {
         TauTraceEvent(traceCounterEvents[i]->GetId(), (long long) values[i],
                 tid, timestamp, 1, TAU_TRACE_EVENT_KIND_USEREVENT);
