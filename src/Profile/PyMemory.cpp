@@ -77,7 +77,7 @@ PyObject * pytau_enableTrackingMemory(PyObject *self, PyObject *args)
 }
 
 char pytau_disableTrackingMemory__name__[] = "disableTrackingMemory";
-char pytau_disableTrackingMemory__doc__[] = "track memory headroom available to grow at a given location in the source code";
+char pytau_disableTrackingMemory__doc__[] = "disable tracking memory";
 extern "C"
 PyObject * pytau_disableTrackingMemory(PyObject *self, PyObject *args)
 {

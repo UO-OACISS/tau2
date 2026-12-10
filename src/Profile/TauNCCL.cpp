@@ -389,7 +389,7 @@ struct tau_nccl_event* create_nccl_event(int cur_rank, struct tau_nccl_event* e_
         //printf("!");
         if(in_use_counter == realNCCLPoolSize)
         {
-            printf("\nCurrent NCCL event will be discarded. Increase the pool size with: TAU_NCCL_POOLSIZE, curret size %d\n", realNCCLPoolSize);
+            printf("\nCurrent NCCL event will be discarded. Increase the pool size with: TAU_NCCL_POOLSIZE, current size %d\n", realNCCLPoolSize);
             pthread_mutex_unlock(&nccl_event_lock);
             return &invalid_event;
         }

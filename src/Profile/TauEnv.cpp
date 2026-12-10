@@ -709,6 +709,7 @@ static int TauConf_read()
     tmp = "tau.conf";
 #endif
   }
+  const char *opened_conf = tmp;
   FILE * cfgFile = fopen(tmp, "r");
   if (!cfgFile) {
     char const * exedir = Tau_get_cwd_of_exe();
@@ -719,16 +720,17 @@ static int TauConf_read()
       free((void*)exedir);
     }
     TAU_VERBOSE("Trying %s\n", conf_file_name);
+    opened_conf = conf_file_name;
     cfgFile = fopen(conf_file_name, "r");
   }
   if (cfgFile) {
-    TauConf_parse(cfgFile, tmp);
+    TauConf_parse(cfgFile, opened_conf);
     fclose(cfgFile);
   } else {
     snprintf(conf_file_name, sizeof(conf_file_name),  "%s/tau_system_defaults/tau.conf", TAUROOT);
     cfgFile = fopen(conf_file_name, "r");
     if (cfgFile) {
-      TauConf_parse(cfgFile, tmp);
+      TauConf_parse(cfgFile, conf_file_name);
       fclose(cfgFile);
       TAU_VERBOSE("TAU: Read systemwide default configuration settings from %s\n", conf_file_name);
     }
@@ -795,9 +797,9 @@ char * Tau_check_dirname(const char * dir)
         (thisTime->tm_mon + 1), thisTime->tm_mday, user, jobid, (thisTime->tm_mon + 1), thisTime->tm_mday,
         (thisTime->tm_hour * 60 * 60 + thisTime->tm_min * 60 + thisTime->tm_sec));
 #ifndef TAU_WINDOWS
-	if (ret < 0) { TAU_VERBOSE("snprintf failed! %s %s %s", sizeof("snprintf failed! %s %s %s"),  __func__, __FILE__, __LINE__); }
+	if (ret < 0) { TAU_VERBOSE("snprintf failed! %s %s %d\n", __func__, __FILE__, __LINE__); }
 #else
-        if (ret < 0) { TAU_VERBOSE("snprintf failed! %s %s", sizeof("snprintf failed! %s %s"),  __FILE__, __LINE__); }
+        if (ret < 0) { TAU_VERBOSE("snprintf failed! %s %d\n", __FILE__, __LINE__); }
 #endif  /* TAU_WINDOWS */
     TAU_VERBOSE("Using logdir = %s\n", logfiledir);
     if (RtsLayer::myNode() < 1) {
@@ -1933,7 +1935,7 @@ void TauEnv_initialize()
 
     tmp = getconf("TAU_RECYCLE_THREADS");
     if (parse_bool(tmp, TAU_RECYCLE_THREADS_DEFAULT)) {
-      TAU_VERBOSE("TAU: Region addresses Enabled\n");
+      TAU_VERBOSE("TAU: Thread recycling Enabled\n");
       TAU_METADATA("TAU_RECYCLE_THREADS", "on");
       env_recycle_threads = 1;
     } else {
@@ -1994,7 +1996,7 @@ void TauEnv_initialize()
       if (tmp) {
         env_memdbg_fill_gap = 1;
         env_memdbg_fill_gap_value = parse_int(tmp, env_memdbg_fill_gap_value);
-        TAU_VERBOSE("TAU: Initializing memory gap to %d\n", tmp);
+        TAU_VERBOSE("TAU: Initializing memory gap to %d\n", env_memdbg_fill_gap_value);
         TAU_METADATA("TAU_MEMDBG_FILL_GAP", tmp);
       }
 
@@ -2002,7 +2004,7 @@ void TauEnv_initialize()
       if (tmp) {
         env_memdbg_alloc_min = 1;
         env_memdbg_alloc_min_value = atol(tmp);
-        TAU_VERBOSE("TAU: Minimum allocation size for bounds checking is %d\n", env_memdbg_alloc_min_value);
+        TAU_VERBOSE("TAU: Minimum allocation size for bounds checking is %zu\n", env_memdbg_alloc_min_value);
         TAU_METADATA("TAU_MEMDBG_ALLOC_MIN", tmp);
       }
 
@@ -2010,7 +2012,7 @@ void TauEnv_initialize()
       if (tmp) {
         env_memdbg_alloc_max = 1;
         env_memdbg_alloc_max_value = atol(tmp);
-        TAU_VERBOSE("TAU: Maximum allocation size for bounds checking is %d\n", env_memdbg_alloc_max_value);
+        TAU_VERBOSE("TAU: Maximum allocation size for bounds checking is %zu\n", env_memdbg_alloc_max_value);
         TAU_METADATA("TAU_MEMDBG_ALLOC_MAX", tmp);
       }
 
@@ -2018,7 +2020,7 @@ void TauEnv_initialize()
       if (tmp) {
         env_memdbg_overhead = 1;
         env_memdbg_overhead_value = atol(tmp);
-        TAU_VERBOSE("TAU: Maximum bounds checking overhead is %d\n", env_memdbg_overhead_value);
+        TAU_VERBOSE("TAU: Maximum bounds checking overhead is %zu\n", env_memdbg_overhead_value);
         TAU_METADATA("TAU_MEMDBG_OVERHEAD", tmp);
       }
 
@@ -2138,7 +2140,7 @@ void TauEnv_initialize()
     //if we return here, the other TAU variables such as TAU_SELECT_FILE are not read!
 #endif
 
-    if ((env_profile_prefix = getconf("TAU_PROFILE_PREFIX")) == NULL) {
+    if ((env_profile_prefix = getconf("TAU_PROFILE_PREFIX")) != NULL) {
       TAU_VERBOSE("TAU: PROFILE PREFIX is \"%s\"\n", env_profile_prefix);
     }
 
@@ -2620,35 +2622,35 @@ void TauEnv_initialize()
 
     if ((env_metrics = getconf("TAU_METRICS")) == NULL) {
       env_metrics = "";   /* default to 'time' */
-      TAU_VERBOSE("TAU: METRICS is not set\n", env_metrics);
+      TAU_VERBOSE("TAU: METRICS is not set\n");
     } else {
       TAU_VERBOSE("TAU: METRICS is \"%s\"\n", env_metrics);
     }
 
     if ((env_cvar_metrics = getconf("TAU_MPI_T_CVAR_METRICS")) == NULL) {
       env_cvar_metrics = "";   /* default to 'time' */
-      TAU_VERBOSE("TAU: MPI_T_CVAR_METRICS is not set\n", env_cvar_metrics);
+      TAU_VERBOSE("TAU: MPI_T_CVAR_METRICS is not set\n");
     } else {
       TAU_VERBOSE("TAU: MPI_T_CVAR_METRICS is \"%s\"\n", env_cvar_metrics);
     }
 
     if ((env_cvar_values = getconf("TAU_MPI_T_CVAR_VALUES")) == NULL) {
       env_cvar_values = "";   /* default to 'time' */
-      TAU_VERBOSE("TAU: MPI_T_CVAR_VALUES is not set\n", env_cvar_values);
+      TAU_VERBOSE("TAU: MPI_T_CVAR_VALUES is not set\n");
     } else {
       TAU_VERBOSE("TAU: MPI_T_CVAR_VALUES is \"%s\"\n", env_cvar_values);
     }
 
     if ((env_plugins_path = getconf("TAU_PLUGINS_PATH")) == NULL) {
       env_plugins_path = NULL;
-      TAU_VERBOSE("TAU: TAU_PLUGINS_PATH is not set\n", env_plugins_path);
+      TAU_VERBOSE("TAU: TAU_PLUGINS_PATH is not set\n");
     } else {
       TAU_VERBOSE("TAU: TAU_PLUGINS_PATH is \"%s\"\n", env_plugins_path);
     }
 
     if ((env_plugins = getconf("TAU_PLUGINS")) == NULL) {
       env_plugins = NULL;
-      TAU_VERBOSE("TAU: TAU_PLUGINS is not set\n", env_plugins);
+      TAU_VERBOSE("TAU: TAU_PLUGINS is not set\n");
     } else {
       TAU_VERBOSE("TAU: TAU_PLUGINS is \"%s\"\n", env_plugins);
     }
@@ -3021,8 +3023,8 @@ void TauEnv_initialize()
       }
       else
       {
-          TAU_VERBOSE("TAU: NCCL pool size : %d\n", env_taucuptipc_period);
-          snprintf(tmpstr, sizeof(tmpstr),  "%d", env_taucuptipc_period);
+          TAU_VERBOSE("TAU: NCCL pool size : %d\n", env_taunccl_poolsize);
+          snprintf(tmpstr, sizeof(tmpstr),  "%d", env_taunccl_poolsize);
           TAU_METADATA("TAU_NCCL_POOLSIZE", tmpstr);
       }
     }

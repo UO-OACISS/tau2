@@ -103,14 +103,12 @@
 #define TAU_DISABLE_GROUP_NAME(group)           Tau_disable_group_name(group)
 #define TAU_ENABLE_ALL_GROUPS()            	Tau_enable_all_groups()
 #define TAU_DISABLE_ALL_GROUPS()            	Tau_disable_all_groups()
-#define TAU_DISABLE_GROUP_NAME(group)           Tau_disable_group_name(group)
 #define TAU_GET_PROFILE_GROUP(group)            Tau_get_profile_group(group)
 
 #define TAU_SET_USER_CLOCK_THREAD(value, tid)   Tau_set_user_clock_thread(value, tid);
 #define TAU_SET_USER_CLOCK(value)               Tau_set_user_clock(value);
 #define TAU_PROFILE_INIT(argc, argv)		Tau_init(argc, argv);
 #define TAU_INIT(argc, argv)			Tau_init_ref(argc, argv);
-#define TAU_PROFILE_STMT(stmt) stmt;
 #define TAU_PROFILE_EXIT(msg)  			Tau_exit(msg);
 
 #define TAU_PROFILE_SET_NODE(node) 		Tau_set_node(node);

@@ -541,7 +541,7 @@ void Tau_flag_ompt_events() {
 
 /*********************************************************************
  * Load a list of plugins at TAU init, given following environment variables:
- *  - TAU_PLUGINS_NAMES
+ *  - TAU_PLUGINS
  *  - TAU_PLUGINS_PATH
 ********************************************************************* */
 int Tau_util_load_and_register_plugins(PluginManager* plugin_manager)

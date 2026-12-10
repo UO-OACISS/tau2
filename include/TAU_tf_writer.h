@@ -27,7 +27,7 @@ extern "C" {
   typedef void* Ttf_FileHandleT;
 
 
-  /* open a trace file for reading */
+  /* open a trace file for writing */
   Ttf_FileHandleT Ttf_OpenFileForOutput( const char *name, const char *edf);
 
 
@@ -85,7 +85,7 @@ extern "C" {
 }
 #endif /* __cplusplus */
 
-#endif /* _TAU_TF_WRITERH_ */
+#endif /* _TAU_TF_WRITER_H_ */
 
 
 

@@ -233,6 +233,7 @@ int NewTauWrapperCommRank(CommRankT orgFuncptr, UINT32 arg0, int *arg1, ADDRINT 
   int r = *arg1; 
   TAU_VERBOSE("NewTauWrapperCommRank returns %d\n", r); 
   TAU_PROFILE_SET_NODE(r); 
+  return ret;
 }
 
 /* ===================================================================== */

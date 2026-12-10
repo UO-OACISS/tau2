@@ -7,7 +7,7 @@
  **    Advanced Computing Laboratory, Los Alamos National Laboratory        **
  ****************************************************************************/
 /****************************************************************************
- **  File     : TauCAPI.h             **
+ **  File     : TauCppAPI.h           **
  **  Description   : TAU Profiling Package API for C++       **
  **  Contact    : tau-team@cs.uoregon.edu                    **
  **  Documentation  : See http://www.cs.uoregon.edu/research/tau       **
@@ -30,10 +30,10 @@
 #define TAU_NEW(expr, size)        Tau_new(expr, size, __FILE__, __LINE__)
 #define TAU_DELETE(expr, variable) Tau_track_memory_deallocation(variable, __FILE__, __LINE__) , expr
 
-#define TAU_TYPE_STRING(profileString, str) static string profileString(str);
+#define TAU_TYPE_STRING(profileString, str) static std::string profileString(str);
 
 #ifdef NO_RTTI
-#define TAU_CT(obj) string(" ")
+#define TAU_CT(obj) std::string(" ")
 #else /* RTTI is present */
 #define TAU_CT(obj) RtsLayer::GetRTTI(typeid(obj).name())
 #endif /* NO_RTTI */
@@ -101,7 +101,7 @@ private:
   void *tauFInfo = NULL; \
   char tau_timer_iteration_number[128]; \
   snprintf(tau_timer_iteration_number, sizeof(tau_timer_iteration_number),  " [%d]", ++tau_timer_counter); \
-  tauCreateFI(&tauFInfo, string(name)+string(tau_timer_iteration_number), type, tau_dy_group, #group); \
+  tauCreateFI(&tauFInfo, std::string(name)+std::string(tau_timer_iteration_number), type, tau_dy_group, #group); \
   Tau_Profile_Wrapper tauFProf(tauFInfo);
 
 #define TAU_DYNAMIC_PHASE(name, type, group) \
@@ -110,7 +110,7 @@ private:
   void *tauFInfo = NULL; \
   char tau_timer_iteration_number[128]; \
   snprintf(tau_timer_iteration_number, sizeof(tau_timer_iteration_number),  " [%d]", ++tau_timer_counter); \
-  tauCreateFI(&tauFInfo, string(name)+string(tau_timer_iteration_number), type, tau_dy_group, #group); \
+  tauCreateFI(&tauFInfo, std::string(name)+std::string(tau_timer_iteration_number), type, tau_dy_group, #group); \
   Tau_Profile_Wrapper tauFProf(tauFInfo, 1);
 
 #endif /* _TAU_CPPAPI_H_ */

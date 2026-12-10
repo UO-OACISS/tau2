@@ -58,7 +58,7 @@ extern "C" void kokkosp_init_library(const int loadSeq,
 	const uint32_t devInfoCount,
 	void* deviceInfo) {
 
-	TAU_VERBOSE("TAU: Example Library Initialized (sequence is %d, version: %llu)\n", loadSeq, interfaceVer);
+	TAU_VERBOSE("TAU: Kokkos Library Initialized (sequence is %d, version: %llu)\n", loadSeq, interfaceVer);
 
 }
 

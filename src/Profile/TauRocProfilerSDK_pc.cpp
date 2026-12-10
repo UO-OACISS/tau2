@@ -1125,7 +1125,7 @@ configure_pc_sampling_prefer_stochastic(tool_agent_info*         agent_info,
         }
         if((first_host_trap_config == nullptr ) && (first_stochastic_config == nullptr))
         {
-            printf("Error - no configuratin for PC Sampling is available. If you forced a configuration\n");
+            printf("Error - no configuration for PC Sampling is available. If you forced a configuration\n");
             printf("        it may not be available.\n");
             return 0;
         }

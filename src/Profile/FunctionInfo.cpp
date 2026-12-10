@@ -1,5 +1,5 @@
 /****************************************************************************
-e*			TAU Portable Profiling Package			   **
+**			TAU Portable Profiling Package			   **
 **			http://www.cs.uoregon.edu/research/tau	           **
 *****************************************************************************
 **    Copyright 1997  						   	   **
