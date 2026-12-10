@@ -6,7 +6,7 @@ taucompiler     - This directory has examples on using the TAU compiler scripts
                   This requires TAU to be configured with -mpi -pdt=<dir> parameters.
                   Please refer to the c, mpic++, and f90 subdirectories. 
  
-taututorial     - This MPI C++ example shows how to integerate TAU in your
+taututorial     - This MPI C++ example shows how to integrate TAU in your
                   build system. This requires TAU to be configured with 
                   -mpiinc=<dir> -mpilib=<dir> -pdt=<dir> options. Please 
                   refer to the README file in this subdirectory for more 
@@ -37,9 +37,8 @@ pi		- An MPI program that calculates the value of pi and e. It
 		  use this.
 
 mpishlib        - Demonstrates the use of MPI wrapper library in instrumenting
-                  a shared object. The MPI application is instrumented is 
-                  instrumented as well. TAU needs to be configured with 
-                  -mpiinc=<dir> and -mpilib=<dir> flags. 
+                  a shared object. The MPI application is instrumented as well.
+                  TAU needs to be configured with -mpiinc=<dir> and -mpilib=<dir> flags. 
 
 python          - Instrumentation of a python application can be done 
                   automatically or manually using the TAU Python bindings. Two 
@@ -178,7 +177,7 @@ opari		- Opari is an OpenMP directive rewriting tool that works with
 		  contains an example that shows the use of PDT with Opari for
  		  a Fortran 90 program. 
 
-openmpi		- Illustrates TAU's support for hybrid exection models in the 
+openmpi		- Illustrates TAU's support for hybrid execution models in the 
 		  form of MPI for message passing and OpenMP threads. TAU needs
 		  to be configured with -mpiinc=<dir> -mpilib=<dir> -openmp
 		  options to use this. 
@@ -191,7 +190,7 @@ fork		- Illustrates how to register a forked process with TAU. TAU
 
 
 mapping		- Illustrates two examples in the embedded and external 
-                  subdirecto ries. These correspond to profiling at the object 
+                  subdirectories. These correspond to profiling at the object 
                   level, where the time spent in a method is displayed for a 
                   specific object. There are two ways to achieve this using an 
                   embedded association, that requires an extension of the class 
@@ -200,9 +199,9 @@ mapping		- Illustrates two examples in the embedded and external
                   address at each method invocation. Both these examples 
                   illustrate the use of the TAU Mapping API.
 
-multicounters   - Illustrates the use of multiple measurement options configured
+multicounter    - Illustrates the use of multiple measurement options configured
                   simultaneously in TAU. See README file for instructions on 
-                  setting the env. variables COUNTERS<1-25> for specifying 
+                  setting the env. variables COUNTER<1-25> for specifying 
                   measurements. Requires configuring TAU with -MULTIPLECOUNTERS.
 
 selectiveAccess - Illustrates the use of TAU API for runtime access of TAU
@@ -228,7 +227,7 @@ userevent       - TAU's user defined events can show context information
                   exit events - not atomic events. You can disable tracking 
                   the callpath at runtime. 
 
-headroom        - TAU's memory headroom evalution options are discussed at 
+headroom        - TAU's memory headroom evaluation options are discussed at 
                   length in the examples/headroom/README file. The amount of
                   heap memory that can be allocated at any given point in the 
                   program's execution are tracked in this directory (and three

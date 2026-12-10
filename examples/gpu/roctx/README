@@ -16,7 +16,7 @@ If you want to use the legacy roctracer, you must modify the variable PROF
 - Compile the example with roctx and rocprofiler:
 	- hipcc MatrixTranspose.cpp -o MT -I/opt/rocm-6.2.3/include/rocprofiler-sdk-roctx/ -L/opt/rocm-6.2.3/lib/ -lrocprofiler-sdk-roctx
 - Execute TAU
-	- tau_exec -T rocm,rocprofiler,roctracer -rocm ./MT
+	- tau_exec -T rocm,rocprofsdk ./MT
 - Check Results
 	- pprof
 

@@ -197,7 +197,7 @@ void ShowUsage(void)
    printf("e.g., \n");
    printf("> perf2tau timing\n");
    printf("opens perf_data.timing directory to read perflib data \n");
-   printf("If no args are specified, it tries to read perf_data.<current_date> file\n");
+   printf("If no args are specified, it tries to read perf_data.<current_date> directory\n");
    printf("-h : help\n");
    printf("-v : verbose\n");
    printf("-flat: by default, callpath profiles are generated. -flat forces flat profile generation. \n");

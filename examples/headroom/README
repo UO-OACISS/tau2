@@ -16,7 +16,7 @@ In this document, we examine the second set of options.
 This call sets up a signal handler that is invoked every 10 seconds by an 
 interrupt. Inside, it evaluates how much memory it can allocate and associates
 it with the callstack. The user can vary the size of the callstack by setting
-the environment variable TAU_CALLSTACK_DEPTH (default is 2). 
+the environment variable TAU_CALLPATH_DEPTH (default is 2). 
 The examples/headroom/track subdirectory has an example that illustrates the 
 use of this call.  To disable tracking this headroom at runtime, the user 
 may call:

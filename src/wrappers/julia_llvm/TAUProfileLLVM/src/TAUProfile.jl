@@ -10,7 +10,7 @@
 ****************************************************************************/
 /****************************************************************************
 **	File 		: TAUProfile.jl 		          	                   **
-**	Description 	: TAU Tracing for native OTF2 generation			   **
+**	Description 	: TAU Profiling interface for Julia                        **
 **  Author      : Nicholas Chaimov                                         **
 **	Contact		: tau-bugs@cs.uoregon.edu               	               **
 **	Documentation	: See http://www.cs.uoregon.edu/research/tau           **

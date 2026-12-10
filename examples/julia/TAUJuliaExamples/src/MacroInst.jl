@@ -28,7 +28,7 @@ function nested_macro_timing_example()
 end
 
 function fibonacci(n)
-    @tau "fibonnaci" begin
+    @tau "fibonacci" begin
         if n <= 1
             return n
         end

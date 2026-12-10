@@ -11,16 +11,19 @@
 perf2tau \- converts PerfLib profiles to TAU profile files
 .SH "SYNOPSIS"
 .HP 9
-\fBperf2tau\fR {\fIdata_directory\fR} [\fB\-h\fR] [\fB\-flat\fR]
+\fBperf2tau\fR [\fIdata_directory\fR] [\fB\-h\fR] [\fB\-v\fR] [\fB\-flat\fR]
 .SH "DESCRIPTION"
 .PP
 Converts perflib data to TAU format.
 .PP
-If an argument is not specified, it checks the perf_data_directory environment variable. Then opens perf_data.timing directory to read perflib data If no args are specified, it tries to read perf_data.<current_date> file.
+If an argument is not specified, it checks the PERF_DATA_DIRECTORY environment variable. For example, \fBperf2tau timing\fR opens the \fIperf_data.timing\fR directory to read perflib data. If no arguments are specified, it tries to read the \fIperf_data.<current_date>\fR directory.
 .SH "OPTIONS"
 .PP
 \fB\-h\fR
 Display the help information.
+.PP
+\fB\-v\fR
+Enable verbose output.
 .PP
 \fB\-flat\fR
 Suppresses callpath profiles, each callpath profile will be flattened to show only the function profile.

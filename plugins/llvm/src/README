@@ -4,7 +4,7 @@ instrument object code using the LLVM compilers such as clang, clang++, flang,
 hipcc, amdclang, and amdclang++. 
 
 The plugin accepts the following environment variables:
-TAU_COMPILER_VERBOSE: To turn on debugging messages of the TAU LLVM plugin (default: true).
+TAU_COMPILER_VERBOSE: To turn on debugging messages of the TAU LLVM plugin (default: false).
 TAU_COMPILER_CALLSITES: Instrument callsite instrumentation (default: false).
 TAU_COMPILER_DEFINITIONS: Instrument compiler definitions (default: true).
 TAU_COMPILER_MIN_INSTRUCTION_COUNT: The minimum number of instructions to instrument 

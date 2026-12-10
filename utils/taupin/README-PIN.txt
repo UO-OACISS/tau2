@@ -49,14 +49,14 @@ Examples:
 
  
 -Profiling routines in mytest.exe with prefix "myf"
-	tauprofile -r myf.*  -- mytest.exe
+	tau_pin -r myf.*  -- mytest.exe
  
 -Profiling all routines in mpitest.exe ( no need to specify any rule for all ) 
-	tauprofile  mpitest.exe
+	tau_pin  mpitest.exe
 
 -Profiling only MPI routines in mpitest.exe by launching two instances
 
-	tauprofile -n 2 -r _MPI_.* -- mpitest.exe
+	tau_pin -n 2 -r _MPI_.* -- mpitest.exe
 
  
 

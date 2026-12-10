@@ -13,7 +13,8 @@ To see the APEX output, set APEX_SCREEN_OUTPUT=1 before executing.
 
 $ cd pthreads_cpp
 $ make
-$ APEX_TAU=1 tau_exec -T serial -loadlib=/home/users/jalcaraz/tau2/x86_64/lib/libapex.so ./matmult       ___  ______ _______   __
+$ APEX_TAU=1 tau_exec -T serial -apex ./matmult
+  ___  ______ _______   __
  / _ \ | ___ \  ___\ \ / /
 / /_\ \| |_/ / |__  \ V /
 |  _  ||  __/|  __| /   \
@@ -189,9 +190,9 @@ FUNCTION SUMMARY (mean):
 
 
 
-$ cd openmp_cpp
+$ cd openmp_c
 $ make
-$ OMP_NUM_THREADS=4 APEX_TAU=1 tau_exec -T serial -loadlib=/home/users/jalcaraz/tau2/x86_64/lib/libapex.so ./openmp_test
+$ OMP_NUM_THREADS=4 APEX_TAU=1 tau_exec -T serial -apex ./openmp_test
   ___  ______ _______   __
  / _ \ | ___ \  ___\ \ / /
 / /_\ \| |_/ / |__  \ V /

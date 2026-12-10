@@ -3,11 +3,15 @@ matrix multiply algorithm. Although both the regular multiply
 algorithm and the strip mining algorithm have the same number of floating
 point operations, they have dramatically different cache behaviors. 
 configure TAU with 
-% configure -MULTIPLECOUTERS
+% configure -MULTIPLECOUNTERS
+
+(Note: -MULTIPLECOUNTERS is obsolete and enabled by default in current TAU
+builds. Setting TAU_METRICS, e.g., TAU_METRICS=TIME:PAPI_FP_INS, is preferred
+over the legacy COUNTER1..25 fallback variables shown below.)
 
 By default, you will be able to use the gettimeofday function only.
 
-However, you can configure TAU with addition options as usual, thus allowing
+However, you can configure TAU with additional options as usual, thus allowing
 the selection of multiple counters.  For example:
 
 [tau2]./configure -MULTIPLECOUNTERS -LINUXTIMERS -CPUTIME -papi=<papi_directory>
@@ -102,7 +106,7 @@ NODE 0;CONTEXT 0;THREAD 0:
  40.6          211          211           1           0     211472 multiply-with-strip-mining-optimization void (void)
 
 
-Simply resetting the counters will give you cause the system to track different
+Simply resetting the counters will cause the system to track different
 metrics.
 
 

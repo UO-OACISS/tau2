@@ -12,7 +12,7 @@ We use the examples included in perfstubs and the following steps are necessary:
 - Generate a folder for the compilation:
 	- mkdir compile
 	- cd compile
-- Compile filestubs and the examples:
+- Compile perfstubs and the examples:
 	- cmake -DPERFSTUBS_BUILD_EXAMPLES=TRUE ../perfstubs
 	- make
 - Execute TAU
@@ -51,8 +51,8 @@ NumSamples   MaxValue   MinValue  MeanValue  Std. Dev.  Event Name
 
 
 
-- More examples can be generated modifying the code in perfstub/examples
-  if a new example is generated, it should be included in perfstub/examples/CMakeLists.txt
+- More examples can be generated modifying the code in perfstubs/examples
+  if a new example is generated, it should be included in perfstubs/examples/CMakeLists.txt
   for its correct compilation
 
 
