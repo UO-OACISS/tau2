@@ -4,6 +4,9 @@ import sys
 import os
 import subprocess
 import glob
+import fnmatch
+import shlex
+import shutil
 
 uniqID = 1
 
@@ -47,12 +50,13 @@ def end():
     if (errorsFound == 0):
         outputHeader("No Errors!")
         code = 0
-        cleanup()
+        if optRun:
+            cleanup()
     else:
         print("Encountered %d errors" % errorsFound)
         code = errorsFound
     if (html):
-        print("</pre><body></html>\n")
+        print("</pre></body></html>\n")
     sys.exit(code)
 
 
@@ -68,13 +72,74 @@ def shortMakefile(makefile):
     return makefile[makefile.find("/lib/") + 5:]
 
 
-def system(command, timeout_sec=None):
+def stubSuffix(fullmakefile):
+    base = os.path.basename(fullmakefile)
+    if base.startswith("Makefile.tau"):
+        return base[len("Makefile.tau"):]
+    return ""
+
+
+def sharedDirForStub(fullmakefile):
+    return os.path.join(os.path.dirname(fullmakefile),
+                        "shared" + stubSuffix(fullmakefile))
+
+
+def findTauTool(fullmakefile, tool_name):
+    candidate = os.path.realpath(
+        os.path.join(os.path.dirname(fullmakefile), "..", "bin", tool_name))
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return shutil.which(tool_name)
+
+
+def tauExecBindingArgs(fullmakefile):
+    suffix = stubSuffix(fullmakefile)
+    if suffix == "":
+        return "-T serial"
+    return "-XrunTAU" + suffix
+
+
+def hasNonEmptyStubVar(fullmakefile, varname):
+    try:
+        with open(fullmakefile, 'r', errors='replace') as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped.startswith(varname):
+                    rest = stripped[len(varname):].lstrip()
+                    if rest.startswith("="):
+                        rhs = rest[1:].split("#", 1)[0].strip()
+                        if rhs:
+                            return True
+    except OSError:
+        return False
+    return False
+
+
+def findSaltParser():
+    env_parser = os.environ.get("TAU_SALT_PARSER", "").strip()
+    if env_parser:
+        if os.path.isfile(env_parser) and os.access(env_parser, os.X_OK):
+            return env_parser
+        return shutil.which(env_parser)
+    return shutil.which("saltfm")
+
+
+def system(command, timeout_sec=None, env=None):
     if verbose:
         if html:
             print("<b>" + os.getcwd() + "> " + command + "</b>")
         else:
             print(os.getcwd() + "> " + command)
         sys.stdout.flush()
+
+    run_env = None
+    if env is not None:
+        run_env = os.environ.copy()
+        for key, value in env.items():
+            if value is None:
+                run_env.pop(key, None)
+            else:
+                run_env[key] = value
 
     proc = None
     try:
@@ -86,24 +151,27 @@ def system(command, timeout_sec=None):
             else:
                 fdout = None
         proc = subprocess.Popen([command], shell=True,
-                                stdout=fdout, stderr=fdout)
+                                stdout=fdout, stderr=fdout, env=run_env)
         stdout_data, stderr_data = proc.communicate(timeout=timeout_sec)
         ##The following produces unhelpful lines like "b''". Consider scrubbing these and reactivating.
         #if verbose:
         #    print(stdout_data, file=sys.stdout)
         #    print(stderr_data, file=sys.stderr)
         return proc.returncode
-    except BaseException:
+    except Exception:
         # Many different exceptions can be thrown by subprocess,
         # but all of them indicate an unrecoverable failure, so just
         # swallow them all and return a generic error
         if proc is not None:
             proc.kill()
-
-        if verbose and proc is not None:
-            # Empty the pipes
+            # Empty the pipes and reap child process
             proc.communicate()
         return -1
+    except BaseException:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
+        raise
 
 
 def chdir(directory):
@@ -112,8 +180,10 @@ def chdir(directory):
             print("<b>" + os.getcwd() + "> cd " + directory + "</b>")
         else:
             print(os.getcwd() + "> cd " + directory)
-    if os.path.exists(directory) and os.path.isdir(directory):
-        os.chdir(directory)
+    if not os.path.isdir(directory):
+        sys.stderr.write("Error: directory does not exist: %s\n" % directory)
+        sys.exit(1)
+    os.chdir(directory)
 
 
 def prependPath(directory):
@@ -301,6 +371,9 @@ class SimpleTest(Test):
         system("mkdir " + self.buildpath)
         system("cp simple " + self.buildpath)
 
+    def getRunEnv(self):
+        return {'TAU_METRICS': 'GET_TIME_OF_DAY'}
+
     def runTest(self, timeout):
         outputHeader("SimpleTest(" + self.getActualTest() +
                      ", run (" + self.fullmakefile + ")")
@@ -312,8 +385,7 @@ class SimpleTest(Test):
             output("Nothing to run")
             return
         chdir(self.buildpath)
-        os.environ['TAU_METRICS'] = 'GET_TIME_OF_DAY'
-        retval = system(serial_runner, timeout)
+        retval = system(serial_runner, timeout, env=self.getRunEnv())
         if retval > 0:
             self.error("Error: failed to run")
             self.runresult = "fail"
@@ -327,8 +399,8 @@ class SimpleTest(Test):
         outputHeader("MPITest(" + self.getActualTest() +
                      ", run (" + self.fullmakefile + ")")
         if parallel_runner == "":
-            output(
-                "Warning: Using default mpi launch: \"mpirun -np 2\". Set TAU_VALIDATE_PARALLEL to change")
+            output("Skipping Test (TAU_VALIDATE_PARALLEL is not set, can't run MPI)")
+            return
         if not self.checkApplicable():
             return
 
@@ -337,8 +409,7 @@ class SimpleTest(Test):
             output("Nothing to run")
             return
         chdir(self.buildpath)
-        os.environ['TAU_METRICS'] = 'GET_TIME_OF_DAY'
-        retval = system(parallel_runner, timeout)
+        retval = system(parallel_runner, timeout, env=self.getRunEnv())
         if retval > 0:
             self.error("Error: failed to run")
             self.runresult = "fail"
@@ -614,8 +685,7 @@ class PdtTest(Test):
             output("Nothing to run")
             return
         chdir(self.buildpath)
-        os.environ['TAU_METRICS'] = 'GET_TIME_OF_DAY'
-        retval = system(serial_runner, timeout)
+        retval = system(serial_runner, timeout, env={'TAU_METRICS': 'GET_TIME_OF_DAY'})
         if retval > 0:
             self.error("Error: failed to run")
             self.runresult = "fail"
@@ -649,8 +719,7 @@ class PdtTest(Test):
             output("Nothing to run")
             return
         chdir(self.buildpath)
-        os.environ['TAU_METRICS'] = 'GET_TIME_OF_DAY'
-        retval = system(parallel_runner, timeout)
+        retval = system(parallel_runner, timeout, env={'TAU_METRICS': 'GET_TIME_OF_DAY'})
         if retval > 0:
             self.error("Error: failed to run")
             self.runresult = "fail"
@@ -843,23 +912,473 @@ class PdtMPITestGF(PdtTest):
         self.runMPITest(timeout)
 
 
-def usage():
+class CppTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "C++", makefile)
+
+    def getActualTest(self):
+        return "cpp"
+
+    def checkApplicable(self):
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        return True
+
+
+class OpenMPTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "OpenMP (C)", makefile)
+
+    def getActualTest(self):
+        return "openmp"
+
+    def checkApplicable(self):
+        if not (usesOption(self.makefile, "openmp") or
+                usesOption(self.makefile, "ompt") or
+                usesOption(self.makefile, "opari")):
+            output("Skipping, not configured with OpenMP/OMPT/OPARI")
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_OPENMP_OPTION"):
+            output("Skipping, TAU_OPENMP_OPTION is empty in stub makefile")
+            return False
+        return True
+
+    def getRunEnv(self):
+        return {
+            'TAU_METRICS': 'GET_TIME_OF_DAY',
+            'OMP_NUM_THREADS': '2',
+        }
+
+    def checkResults(self):
+        Test.checkResults(self)
+        if self.runresult == "pass" and os.path.exists("profile.0.0.0"):
+            if not os.path.exists("profile.0.0.1"):
+                self.error("Error: OpenMP run produced profile.0.0.0 but no worker thread profile (profile.0.0.1)")
+                self.runresult = "fail"
+
+
+class MpiOpenMPTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "MPI+OpenMP (C)", makefile)
+
+    def getActualTest(self):
+        return "mpiopenmp"
+
+    def checkApplicable(self):
+        if not usesOption(self.makefile, "mpi"):
+            output("Skipping, not configured with MPI")
+            return False
+        if not (usesOption(self.makefile, "openmp") or
+                usesOption(self.makefile, "ompt") or
+                usesOption(self.makefile, "opari")):
+            output("Skipping, not configured with OpenMP/OMPT/OPARI")
+            return False
+        if usesOption(self.makefile, "scorep") or usesOption(self.makefile, "epilog"):
+            return False
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_OPENMP_OPTION"):
+            output("Skipping, TAU_OPENMP_OPTION is empty in stub makefile")
+            return False
+        return True
+
+    def getRunEnv(self):
+        return {
+            'TAU_METRICS': 'GET_TIME_OF_DAY',
+            'OMP_NUM_THREADS': '2',
+        }
+
+    def runTest(self, timeout):
+        self.runMPITest(timeout)
+
+    def checkResults(self):
+        Test.checkResults(self)
+        if self.runresult == "pass" and os.path.exists("profile.0.0.0"):
+            if not os.path.exists("profile.0.0.1"):
+                self.error("Error: MPI+OpenMP run produced profile.0.0.0 but no worker thread profile (profile.0.0.1)")
+                self.runresult = "fail"
+
+
+class PthreadTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "Pthread (C)", makefile)
+
+    def getActualTest(self):
+        return "pthread"
+
+    def checkApplicable(self):
+        if not usesOption(self.makefile, "pthread"):
+            output("Skipping, not configured with pthread")
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        return True
+
+    def checkResults(self):
+        Test.checkResults(self)
+        if self.runresult == "pass" and os.path.exists("profile.0.0.0"):
+            if not os.path.exists("profile.0.0.1"):
+                self.error("Error: pthread run produced profile.0.0.0 but no worker thread profile (profile.0.0.1)")
+                self.runresult = "fail"
+
+
+class TauExecTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "tau_exec (EBS)", makefile)
+
+    def getActualTest(self):
+        return "tauexec"
+
+    def checkApplicable(self):
+        if (usesOption(self.makefile, "scorep") or
+                usesOption(self.makefile, "epilog") or
+                usesOption(self.makefile, "vampirtrace") or
+                usesOption(self.makefile, "upc")):
+            return False
+        if not os.path.exists(os.path.join(sharedDirForStub(self.fullmakefile), "libTAU.so")):
+            output("Skipping, shared libTAU.so not found for stub")
+            return False
+        if findTauTool(self.fullmakefile, "tau_exec") is None:
+            output("Skipping, tau_exec not found")
+            return False
+        return True
+
+    def runTest(self, timeout):
+        outputHeader("TauExecTest(" + self.getActualTest() +
+                     ", run (" + self.fullmakefile + ")")
+        if not self.checkApplicable():
+            return
+        chdir(TEST_ROOT + "/" + self.getActualTest())
+        if not os.path.exists(self.buildpath):
+            output("Nothing to run")
+            return
+        chdir(self.buildpath)
+        tau_exec = findTauTool(self.fullmakefile, "tau_exec")
+        binding_args = tauExecBindingArgs(self.fullmakefile)
+        cmd = "TAU_SET_NODE=0 %s %s -ebs ./simple" % (
+            shlex.quote(tau_exec), binding_args)
+        retval = system(
+            cmd, timeout,
+            env={
+                'TAU_METRICS': 'GET_TIME_OF_DAY',
+                'TAU_EBS_PERIOD': '10000',
+            })
+        if retval > 0:
+            self.error("Error: failed to run")
+            self.runresult = "fail"
+        elif retval < 0:
+            self.error("Error: timeout in run")
+            self.runresult = "timeout"
+        else:
+            self.checkResults()
+
+
+class TraceTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "Trace (TAU)", makefile)
+        self.buildpath = "build-trace"
+
+    def getActualTest(self):
+        if usesOption(self.makefile, "mpi"):
+            return "mpic"
+        return "c"
+
+    def checkApplicable(self):
+        if (usesOption(self.makefile, "scorep") or
+                usesOption(self.makefile, "epilog") or
+                usesOption(self.makefile, "vampirtrace")):
+            return False
+        return True
+
+    def getRunEnv(self):
+        return {
+            'TAU_METRICS': 'GET_TIME_OF_DAY',
+            'TAU_TRACE': '1',
+            'TAU_TRACE_FORMAT': None,
+        }
+
+    def runTest(self, timeout):
+        if usesOption(self.makefile, "mpi"):
+            self.runMPITest(timeout)
+        else:
+            SimpleTest.runTest(self, timeout)
+
+    def checkResults(self):
+        if os.path.exists("tautrace.0.0.0.trc") and os.path.exists("events.0.edf"):
+            self.runresult = "pass"
+        else:
+            self.error("Error: trace run succeeded, but tautrace.0.0.0.trc / events.0.edf not found")
+            self.runresult = "fail"
+
+
+class PapiTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "PAPI (C)", makefile)
+        self.buildpath = "build-papi"
+
+    def getActualTest(self):
+        return "c"
+
+    def checkApplicable(self):
+        if not usesOption(self.makefile, "papi"):
+            output("Skipping, not configured with PAPI")
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        return True
+
+    def getRunEnv(self):
+        return {'TAU_METRICS': 'TIME:PAPI_TOT_INS'}
+
+    def checkResults(self):
+        if os.path.exists("MULTI__PAPI_TOT_INS/profile.0.0.0"):
+            self.runresult = "pass"
+        else:
+            self.error("Error: PAPI run succeeded, but MULTI__PAPI_TOT_INS/profile.0.0.0 not found")
+            self.runresult = "fail"
+
+
+class PluginTest(SimpleTest):
+    def __init__(self, makefile):
+        SimpleTest.__init__(self, "Plugin (null)", makefile)
+        self.buildpath = "build-plugin"
+
+    def getActualTest(self):
+        return "c"
+
+    def checkApplicable(self):
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        plugin_path = os.path.join(
+            sharedDirForStub(self.fullmakefile), "libTAU-null-plugin.so")
+        if not os.path.exists(plugin_path):
+            output("Skipping, libTAU-null-plugin.so not found for stub")
+            return False
+        return True
+
+    def getRunEnv(self):
+        return {
+            'TAU_METRICS': 'GET_TIME_OF_DAY',
+            'TAU_PLUGINS': 'libTAU-null-plugin.so',
+            'TAU_PLUGINS_PATH': sharedDirForStub(self.fullmakefile),
+        }
+
+
+class PythonTest(Test):
+    def __init__(self, makefile):
+        Test.__init__(self, "Python", makefile)
+
+    def getActualTest(self):
+        return "python"
+
+    def checkApplicable(self):
+        if not usesOption(self.makefile, "python"):
+            output("Skipping, not configured with Python")
+            return False
+        if not os.path.exists(os.path.join(sharedDirForStub(self.fullmakefile), "libTAU.so")):
+            output("Skipping, shared libTAU.so not found for stub")
+            return False
+        if findTauTool(self.fullmakefile, "tau_python") is None:
+            output("Skipping, tau_python not found")
+            return False
+        return True
+
+    def buildTest(self):
+        outputHeader(
+            "PythonTest(" +
+            self.getActualTest() +
+            "), build (" +
+            self.fullmakefile +
+            ")")
+        if not self.checkApplicable():
+            return
+        chdir(TEST_ROOT + "/" + self.getActualTest())
+        system("rm -rf " + self.buildpath)
+        system("mkdir " + self.buildpath)
+        system("cp simple.py " + self.buildpath)
+        self.buildresult = "pass"
+
+    def runTest(self, timeout):
+        outputHeader(
+            "PythonTest(" +
+            self.getActualTest() +
+            "), run (" +
+            self.fullmakefile +
+            ")")
+        if not self.checkApplicable():
+            return
+        chdir(TEST_ROOT + "/" + self.getActualTest())
+        if not os.path.exists(self.buildpath):
+            output("Nothing to run")
+            return
+        chdir(self.buildpath)
+        tau_python = findTauTool(self.fullmakefile, "tau_python")
+        binding_args = tauExecBindingArgs(self.fullmakefile)
+        cmd = "TAU_SET_NODE=0 %s %s simple.py" % (
+            shlex.quote(tau_python), binding_args)
+        retval = system(cmd, timeout, env={'TAU_METRICS': 'GET_TIME_OF_DAY'})
+        if retval > 0:
+            self.error("Error: failed to run")
+            self.runresult = "fail"
+        elif retval < 0:
+            self.error("Error: timeout in run")
+            self.runresult = "timeout"
+        else:
+            self.checkResults()
+
+
+class SaltTest(Test):
+    def __init__(self, name, makefile):
+        Test.__init__(self, name, makefile)
+        self.buildpath = "build-salt"
+
+    def getActualTest(self):
+        return "compc"
+
+    def checkApplicable(self):
+        if findSaltParser() is None:
+            output("Skipping, saltfm not found in PATH")
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "scorep"):
+            return False
+        if usesOption(self.makefile, "mpi") and usesOption(self.makefile, "epilog"):
+            return False
+        return True
+
+    def buildTest(self):
+        outputHeader(
+            "Build: Test=" +
+            self.getActualTest() +
+            ", Makefile=" +
+            self.fullmakefile +
+            ")")
+        if not self.checkApplicable():
+            return
+
+        chdir(TEST_ROOT + "/" + self.getActualTest())
+        system("rm -rf " + self.buildpath)
+
+        env_parser = os.environ.get("TAU_SALT_PARSER", "").strip()
+        inst_opts = "-optSaltInst -optKeepFiles"
+        if env_parser:
+            inst_opts = inst_opts + " -optSaltParser=" + env_parser
+
+        system(
+            "TAU_MAKEFILE=" +
+            self.fullmakefile +
+            " TAU_TEST_MAKEFILE=" +
+            self.fullmakefile +
+            " make clean")
+        system("rm -f *.inst.*")
+        retval = system(
+            "TAU_MAKEFILE=" +
+            self.fullmakefile +
+            " TAU_TEST_MAKEFILE=" +
+            self.fullmakefile +
+            " make TAU_INST_OPTS=" +
+            shlex.quote(inst_opts))
+        if retval != 0 or not os.path.exists("simple"):
+            self.error("Error: failed to build")
+            self.buildresult = "fail"
+            return
+
+        if len(glob.glob("*.inst.*")) < 1:
+            self.error("Error: failed to instrument with SALT-FM")
+            self.buildresult = "fail"
+            return
+
+        self.buildresult = "pass"
+        system("mkdir " + self.buildpath)
+        system("cp simple " + self.buildpath)
+
+    def runTest(self, timeout):
+        outputHeader(
+            "Run: Test=" +
+            self.getActualTest() +
+            ", Makefile=" +
+            self.fullmakefile +
+            ")")
+        if not self.checkApplicable():
+            return
+
+        chdir(TEST_ROOT + "/" + self.getActualTest())
+        if not os.path.exists(self.buildpath):
+            output("Nothing to run")
+            return
+        chdir(self.buildpath)
+        retval = system(serial_runner, timeout, env={'TAU_METRICS': 'GET_TIME_OF_DAY'})
+        if retval > 0:
+            self.error("Error: failed to run")
+            self.runresult = "fail"
+        elif retval < 0:
+            self.error("Error: timeout in run")
+            self.runresult = "timeout"
+        else:
+            self.checkResults()
+
+
+class SaltTestC(SaltTest):
+    def __init__(self, makefile):
+        SaltTest.__init__(self, "SALT (C)", makefile)
+
+    def getActualTest(self):
+        return "compc"
+
+
+class SaltTestCPP(SaltTest):
+    def __init__(self, makefile):
+        SaltTest.__init__(self, "SALT (C++)", makefile)
+
+    def getActualTest(self):
+        return "compcpp"
+
+
+class SaltTestF(SaltTest):
+    def __init__(self, makefile):
+        SaltTest.__init__(self, "SALT (F90)", makefile)
+
+    def getActualTest(self):
+        return "compf"
+
+    def checkApplicable(self):
+        if not SaltTest.checkApplicable(self):
+            return False
+        if usesOption(self.makefile, "upc"):
+            return False
+        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+            return False
+        return True
+
+
+def usage(exit_code=1):
     print("")
     print(
-        "Usage: tau_validate [-v] [--html] [--tag <tag>] [--timeout <timeout>]")
-    print("                    [--table <file>] [--build] [--run] <target>")
+        "Usage: tau_validate [-h|--help] [-v] [--html] [--tag <tag>] [--timeout <timeout>]")
+    print("                    [--table <file>] [--build] [--run] [--clean] <target>")
     print("")
     print("Options:")
     print("")
+    print("-h, --help           Show this help message and exit")
     print("-v                   Verbose output")
     print("--html               Output results in HTML")
     print("--tag <tag>          Validate only the subset of TAU stub makefiles matching <tag>")
     print("--timeout <timeout>  Give up if a test does not succeed after timeout ")
     print("                     seconds of runtime")
-    print("--table <file>       Real-time creation of an addition <file> containing ")
+    print("--table <file>       Real-time creation of an additional <file> containing ")
     print("                     the summary table of the tests")
     print("--build              Only build")
     print("--run                Only run")
+    print("--clean              Remove build and run artifacts from examples/validate and exit")
     print("<target>             Specify an arch directory (e.g. rs6000), or the lib")
     print("                     directory (rs6000/lib), or a specific makefile.")
     print("                     Relative or absolute paths are ok.")
@@ -889,30 +1408,77 @@ def usage():
     print("(using bash)")
     print("export TAU_VALIDATE_PARALLEL=`pwd`/parallel.sh; ./tau_validate -v --html x86_64 &> results.html")
     print("")
+    print("SALT-FM tests run automatically when 'saltfm' is found in PATH (or via TAU_SALT_PARSER).")
+    print("")
 
-    sys.exit(-1)
+    sys.exit(exit_code)
 
 
 def cleanup():
-    chdir(TEST_ROOT)
-    system("find . -name \"build-*\" | xargs rm -rf")
-    system("find . -name \"profile.*\" | xargs rm -f")
-    system("find . -name \"scorep*\" | xargs rm -rf")
-    system("find . -name \"*.trc\" | xargs rm -f")
-    system("find . -name \"*.edf\" | xargs rm -f")
-    system("find . -name \"*.pdb\" | xargs rm -f")
-    system("find . -name \"*.elg\" | xargs rm -f")
-    system("find . -name \"core.*\" | xargs rm -f")
-    system("find . -name \"*.o\" | xargs rm -f")
-    system("find . -name \"*.inst.*\" | xargs rm -f")
-    system("find . -name \"simple\" | xargs rm -f")
+    test_root = os.path.realpath(TEST_ROOT)
+    expected_suffix = os.sep + os.path.join("examples", "validate")
+    if not os.path.isdir(test_root) or not test_root.endswith(expected_suffix):
+        sys.stderr.write("Error: refusing to clean unexpected directory: %s\n" % TEST_ROOT)
+        sys.exit(1)
+    chdir(test_root)
+    if os.path.realpath(os.getcwd()) != test_root:
+        sys.stderr.write("Error: failed to change into test root: %s\n" % test_root)
+        sys.exit(1)
+
+    dir_patterns = ("build", "build-*", "scorep*", "MULTI__*", "traces")
+    file_patterns = (
+        "profile.*",
+        "scorep*",
+        "*.trc",
+        "*.edf",
+        "*.pdb",
+        "*.elg",
+        "core.*",
+        "*.o",
+        "*.inst.*",
+        "*.pomp.*",
+        "*.opari.inc",
+        "*.mod",
+        "*.smod",
+        "*.saltmod",
+        "tau.perfetto*",
+        "traces.otf2",
+        "simple",
+    )
+
+    for root, dirnames, filenames in os.walk(test_root, topdown=True, followlinks=False):
+        kept_dirs = []
+        for dname in dirnames:
+            full_path = os.path.join(root, dname)
+            if any(fnmatch.fnmatch(dname, pat) for pat in dir_patterns):
+                if os.path.commonpath([test_root, os.path.abspath(full_path)]) == test_root:
+                    if verbose:
+                        msg = root + "> rm -rf " + dname
+                        print("<b>" + msg + "</b>" if html else msg)
+                    if os.path.islink(full_path):
+                        os.unlink(full_path)
+                    else:
+                        shutil.rmtree(full_path)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if any(fnmatch.fnmatch(fname, pat) for pat in file_patterns):
+                full_path = os.path.join(root, fname)
+                if os.path.commonpath([test_root, os.path.abspath(full_path)]) == test_root:
+                    if verbose:
+                        msg = root + "> rm -f " + fname
+                        print("<b>" + msg + "</b>" if html else msg)
+                    os.unlink(full_path)
 
 
 # execution starts here
 errorsFound = 0
 
 PWD = os.getcwd()
-TEST_ROOT = PWD + "/examples/validate"
+TAU_ROOT = os.path.dirname(os.path.realpath(__file__))
+TEST_ROOT = os.path.join(TAU_ROOT, "examples", "validate")
 
 
 args = sys.argv[1:]
@@ -925,7 +1491,6 @@ optClean = False
 optTag = False
 nextArgTag = False
 nextArgTimeout = False
-separateTable = True
 separateTable = False
 nextArgTable = False
 table_filename = None
@@ -946,6 +1511,8 @@ for arg in args:
     elif nextArgTable:
         table_filename = arg
         nextArgTable = False
+    elif arg in ("-h", "--help"):
+        usage(0)
     elif arg == "-v":
         verbose = True
     elif arg == "--html":
@@ -969,6 +1536,9 @@ for arg in args:
         if target != "":
             usage()
         target = arg
+
+if nextArgTag or nextArgTimeout or nextArgTable:
+    usage()
 
 if optClean:
     print("Cleaning...")
@@ -1048,6 +1618,7 @@ for makefile in makefiles:
         fullmakefile = os.path.realpath(target)
 
     runTest(CTest(fullmakefile), tests)
+    runTest(CppTest(fullmakefile), tests)
 
     runTest(FflinkTest(fullmakefile), tests)
     runTest(FcpplinkTest(fullmakefile), tests)
@@ -1056,9 +1627,17 @@ for makefile in makefiles:
     runTest(MpiCTest(fullmakefile), tests)
     runTest(MpiFTest(fullmakefile), tests)
 
+    runTest(OpenMPTest(fullmakefile), tests)
+    runTest(MpiOpenMPTest(fullmakefile), tests)
+    runTest(PthreadTest(fullmakefile), tests)
+
     runTest(CompInstCTest(fullmakefile), tests)
     runTest(CompInstCPPTest(fullmakefile), tests)
     runTest(CompInstF90Test(fullmakefile), tests)
+
+    runTest(SaltTestC(fullmakefile), tests)
+    runTest(SaltTestCPP(fullmakefile), tests)
+    runTest(SaltTestF(fullmakefile), tests)
 
     runTest(PdtTestC(fullmakefile), tests)
     runTest(PdtTestCPP(fullmakefile), tests)
@@ -1069,6 +1648,12 @@ for makefile in makefiles:
     runTest(PdtMPITestCPP(fullmakefile), tests)
     runTest(PdtMPITestF(fullmakefile), tests)
     runTest(PdtMPITestGF(fullmakefile), tests)
+
+    runTest(TauExecTest(fullmakefile), tests)
+    runTest(TraceTest(fullmakefile), tests)
+    runTest(PapiTest(fullmakefile), tests)
+    runTest(PluginTest(fullmakefile), tests)
+    runTest(PythonTest(fullmakefile), tests)
 
     testgrid[makefile] = tests
 
@@ -1082,7 +1667,7 @@ for makefile in makefiles:
         if first == 1:
             first = 0
             saveout = sys.stdout
-            fsock = open(PWD + "/" + table_filename, 'w')
+            fsock = open(os.path.join(PWD, table_filename), 'w')
             sys.stdout = fsock
             print("<html><body>")
             openTable(tests)
@@ -1095,10 +1680,10 @@ for makefile in makefiles:
 if found == 0:
     print("Couldn't find any makefiles in " + target)
 
-if separateTable:
+if separateTable and first == 0:
     sys.stdout = fsock
     closeTable()
-    print("</body><html>")
+    print("</body></html>")
     sys.stdout = saveout
     fsock.close()
 
