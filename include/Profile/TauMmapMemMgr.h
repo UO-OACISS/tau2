@@ -49,7 +49,7 @@ public:
     TauSignalSafeAllocator(const TauSignalSafeAllocator& other) {UNUSED(other);};
     template <class U> TauSignalSafeAllocator(const TauSignalSafeAllocator<U>& other) {UNUSED(other);}
     // allocate method
-    pointer allocate(size_type n, typename std::allocator<void>::const_pointer = 0) {
+    pointer allocate(size_type n, const void * = 0) {
         //printf("Allocating %d of type %s\n", n, typeid(T).name()); fflush(stdout);
         T *ptr = (T*)Tau_MemMgr_malloc(RtsLayer::unsafeThreadId(), n*sizeof(T));
         // Tau_MemMgr_malloc returns NULL when the mmap pool is exhausted.
