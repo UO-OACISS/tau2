@@ -42,7 +42,7 @@ future-section-data
 
 
 def _profile_filenames(profile_dir):
-    pattern = re.compile(r"^profile\.(\d+)\.(\d+)\.(\d+)$")
+    pattern = re.compile(r"^profile\.(-?\d+)\.(\d+)\.(\d+)$")
     filenames = [
         filename
         for filename in os.listdir(profile_dir)
@@ -661,6 +661,118 @@ class TauProfileToJsonTests(unittest.TestCase):
         self._write_multi(root, ["TIME", "PAPI_FP_OPS"])
         target = os.path.join(root, "MULTI__TIME")
         self.assertEqual(["TIME"], self._convert(target)[target]["Metrics"])
+
+    def _write_minimal_profile(self, directory, name="profile.0.0.0", **metadata):
+        """Write a one-timer profile with the given metadata, relative to the temp directory."""
+        directory = os.path.join(self.temp_dir.name, directory)
+        os.makedirs(directory, exist_ok=True)
+        attributes = "".join(
+            "<attribute><name>{}</name><value>{}</value></attribute>".format(key, value)
+            for key, value in metadata.items()
+        )
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as f:
+            f.write(
+                "1 templated_functions_MULTI_TIME\n"
+                "# Name Calls Subrs Excl Incl ProfileCalls # <metadata>{}</metadata>\n"
+                '"main" 1 0 10 10 0 GROUP="TAU_USER"\n'
+                "0 aggregates\n".format(attributes)
+            )
+
+    def _convert_relative(self, *arguments):
+        """Convert from inside the temp directory, so input paths are relative."""
+        cwd = os.getcwd()
+        os.chdir(self.temp_dir.name)
+        try:
+            return self._convert(*arguments)
+        finally:
+            os.chdir(cwd)
+
+    def test_negative_node_is_read(self):
+        """TAU writes node -1 when MPI (or similar) was never initialized."""
+        self._write_minimal_profile("run", "profile.-1.0.0")
+        self._write_minimal_profile("run", "profile.0.0.0")
+        result = self._convert_relative("run")
+        self.assertEqual(
+            ["profile.-1.0.0", "profile.0.0.0"],
+            [profile["Filename"] for profile in result["run"]["Profiles"]],
+        )
+        self.assertEqual(-1, result["run"]["Timers"][0]["process index"])
+        if jsonschema is not None:
+            with open(os.path.join(TOOLS_SRC, "tau_profile_json.schema.json"), encoding="utf-8") as f:
+                jsonschema.validate(result, json.load(f))
+
+    def test_directories_with_same_basename_get_separate_components(self):
+        self._write_minimal_profile("run", **{"Starting Timestamp": 100, "Ending Timestamp": 110})
+        self._write_minimal_profile(
+            os.path.join("other", "run"), **{"Starting Timestamp": 200, "Ending Timestamp": 230}
+        )
+        components = self._convert_relative("run", "other/run")["Workflow metadata"]["Workflow Component"]
+        self.assertEqual(
+            [("run", "100", 10), ("other/run", "200", 30)],
+            [(c["name"], c["start-timestamp"], c["total_time"]) for c in components],
+        )
+
+    def test_directory_named_like_executable_gets_separate_component(self):
+        self._write_minimal_profile(
+            "run1", **{"Executable": "run2", "Starting Timestamp": 100, "Ending Timestamp": 110}
+        )
+        self._write_minimal_profile(
+            "run2", **{"Executable": "run2", "Starting Timestamp": 200, "Ending Timestamp": 230}
+        )
+        components = self._convert_relative("run1", "run2")["Workflow metadata"]["Workflow Component"]
+        self.assertEqual(
+            [("100", 10), ("200", 30)],
+            [(c["start-timestamp"], c["total_time"]) for c in components],
+        )
+
+    def test_runs_of_same_executable_get_distinct_component_ids(self):
+        self._write_minimal_profile("a", Executable="/bin/app")
+        self._write_minimal_profile("b", Executable="/bin/app")
+        components = self._convert_relative("a", "b")["Workflow metadata"]["Workflow Component"]
+        self.assertEqual(2, len(components))
+        self.assertNotEqual(components[0]["id"], components[1]["id"])
+        self.assertEqual(components[0]["application-id"], components[1]["application-id"])
+
+    def test_workflow_component_is_used_by_one_directory(self):
+        with open(os.path.join(self.temp_dir.name, "workflow.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {"Workflow Component": [{"id": 7, "name": "run", "location-id": 1, "application-id": 1}]},
+                f,
+            )
+        for directory, start in (("a", 100), ("b", 200)):
+            self._write_minimal_profile(
+                os.path.join(directory, "run"),
+                **{"Executable": "/bin/app", "Starting Timestamp": start, "Ending Timestamp": start + 10}
+            )
+        components = self._convert_relative("-w", "workflow.json", "a/run", "b/run")[
+            "Workflow metadata"
+        ]["Workflow Component"]
+        self.assertEqual(
+            [("run", "100"), ("/bin/app", "200")],
+            [(c["name"], c["start-timestamp"]) for c in components],
+        )
+        self.assertEqual(7, components[0]["id"])
+        self.assertNotEqual(7, components[1]["id"])
+
+    def test_workflow_metadata_directory_name_is_reserved(self):
+        self._write_minimal_profile("Workflow metadata")
+        with self.assertRaisesRegex(ValueError, r"\./Workflow metadata"):
+            self._convert_relative("Workflow metadata")
+        result = self._convert_relative("./Workflow metadata")
+        self.assertEqual("1.0", result["Workflow metadata"]["profile-json-version"])
+        self.assertIn("Timers", result["./Workflow metadata"])
+
+    def test_missing_end_timestamp_is_omitted(self):
+        """Without an end timestamp or a time metric to estimate one, there is no end."""
+        self._write_minimal_profile("timed", **{"Starting Timestamp": 100, "Ending Timestamp": 110})
+        self._write_minimal_profile(
+            "cycles", **{"Starting Timestamp": 200, "Metric Name": "PAPI_TOT_CYC"}
+        )
+        workflow = self._convert_relative("timed", "cycles")["Workflow metadata"]
+        self.assertEqual(10, workflow["Workflow Instance"]["execution_time"])
+        self.assertEqual("200", workflow["Workflow Component"][1]["start-timestamp"])
+        self.assertNotIn("end-timestamp", workflow["Workflow Component"][1])
+        self.assertNotIn("end-timestamp", workflow["Application-instance"][1])
 
     @unittest.skipIf(jsonschema is None, "jsonschema is not installed")
     def test_output_matches_documented_schema(self):

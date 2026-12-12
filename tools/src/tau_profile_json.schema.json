@@ -46,7 +46,7 @@
       "properties": {
         "process index": {
           "type": "integer",
-          "minimum": 0
+          "minimum": -1
         },
         "context index": {
           "type": "integer",
@@ -106,7 +106,7 @@
       "properties": {
         "process index": {
           "type": "integer",
-          "minimum": 0
+          "minimum": -1
         },
         "context index": {
           "type": "integer",
@@ -164,11 +164,11 @@
       "properties": {
         "Filename": {
           "type": "string",
-          "pattern": "^(MULTI_+[^/]+/)?profile\\.\\d+\\.\\d+\\.\\d+$"
+          "pattern": "^(MULTI_+[^/]+/)?profile\\.-?\\d+\\.\\d+\\.\\d+$"
         },
         "process index": {
           "type": "integer",
-          "minimum": 0
+          "minimum": -1
         },
         "context index": {
           "type": "integer",
