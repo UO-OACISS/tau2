@@ -229,6 +229,49 @@ evalWithDebugMessage() {
 #        echoIfVerbose "....."
 }
 
+# Preprocesses a probe file with the compiler to find the language and
+# default standard that SALT should parse a source in.
+# Inputs:
+#   $1      the source suffix, such as cpp; the probe file gets it too
+#   $2      optional: a -x language, such as c++, passed to the compiler
+#   ${CMD}  the compiler command
+# Prints "<lang> <flag> <macro> <value>", such as
+# "c++ -std=gnu++20 __cplusplus 202002L": the SALT --lang value, the GNU
+# -std flag, and the probe's marker macro and value. Prints "none" unless
+# the preprocessor exits 0 and gives exactly one known standard.
+probeSaltStd() {
+    local suffix=$1 xlang=$2 dir file out status lines count marker value
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/tau_std_probe.XXXXXX" 2>/dev/null) || { echo none; return; }
+    file=${dir}/tau_std_probe.${suffix}
+    printf 'TAU_STD_PROBE_CXX __cplusplus\nTAU_STD_PROBE_C __STDC_VERSION__\n' > "${file}"
+    # GCC's DEPENDENCIES_OUTPUT and SUNPRO_DEPENDENCIES (not set by TAU)
+    # act like -MM -MF and -M -MF: gcc -E would append a rule for the
+    # probe file to the user's dependency file.
+    out=$(unset DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES; ${CMD} ${xlang:+-x "${xlang}"} -E "${file}" 2>/dev/null </dev/null)
+    status=$?
+    rm -f "${file}"
+    rmdir "${dir}"
+    lines=$(printf '%s\n' "${out}" | grep -E '^[[:space:]]*TAU_STD_PROBE_(CXX|C)[[:space:]]+[0-9]+L[[:space:]]*$')
+    count=$(printf '%s' "${lines}" | grep -c '')
+    if [ "${status}" -ne 0 ] || [ "${count}" -ne 1 ]; then
+        echo none
+        return
+    fi
+    read -r marker value <<< "${lines}"
+    case "${marker} ${value}" in
+        "TAU_STD_PROBE_CXX 201103L") echo "c++ -std=gnu++11 __cplusplus ${value}" ;;
+        "TAU_STD_PROBE_CXX 201402L") echo "c++ -std=gnu++14 __cplusplus ${value}" ;;
+        "TAU_STD_PROBE_CXX 201703L") echo "c++ -std=gnu++17 __cplusplus ${value}" ;;
+        "TAU_STD_PROBE_CXX 202002L") echo "c++ -std=gnu++20 __cplusplus ${value}" ;;
+        "TAU_STD_PROBE_CXX 202302L") echo "c++ -std=gnu++23 __cplusplus ${value}" ;;
+        "TAU_STD_PROBE_C 199901L") echo "c -std=gnu99 __STDC_VERSION__ ${value}" ;;
+        "TAU_STD_PROBE_C 201112L") echo "c -std=gnu11 __STDC_VERSION__ ${value}" ;;
+        "TAU_STD_PROBE_C 201710L") echo "c -std=gnu17 __STDC_VERSION__ ${value}" ;;
+        "TAU_STD_PROBE_C 202311L") echo "c -std=gnu23 __STDC_VERSION__ ${value}" ;;
+        *) echo none ;;
+    esac
+}
+
 #Compile with the original compiler when using LLVM
 # needed in case MPI modifies the FULL_CC to another compiler
 #Reads the configuration compiler and compares it to the TAU_RUN_CXX or TAU_RUN_CC
@@ -1892,6 +1935,8 @@ if [ $optSaltInst == $TRUE ]; then
     if [ $linkOnly == $FALSE ]; then
       echoIfVerbose "Debug: Using SALT instrumentation"
     fi
+    # Keep only the probe results of this run, never inherited ones
+    unset "${!saltStdProbe_@}"
 fi
 
 
@@ -2237,21 +2282,71 @@ else
               # Never compile a stale output if the parser fails to write one
               evalWithDebugMessage "/bin/rm -f \"$tempInstFileName\"" "Removing old $tempInstFileName"
               tauCmd="$optSaltParser ${arrFileName[$tempCounter]} --tau_output=$tempInstFileName"
-              saltSelectFile="$(sed -e 's/^[ \t]*//'<<<"${optTauSelectFile}")" # strip leading spaces
-              saltSelectFile="$(sed -e 's/^-f //'<<<"${saltSelectFile}")" # strip leading "-f "
+              saltSelectFile=${optTauSelectFile#"${optTauSelectFile%%[![:blank:]]*}"} # strip leading blanks
+              saltSelectFile=${saltSelectFile#-f } # strip leading "-f "
               if [ -n "$saltSelectFile" ]; then
                   tauCmd="$tauCmd --tau_select_file=${saltSelectFile}"
               fi
               if [ -n "$optSaltConfigFile" ]; then
                   tauCmd="$tauCmd --config_file=\"$optSaltConfigFile\""
               fi
-              if [ "x$groupType" = "x$group_C" ]; then
+              saltCmdHead=${tauCmd}
+              if [ "${groupType}" = "${group_C}" ]; then
                   tauCmd="$tauCmd --tau_use_cxx_api"
               fi
-              tauCmd="$tauCmd --"
-              tauCmd="$tauCmd $optTau $optCompile $optDefs $optIncludes $argsRemaining"
-              tauCmd="$tauCmd -I${arrFileNameDirectory[$tempCounter]}"
+              saltFlags="${optTau} ${optCompile} ${optDefs} ${optIncludes} ${argsRemaining} -I${arrFileNameDirectory[${tempCounter}]}"
+              tauCmd="${tauCmd} -- ${saltFlags}"
               instrumentor=$optSaltParser
+              saltRetryCmd=""
+              saltSuffix=${arrFileName[${tempCounter}]##*.}
+              case " ${saltFlags} " in
+                  *" -std="*|*" --std="*|*" --std "*|*" -ansi "*) saltSuffix="" ;;
+              esac
+              # Of the user's flags, only argsRemaining comes before the
+              # source in the compile.
+              # Without -r, read takes backslashes as escapes, as eval does.
+              # shellcheck disable=SC2162
+              read -a saltWords <<< "${argsRemaining}"
+              saltX=""
+              saltXCount=0
+              # A joined GCC or Clang language is lowercase; Intel's
+              # -x<code>, such as -xHost, does not choose the language
+              for ((i = 0; i < ${#saltWords[@]}; i++)); do
+                  case ${saltWords[i]} in
+                      -x) saltX=${saltWords[i+1]}; saltXCount=$((saltXCount + 1)) ;;
+                      -x[[:lower:]]*) saltX=${saltWords[i]#-x}; saltXCount=$((saltXCount + 1)) ;;
+                  esac
+              done
+              # The language of more than one -x depends on its position
+              case ${saltXCount}:${saltX} in
+                  0:|1:none) saltX="" ;;
+                  1:c|1:c++|1:c-header|1:c++-header) ;;
+                  *) saltSuffix="" ;;
+              esac
+              case ${saltSuffix} in
+                  c|cc|CC|cpp|CPP|cxx|CXX|C)
+                      # The probe result is not cached across
+                      # tau_compiler.sh runs: a cache key cannot capture
+                      # compiler wrapper settings such as MPICH_CXX.
+                      saltProbeVar=saltStdProbe_${saltSuffix}
+                      if [ -z "${!saltProbeVar}" ]; then
+                          printf -v "${saltProbeVar}" '%s' "$(probeSaltStd "${saltSuffix}" "${saltX}")"
+                      fi
+                      read -r saltLang saltStd saltProbeOut <<< "${!saltProbeVar}"
+                      saltProbeCmd="${CMD} ${saltX:+-x ${saltX} }-E"
+                      if [ "${saltLang}" = none ]; then
+                          echoIfVerbose "SALT: ${saltProbeCmd} on a .${saltSuffix} file gives no known C or C++ standard: adding no flags"
+                      else
+                          saltLangFlags="--lang=${saltLang}"
+                          if [ "${saltLang}" = c++ ]; then
+                              saltLangFlags="${saltLangFlags} --tau_use_cxx_api"
+                          fi
+                          echoIfVerbose "SALT: ${saltProbeCmd} on a .${saltSuffix} file gives ${saltProbeOut}: adding ${saltLangFlags} ${saltStd}"
+                          saltRetryCmd=${tauCmd}
+                          tauCmd="${saltCmdHead} ${saltLangFlags} -- ${saltStd} ${saltFlags}"
+                      fi
+                      ;;
+              esac
           else
               instrumentor=$optTauInstr
               tauCmd="$optTauInstr $tempPdbFileName ${arrFileName[$tempCounter]} -o $tempInstFileName "
@@ -2271,6 +2366,13 @@ else
               else
                 evalWithDebugMessage "$tauCmd" "Instrumenting with TAU"
                 instrumentorStatus=$?
+                if [ "${optSaltInst}" == "${TRUE}" ] && [ -n "${saltRetryCmd}" ] && { [ "${instrumentorStatus}" -ne 0 ] || [ ! -e "${tempInstFileName}" ]; }; then
+                  echoIfVerbose "SALT failed with the compiler's default language and standard; retrying without them"
+                  evalWithDebugMessage "/bin/rm -f \"${tempInstFileName}\"" "Removing old ${tempInstFileName}"
+                  tauCmd=${saltRetryCmd}
+                  evalWithDebugMessage "${tauCmd}" "Instrumenting with TAU"
+                  instrumentorStatus=$?
+                fi
               fi
               if [ $roseUsed == $TRUE -a -w ${arrFileName[$tempCounter]}.$$ ]; then
                 evalWithDebugMessage "mv ${arrFileName[$tempCounter]}.$$ ${arrFileName[$tempCounter]}" "Moving temporary file"
