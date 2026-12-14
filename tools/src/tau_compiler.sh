@@ -239,18 +239,19 @@ evalWithDebugMessage() {
 # "c++ -std=gnu++20 __cplusplus 202002L": the SALT --lang value, the GNU
 # -std flag, and the probe's marker macro and value. Prints "none" unless
 # the preprocessor exits 0 and gives exactly one known standard.
-probeSaltStd() {
+probeSaltStd() (
     local suffix=$1 xlang=$2 dir file out status lines count marker value
     dir=$(mktemp -d "${TMPDIR:-/tmp}/tau_std_probe.XXXXXX" 2>/dev/null) || { echo none; return; }
     file=${dir}/tau_std_probe.${suffix}
+    # The body is a subshell: this EXIT trap does not replace a trap of
+    # the caller. Bash also runs it on Ctrl-C (checked with 3.2 and 5.3).
+    trap 'rm -f "${file}"; rmdir "${dir}"' EXIT
     printf 'TAU_STD_PROBE_CXX __cplusplus\nTAU_STD_PROBE_C __STDC_VERSION__\n' > "${file}"
     # GCC's DEPENDENCIES_OUTPUT and SUNPRO_DEPENDENCIES (not set by TAU)
     # act like -MM -MF and -M -MF: gcc -E would append a rule for the
     # probe file to the user's dependency file.
     out=$(unset DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES; ${CMD} ${xlang:+-x "${xlang}"} -E "${file}" 2>/dev/null </dev/null)
     status=$?
-    rm -f "${file}"
-    rmdir "${dir}"
     lines=$(printf '%s\n' "${out}" | grep -E '^[[:space:]]*TAU_STD_PROBE_(CXX|C)[[:space:]]+[0-9]+L[[:space:]]*$')
     count=$(printf '%s' "${lines}" | grep -c '')
     if [ "${status}" -ne 0 ] || [ "${count}" -ne 1 ]; then
@@ -270,7 +271,7 @@ probeSaltStd() {
         "TAU_STD_PROBE_C 202311L") echo "c -std=gnu23 __STDC_VERSION__ ${value}" ;;
         *) echo none ;;
     esac
-}
+)
 
 #Compile with the original compiler when using LLVM
 # needed in case MPI modifies the FULL_CC to another compiler
