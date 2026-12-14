@@ -1,6 +1,218 @@
 #include <Profile/CuptiPCSampling.h>
 
-#if CUDA_VERSION  >= CUDA_MIN
+#if CUDA_VERSION  >= CUDA_PC_MIN
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unistd.h>
+
+std::unordered_map<uint64_t, uint32_t> cubinCrcToModuleId;
+
+namespace {
+
+using OffsetInstMap = std::unordered_map<uint64_t, std::string>;
+using FuncInstMap   = std::unordered_map<std::string, OffsetInstMap>;
+using CubinInstCache = std::unordered_map<uint64_t, FuncInstMap>;
+
+std::string ResolveCubinPath(
+    uint64_t cubinCrc,
+    bool hasModuleId,
+    uint32_t moduleId)
+{
+    if (!hasModuleId) {
+        std::cerr << "[TAU CUPTI SASS] Error: missing moduleId for cubin crc=0x"
+                  << std::hex << cubinCrc << std::dec << "\n";
+        return "";
+    }
+
+    const std::string dumpedPath =
+        std::to_string(RtsLayer::myNode()) + "_" + std::to_string(moduleId) + ".cubin";
+    std::ifstream existing(dumpedPath, std::ios::binary);
+    if (!existing.good()) {
+        std::cerr << "[TAU CUPTI SASS] Error: cubin file does not exist or cannot be read: "
+                  << dumpedPath << "\n";
+        return "";
+    }
+    return dumpedPath;
+}
+
+std::string NormalizeSassInstruction(std::string raw) {
+    const size_t first = raw.find_first_not_of(" \t\r");
+    if (first == std::string::npos) {
+        return "";
+    }
+    raw.erase(0, first);
+
+    while (!raw.empty() &&
+           (raw.back() == ';' || std::isspace(static_cast<unsigned char>(raw.back())))) {
+        raw.pop_back();
+    }
+
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    bool inSpace = false;
+    for (unsigned char ch : raw) {
+        if (std::isspace(ch)) {
+            if (!inSpace) {
+                cleaned.push_back(' ');
+                inSpace = true;
+            }
+        } else {
+            cleaned.push_back(static_cast<char>(ch));
+            inSpace = false;
+        }
+    }
+    return cleaned;
+}
+
+// Matches `.section <name>` directives while ignoring `.sectioninfo`.
+bool ParseSectionName(const std::string &line, std::string &sectionNameOut) {
+    const size_t start = line.find_first_not_of(" \t\r");
+    if (start == std::string::npos) {
+        return false;
+    }
+
+    constexpr char kPrefix[] = ".section";
+    constexpr size_t kLen = sizeof(kPrefix) - 1;
+    if (line.compare(start, kLen, kPrefix) != 0) {
+        return false;
+    }
+
+    size_t pos = start + kLen;
+    if (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+        return false;
+    }
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+        ++pos;
+    }
+
+    size_t end = pos;
+    while (end < line.size() && line[end] != ',' && line[end] != ' ' &&
+           line[end] != '\t' && line[end] != '\r') {
+        ++end;
+    }
+    sectionNameOut = line.substr(pos, end - pos);
+    return !sectionNameOut.empty();
+}
+
+bool ParseOffsetAndInstruction(const std::string &line, uint64_t &offsetOut, std::string &instOut) {
+    const size_t cStart = line.find("/*");
+    if (cStart == std::string::npos) {
+        return false;
+    }
+    const size_t cEnd = line.find("*/", cStart + 2);
+    if (cEnd == std::string::npos) {
+        return false;
+    }
+
+    const std::string hexStr = line.substr(cStart + 2, cEnd - (cStart + 2));
+    char *endPtr = nullptr;
+    const unsigned long long val = std::strtoull(hexStr.c_str(), &endPtr, 16);
+    if (endPtr == hexStr.c_str() || *endPtr != '\0') {
+        return false;
+    }
+
+    std::string inst = NormalizeSassInstruction(line.substr(cEnd + 2));
+    if (inst.empty()) {
+        return false;
+    }
+
+    offsetOut = static_cast<uint64_t>(val);
+    instOut = std::move(inst);
+    return true;
+}
+
+FuncInstMap DisassembleAndParseCubin(
+    uint64_t cubinCrc,
+    bool hasModuleId,
+    uint32_t moduleId)
+{
+    FuncInstMap parsedByFunc;
+
+    const std::string cubinPath = ResolveCubinPath(cubinCrc, hasModuleId, moduleId);
+    if (cubinPath.empty()) {
+        return parsedByFunc;
+    }
+
+    const std::string sassPath = cubinPath + ".sass";
+    std::ostringstream cmd;
+    cmd << "nvdisasm -c \"" << cubinPath << "\" > \"" << sassPath << "\" 2>/dev/null";
+    const int rc = std::system(cmd.str().c_str());
+
+    if (rc == 0) {
+        std::ifstream sassFile(sassPath);
+        std::string currentFunc;
+        std::string line;
+
+        while (std::getline(sassFile, line)) {
+            std::string secName;
+            if (ParseSectionName(line, secName)) {
+                constexpr char kTextPrefix[] = ".text.";
+                constexpr size_t kTextPrefixLen = sizeof(kTextPrefix) - 1;
+                if (secName.compare(0, kTextPrefixLen, kTextPrefix) == 0) {
+                    currentFunc = secName.substr(kTextPrefixLen);
+                } else {
+                    currentFunc.clear();
+                }
+                continue;
+            }
+
+            if (currentFunc.empty()) {
+                continue;
+            }
+
+            uint64_t offset = 0;
+            std::string inst;
+            if (ParseOffsetAndInstruction(line, offset, inst)) {
+                parsedByFunc[currentFunc][offset] = std::move(inst);
+            }
+        }
+    } else {
+        std::cerr << "[TAU CUPTI SASS] Error: nvdisasm failed (rc=" << rc << ") for "
+                  << cubinPath << "\n";
+    }
+
+    std::remove(sassPath.c_str());
+    return parsedByFunc;
+}
+
+std::string DisassembleCubinAtPc(
+    uint64_t cubinCrc,
+    const std::string &funcName,
+    uint64_t pcOffset,
+    bool hasModuleId = false,
+    uint32_t moduleId = 0)
+{
+    static CubinInstCache cubinCache;
+
+    auto cubinIt = cubinCache.find(cubinCrc);
+    if (cubinIt == cubinCache.end()) {
+        cubinIt = cubinCache.emplace(
+            cubinCrc,
+            DisassembleAndParseCubin(cubinCrc, hasModuleId, moduleId)).first;
+    }
+
+    const FuncInstMap &funcMap = cubinIt->second;
+    auto funcIt = funcMap.find(funcName);
+    if (funcIt == funcMap.end()) {
+        return "";
+    }
+
+    const OffsetInstMap &offsetMap = funcIt->second;
+    auto instIt = offsetMap.find(pcOffset);
+    return (instIt != offsetMap.end()) ? instIt->second : "";
+}
+
+} // namespace
+
 // Global structures and variables
 
 // For multi-gpu we are preallocating buffers only for first context creation,
@@ -61,6 +273,32 @@ std::vector<uint32_t> crc_moduleIds;
 
 std::mutex map_tau_cupti_samples_lock;
 std::map<TAUCuptiIdSamples, TAUCuptiStalls> map_tau_cupti_samples;
+
+
+
+
+static uint64_t GetTaskIdForDeviceStream(uint32_t deviceId, uint32_t streamId)
+{
+    static std::mutex taskMapMutex;
+    static std::map<std::pair<uint32_t, uint32_t>, uint64_t> deviceStreamTaskMap;
+    static uint64_t nextCuptiTaskId = 1;
+
+    std::lock_guard<std::mutex> lock(taskMapMutex);
+    const std::pair<uint32_t, uint32_t> key(deviceId, streamId);
+
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t>::iterator it = deviceStreamTaskMap.find(key);
+    if (it != deviceStreamTaskMap.end())
+    {
+        return it->second;
+    }
+
+    uint64_t assignedTaskId = nextCuptiTaskId++;
+    deviceStreamTaskMap[key] = assignedTaskId;
+    return assignedTaskId;
+}
+
+
+
 /**
  * Function Info :
  * Store stall reasons as per vector index for ease of access
@@ -127,6 +365,7 @@ FillCrcModuleMap(uint32_t r_moduleId)
         CUPTI_API_CALL(cuptiGetCubinCrc(&cubinCrcParams));
 
         uint64_t cubinCrc = cubinCrcParams.cubinCrc;
+        cubinCrcToModuleId[cubinCrc] = r_moduleId;
         crcModuleMap.insert(std::make_pair(cubinCrc, moduleDetailsStruct));
         //std::cout << "!! " << r_moduleId << " " << cubinCrc  << std::endl;
 }
@@ -190,10 +429,10 @@ std::string resolved_sample(  TAUCuptiIdSamples sample, TAUCuptiStalls stalls,
     }
     else
     {
-	st_sample << demangled_kernel
+	    st_sample << demangled_kernel
         	  << " [{" << pCSamplingGetSassToSourceCorrelationParams.dirName
 	          << "/" << pCSamplingGetSassToSourceCorrelationParams.fileName
-	          << "},{" << pCSamplingGetSassToSourceCorrelationParams.lineNumber << "}]";
+	          << "},{" << pCSamplingGetSassToSourceCorrelationParams.lineNumber << "}";
 	        //<< "; pcOffset: " << sample.pcOffset
 	        //<< "; contextUid: " << sample.contextUid
         	//<< "; stallReasons: " << stalls.stallReasonCount;
@@ -214,80 +453,106 @@ void Tau_add_metadata_for_task(const char *key, int value, int taskid)
 void Tau_store_all_CUPTIPC_samples()
 {
     TAU_VERBOSE("Store all CUPTI PC Samples\n");
-    if(map_tau_cupti_samples.size() == 0)
+    if (map_tau_cupti_samples.empty())
     {
         return;
     }
-    for(auto& r_moduleId : crc_moduleIds)
-        FillCrcModuleMap(r_moduleId);
 
-    std::map<uint64_t, ModuleDetails>::iterator itr;
-    int status;
-    /*static int taskid=-1;
-    if(taskid == -1)
+    for (auto& r_moduleId : crc_moduleIds)
     {
-        TAU_CREATE_TASK(taskid);
-	metric_set_gpu_timestamp(taskid, cpu_first_ts);
-        Tau_create_top_level_timer_if_necessary_task(taskid);
-        Tau_add_metadata_for_task("CUPTI SAMPLES", taskid, taskid);
-    }*/
+        FillCrcModuleMap(r_moduleId);
+    }
+
+    using SampleKey = std::tuple<uint64_t, std::string, uint64_t>;
+    std::map<SampleKey, std::string> base_sample_cache;
+
+    std::string event_name;
+    event_name.reserve(256);
 
     map_tau_cupti_samples_lock.lock();
-    for(auto& curr_sample: map_tau_cupti_samples)
+    for (auto& curr_sample : map_tau_cupti_samples)
     {
-        std::string sample_string;
-        auto itr = crcModuleMap.find(curr_sample.first.cubinCrc);
-        //No CUBIN available for this sample
-        if(itr == crcModuleMap.end())
+        const auto& sample_id = curr_sample.first;
+        const auto& sample_data = curr_sample.second;
+
+        if (sample_data.stallReason.empty())
         {
-            sample_string = unresolved_sample(curr_sample.first, curr_sample.second);
+            continue;
         }
-        //CUBIN available for this sample
+
+        const SampleKey key(sample_id.cubinCrc, sample_id.functionName, sample_id.pcOffset);
+        auto cache_it = base_sample_cache.find(key);
+        std::string sample_string;
+
+        if (cache_it != base_sample_cache.end())
+        {
+            sample_string = cache_it->second;
+        }
         else
         {
-            //std::cout << "!! find " << itr->first  << std::endl;
-            CUpti_GetSassToSourceCorrelationParams pCSamplingGetSassToSourceCorrelationParams = {0};
-            pCSamplingGetSassToSourceCorrelationParams.size = CUpti_GetSassToSourceCorrelationParamsSize;
-            pCSamplingGetSassToSourceCorrelationParams.functionName = curr_sample.first.functionName.c_str();
-            pCSamplingGetSassToSourceCorrelationParams.pcOffset = curr_sample.first.pcOffset;
-            pCSamplingGetSassToSourceCorrelationParams.cubin = itr->second.pCubinImage;
-            pCSamplingGetSassToSourceCorrelationParams.cubinSize = itr->second.cubinSize;
-            CUptiResult cuptiResult = cuptiGetSassToSourceCorrelation(&pCSamplingGetSassToSourceCorrelationParams);
-            if(cuptiResult == CUPTI_SUCCESS)
+            auto mod_it = crcModuleMap.find(sample_id.cubinCrc);
+            if (mod_it == crcModuleMap.end())
             {
-                //Cubin file exists but there is no debug information
-                if(pCSamplingGetSassToSourceCorrelationParams.fileName == NULL || pCSamplingGetSassToSourceCorrelationParams.dirName == NULL
-                    || pCSamplingGetSassToSourceCorrelationParams.fileName[0]=='\0')
-                {
-                    sample_string = unresolved_sample(curr_sample.first, curr_sample.second);
-                }
-                else
-		{
-                    sample_string = resolved_sample(curr_sample.first, curr_sample.second, pCSamplingGetSassToSourceCorrelationParams);
-                }
-                free(pCSamplingGetSassToSourceCorrelationParams.fileName);
-                free(pCSamplingGetSassToSourceCorrelationParams.dirName);
+                sample_string = unresolved_sample(sample_id, sample_data);
             }
-            //Failed
             else
             {
-                sample_string = unresolved_sample(curr_sample.first, curr_sample.second);
+                CUpti_GetSassToSourceCorrelationParams corrParams = {0};
+                corrParams.size = CUpti_GetSassToSourceCorrelationParamsSize;
+                corrParams.functionName = sample_id.functionName.c_str();
+                corrParams.pcOffset = sample_id.pcOffset;
+                corrParams.cubin = mod_it->second.pCubinImage;
+                corrParams.cubinSize = mod_it->second.cubinSize;
+
+                const CUptiResult cuptiResult = cuptiGetSassToSourceCorrelation(&corrParams);
+                if (cuptiResult == CUPTI_SUCCESS &&
+                    corrParams.fileName != nullptr &&
+                    corrParams.dirName != nullptr &&
+                    corrParams.fileName[0] != '\0')
+                {
+                    sample_string = resolved_sample(sample_id, sample_data, corrParams);
+                }
+                else
+                {
+                    sample_string = unresolved_sample(sample_id, sample_data);
+                }
+
+                free(corrParams.fileName);
+                free(corrParams.dirName);
+
+                const auto modIdIt = cubinCrcToModuleId.find(sample_id.cubinCrc);
+                const bool hasModuleId = (modIdIt != cubinCrcToModuleId.end());
+                const uint32_t moduleId = hasModuleId ? modIdIt->second : 0;
+
+                const std::string sassInst = DisassembleCubinAtPc(
+                    sample_id.cubinCrc,
+                    sample_id.functionName,
+                    sample_id.pcOffset,
+                    hasModuleId,
+                    moduleId);
+
+                if (!sassInst.empty())
+                {
+                    sample_string += " {" + sassInst + "}";
+                }
             }
+
+            sample_string = base_sample_cache.emplace(key, std::move(sample_string)).first->second;
         }
-        
 
-
-        for (auto curr_stall : curr_sample.second.stallReason)
+        for (const auto& curr_stall : sample_data.stallReason)
         {
-            void* ue = nullptr;
-            std::string this_stall = "[cupti sample] Stall reason [" + GetStallReason(curr_stall.first) + "] " + sample_string;
-            ue = Tau_get_userevent(this_stall.c_str());
-            Tau_userevent_thread(ue, (double)(curr_stall.second), taskid);
-        }
+            event_name.clear();
+            event_name.append("[cupti sample] Stall reason [");
+            event_name.append(GetStallReason(curr_stall.first));
+            event_name.append("] ");
+            event_name.append(sample_string);
 
+            void* ue = Tau_get_userevent(event_name.c_str());
+            Tau_userevent_thread(ue, static_cast<double>(curr_stall.second), taskid);
+        }
     }
     map_tau_cupti_samples_lock.unlock();
-    //Tau_create_top_level_timer_if_necessary_task(taskid);
 }
 
 void GetSamplesFromSamplingData(CUpti_PCSamplingData SamplingData, ContextInfo *pContextInfo)
@@ -745,6 +1010,75 @@ Detour_RtlExitUserProcess(
 }
 #endif
 
+
+
+static const char *GetLaunchKernelName(const CUpti_CallbackData *cbInfo)
+{
+    if (cbInfo == nullptr)
+    {
+        return "<unknown>";
+    }
+    if (cbInfo->symbolName != nullptr && cbInfo->symbolName[0] != '\0')
+    {
+        return cbInfo->symbolName;
+    }
+    return (cbInfo->functionName != nullptr && cbInfo->functionName[0] != '\0')
+               ? cbInfo->functionName
+               : "<unknown>";
+}
+
+static uint32_t GetLaunchStream(
+    CUcontext context,
+    CUpti_CallbackId callbackId,
+    const void *functionParams)
+{
+    if (context == nullptr || functionParams == nullptr)
+    {
+        return 0;
+    }
+
+    CUstream hStream = nullptr;
+    switch (callbackId)
+    {
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel:
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz:
+            hStream = static_cast<const cuLaunchKernel_params *>(functionParams)->hStream;
+            break;
+
+        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch:
+        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz:
+            hStream = static_cast<const cuGraphLaunch_params *>(functionParams)->hStream;
+            break;
+
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel:
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz:
+            hStream = static_cast<const cuLaunchCooperativeKernel_params *>(functionParams)->hStream;
+            break;
+
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchGridAsync:
+            hStream = static_cast<const cuLaunchGridAsync_params *>(functionParams)->hStream;
+            break;
+
+        default:
+            return 0;
+    }
+
+    const uint8_t perThreadStream =
+        (callbackId == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz ||
+         callbackId == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz ||
+         callbackId == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz)
+            ? 1U
+            : 0U;
+
+    uint32_t streamId = 0;
+    if (cuptiGetStreamIdEx(context, hStream, perThreadStream, &streamId) != CUPTI_SUCCESS)
+    {
+        return 0;
+    }
+
+    return streamId;
+}
+
 void CallbackHandler(
     void *pUserdata,
     CUpti_CallbackDomain domain,
@@ -753,7 +1087,6 @@ void CallbackHandler(
 {
 
     //TAU_VERBOSE("CallbackHandler\n");
-
     switch (domain)
     {
         case CUPTI_CB_DOMAIN_RUNTIME_API:
@@ -768,11 +1101,14 @@ void CallbackHandler(
         break;
         case CUPTI_CB_DOMAIN_DRIVER_API:
         {
-
             const CUpti_CallbackData *pCallbackInfo = (CUpti_CallbackData *)pCallbackData;
+            if (pCallbackInfo == nullptr)
+            {
+                break;
+            }
+
             switch (callbackId)
             {
-
                 case CUPTI_DRIVER_TRACE_CBID_cuLaunch:
                 case CUPTI_DRIVER_TRACE_CBID_cuLaunchGrid:
                 case CUPTI_DRIVER_TRACE_CBID_cuLaunchGridAsync:
@@ -784,9 +1120,42 @@ void CallbackHandler(
                 case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz:
                 case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernelMultiDevice:
                 {
-                    //TAU_VERBOSE("CUPTI_CB_DOMAIN_DRIVER_API\n");
-                    if (pCallbackInfo->callbackSite == CUPTI_API_EXIT)
+                    if (pCallbackInfo->context == nullptr)
                     {
+                        break;
+                    }
+
+                    uint32_t deviceId = 0;
+                    bool hasDeviceId = (cuptiGetDeviceId(pCallbackInfo->context, &deviceId) == CUPTI_SUCCESS);
+
+                    uint32_t streamId = GetLaunchStream(pCallbackInfo->context, callbackId, pCallbackInfo->functionParams);
+
+                    uint64_t taskId = hasDeviceId ? GetTaskIdForDeviceStream(deviceId, streamId) : 0;
+
+                    if (pCallbackInfo->callbackSite == CUPTI_API_ENTER)
+                    {
+                        std::ostringstream oss;
+                        oss << "[TAU CUPTI] site=ENTER"
+                            << " taskId=" << taskId
+                            << " kernel=" << GetLaunchKernelName(pCallbackInfo)
+                            << " deviceId=" << (hasDeviceId ? static_cast<long>(deviceId) : -1L)
+                            << " streamId=" << streamId
+                            << " ctx=" << pCallbackInfo->context << "\n";
+                        std::cout << oss.str();
+                    }
+                    else if (pCallbackInfo->callbackSite == CUPTI_API_EXIT)
+                    {
+                        std::ostringstream oss;
+                        oss << "[TAU CUPTI] site=EXIT"
+                            << " taskId=" << taskId
+                            << " kernel=" << GetLaunchKernelName(pCallbackInfo)
+                            << " deviceId=" << (hasDeviceId ? static_cast<long>(deviceId) : -1L)
+                            << " streamId=" << streamId
+                            << " ctx=" << pCallbackInfo->context << "\n";
+                        std::cout << oss.str();
+
+
+                        //TAU_VERBOSE("CUPTI_CB_DOMAIN_DRIVER_API\n");
                         //printf("%u %d\n", pCallbackInfo->contextUid, RtsLayer::myNode());
                         std::map<CUcontext, ContextInfo*>::iterator contextStateMapItr = g_contextInfoMap.find(pCallbackInfo->context);
                         if (contextStateMapItr == g_contextInfoMap.end())
@@ -983,7 +1352,6 @@ void CallbackHandler(
 }
 
 
-
 void cupti_pcsampling_init()
 {
     cpu_first_ts = TauTraceGetTimeStamp(0);
@@ -1014,7 +1382,7 @@ void cupti_pcsampling_init()
     if(taskid == -1)
     {
         TAU_CREATE_TASK(taskid);
-	metric_set_gpu_timestamp(taskid, cpu_first_ts);
+	    metric_set_gpu_timestamp(taskid, cpu_first_ts);
         Tau_create_top_level_timer_if_necessary_task(taskid);
         Tau_add_metadata_for_task("CUPTI SAMPLES", taskid, taskid);
     }
@@ -1107,21 +1475,4 @@ void cupti_pcsampling_exit()
     return;
 }
 
-#endif //CUDA_VERSION  >= CUDA_MIN
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+#endif //CUDA_VERSION  >= CUDA_PC_MIN
