@@ -1366,6 +1366,13 @@ void cupti_pcsampling_exit()
         FreePreallocatedMemory();
         CUPTI_API_CALL(cuptiUnsubscribe(subscriber));
     }
+    //Modify the task timer so it doesn't show 0 at the end
+    uint64_t cpu_end_ts = TauTraceGetTimeStamp(0);
+    for (const auto &entry : contextUidTaskMap)
+    {
+        const int ctxTaskId = entry.second;
+        metric_set_gpu_timestamp(ctxTaskId, cpu_end_ts);
+    }
 }
 
 #else
