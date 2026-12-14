@@ -222,11 +222,7 @@ size_t stallReasonsCount = 0;
 bool g_collectedStallReasonsCount = false;
 std::mutex g_stallReasonsCountMutex;
 
-// Variables related to circular buffer.
-CUpti_PCSamplingData CUPTI_PC_Buffer;
 std::unordered_set<char*> functions;
-std::mutex CUPTI_PC_BufferMutex;
-bool allocatedBuffer = false;
 
 // Variables related to context info book keeping.
 std::map<CUcontext, ContextInfo *> g_contextInfoMap;
@@ -266,38 +262,59 @@ CUpti_SubscriberHandle subscriber;
 
 std::map<uint64_t, ModuleDetails> crcModuleMap;
 
-static int taskid=-1;
-
 PcSamplingStallReasons pcSamplingStallReasonsRetrieve;
 std::vector<uint32_t> crc_moduleIds;
 
 std::mutex map_tau_cupti_samples_lock;
 std::map<TAUCuptiIdSamples, TAUCuptiStalls> map_tau_cupti_samples;
 
+static std::mutex taskMapMutex;
+static std::unordered_map<uint32_t, int> contextUidTaskMap;
 
 
-
-static uint64_t GetTaskIdForDeviceStream(uint32_t deviceId, uint32_t streamId)
+void Tau_add_metadata_for_task(const char *key, int value, int taskid)
 {
-    static std::mutex taskMapMutex;
-    static std::map<std::pair<uint32_t, uint32_t>, uint64_t> deviceStreamTaskMap;
-    static uint64_t nextCuptiTaskId = 1;
+    char buf[1024];
+    snprintf(buf, sizeof(buf),  "%d", value);
+    Tau_metadata_task(key, buf, taskid);
+    TAU_VERBOSE("Adding Metadata: %s, %d, for task %d\n", key, value, taskid);
+}
+
+static int GetTaskIdForContextUid(uint32_t contextUid, CUcontext ctx = nullptr)
+{
+    if (contextUid == 0)
+    {
+        return -1;
+    }
 
     std::lock_guard<std::mutex> lock(taskMapMutex);
-    const std::pair<uint32_t, uint32_t> key(deviceId, streamId);
-
-    std::map<std::pair<uint32_t, uint32_t>, uint64_t>::iterator it = deviceStreamTaskMap.find(key);
-    if (it != deviceStreamTaskMap.end())
+    auto it = contextUidTaskMap.find(contextUid);
+    if (it != contextUidTaskMap.end())
     {
         return it->second;
     }
 
-    uint64_t assignedTaskId = nextCuptiTaskId++;
-    deviceStreamTaskMap[key] = assignedTaskId;
-    return assignedTaskId;
+    printf("[TAU] generating task\n");
+    int newTaskId;
+    Tau_global_incr_insideTAU();
+    TAU_CREATE_TASK(newTaskId);
+    contextUidTaskMap[contextUid] = newTaskId;
+    metric_set_gpu_timestamp(newTaskId, TauTraceGetTimeStamp(0));
+    Tau_add_metadata_for_task("TAU_TASK_ID", newTaskId, newTaskId);
+    Tau_add_metadata_for_task("CUPTI SAMPLES", newTaskId, newTaskId);
+
+    if (ctx != nullptr)
+    {
+        uint32_t deviceId = 0;
+        if (cuptiGetDeviceId(ctx, &deviceId) == CUPTI_SUCCESS)
+        {
+            Tau_add_metadata_for_task("Devide Id", static_cast<int>(deviceId), newTaskId);
+        }
+    }
+
+    Tau_create_top_level_timer_if_necessary_task(newTaskId);
+    return newTaskId;
 }
-
-
 
 /**
  * Function Info :
@@ -442,14 +459,6 @@ std::string resolved_sample(  TAUCuptiIdSamples sample, TAUCuptiStalls stalls,
     return st_sample.str();
 }
 
-void Tau_add_metadata_for_task(const char *key, int value, int taskid)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf),  "%d", value);
-    Tau_metadata_task(key, buf, taskid);
-    TAU_VERBOSE("Adding Metadata: %s, %d, for task %d\n", key, value, taskid);
-}
-
 void Tau_store_all_CUPTIPC_samples()
 {
     TAU_VERBOSE("Store all CUPTI PC Samples\n");
@@ -540,6 +549,8 @@ void Tau_store_all_CUPTIPC_samples()
             sample_string = base_sample_cache.emplace(key, std::move(sample_string)).first->second;
         }
 
+        const int sampleTaskId = GetTaskIdForContextUid(sample_id.contextUid);
+
         for (const auto& curr_stall : sample_data.stallReason)
         {
             event_name.clear();
@@ -549,21 +560,24 @@ void Tau_store_all_CUPTIPC_samples()
             event_name.append(sample_string);
 
             void* ue = Tau_get_userevent(event_name.c_str());
-            Tau_userevent_thread(ue, static_cast<double>(curr_stall.second), taskid);
+            Tau_userevent_thread(ue, static_cast<double>(curr_stall.second), sampleTaskId);
         }
+
     }
     map_tau_cupti_samples_lock.unlock();
 }
 
-void GetSamplesFromSamplingData(CUpti_PCSamplingData SamplingData, ContextInfo *pContextInfo)
+void GetSamplesFromSamplingData(
+    CUpti_PCSamplingData SamplingData,
+    ContextInfo *pContextInfo,
+    CUcontext ctx = nullptr)
 {
-
-    //double c_timestampTau = (double)TauTraceGetTimeStamp();
-
-    //std::cout << "!! GetSamplesFromSamplingData: " << SamplingData.totalNumPcs << std:: endl;
     TAU_VERBOSE("Get CUPTI PC Samples from Sampling vector\n");
+    const int sampleTaskId = GetTaskIdForContextUid(pContextInfo->contextUid, ctx);
+    (void)sampleTaskId;
+
     map_tau_cupti_samples_lock.lock();
-    for(size_t i = 0 ; i < SamplingData.totalNumPcs; i++)
+    for (size_t i = 0; i < SamplingData.totalNumPcs; i++)
     {
         TAUCuptiIdSamples curr_sample_id;
         curr_sample_id.cubinCrc = SamplingData.pPcData[i].cubinCrc;
@@ -571,47 +585,46 @@ void GetSamplesFromSamplingData(CUpti_PCSamplingData SamplingData, ContextInfo *
         curr_sample_id.functionName = SamplingData.pPcData[i].functionName;
         curr_sample_id.functionIndex = SamplingData.pPcData[i].functionIndex;
         curr_sample_id.contextUid = pContextInfo->contextUid;
+
         std::map<TAUCuptiIdSamples, TAUCuptiStalls>::iterator iter_samples = map_tau_cupti_samples.find(curr_sample_id);
 
-        //This name string might be shared across all the records including records from activity APIs representing the same function, 
-        // and so it should not be modified or freed until post processing of all the records is done. Once done, 
-        // it is user’s responsibility to free the memory using free() function. 
-        functions.insert( SamplingData.pPcData[i].functionName);
+        // This name string might be shared across all the records including records from activity APIs representing the same function,
+        // and so it should not be modified or freed until post processing of all the records is done. Once done,
+        // it is user’s responsibility to free the memory using free() function.
+        functions.insert(SamplingData.pPcData[i].functionName);
 
-        if( iter_samples == map_tau_cupti_samples.end())
+        if (iter_samples == map_tau_cupti_samples.end())
         {
             TAUCuptiStalls curr_stalls;
             curr_stalls.stallReasonCount = SamplingData.pPcData[i].stallReasonCount;
-            for (size_t k=0; k < SamplingData.pPcData[i].stallReasonCount; k++)
+            for (size_t k = 0; k < SamplingData.pPcData[i].stallReasonCount; k++)
             {
-                
                 curr_stalls.stallReason[SamplingData.pPcData[i].stallReason[k].pcSamplingStallReasonIndex] =
-                            SamplingData.pPcData[i].stallReason[k].samples;
+                    SamplingData.pPcData[i].stallReason[k].samples;
             }
 
             map_tau_cupti_samples[curr_sample_id] = curr_stalls;
 
-            if(map_tau_cupti_samples.find(curr_sample_id)== map_tau_cupti_samples.end())
+            if (map_tau_cupti_samples.find(curr_sample_id) == map_tau_cupti_samples.end())
             {
                 printf("!! Error!! Samples not inserted\n ");
                 std::cout << "Failed to insert "
-                      << "[ Crc: " << SamplingData.pPcData[i].cubinCrc
-                      << " pcOffset: " << SamplingData.pPcData[i].pcOffset
-                      << " functionName: " << SamplingData.pPcData[i].functionName
-                      << " functionIndex: " << SamplingData.pPcData[i].functionIndex
-                      << " contextUid: " << pContextInfo->contextUid
-                      << std::endl;
+                          << "[ Crc: " << SamplingData.pPcData[i].cubinCrc
+                          << " pcOffset: " << SamplingData.pPcData[i].pcOffset
+                          << " functionName: " << SamplingData.pPcData[i].functionName
+                          << " functionIndex: " << SamplingData.pPcData[i].functionIndex
+                          << " contextUid: " << pContextInfo->contextUid
+                          << std::endl;
             }
-
         }
         else
         {
-            for (size_t k=0; k < SamplingData.pPcData[i].stallReasonCount; k++)
+            for (size_t k = 0; k < SamplingData.pPcData[i].stallReasonCount; k++)
             {
                 uint32_t stallIndex = SamplingData.pPcData[i].stallReason[k].pcSamplingStallReasonIndex;
                 uint32_t samplesSCount = SamplingData.pPcData[i].stallReason[k].samples;
                 std::map<uint32_t, uint32_t>::iterator iter_stalls = iter_samples->second.stallReason.find(stallIndex);
-                if(iter_stalls == iter_samples->second.stallReason.end())
+                if (iter_stalls == iter_samples->second.stallReason.end())
                 {
                     iter_samples->second.stallReason[stallIndex] = samplesSCount;
                 }
@@ -626,89 +639,73 @@ void GetSamplesFromSamplingData(CUpti_PCSamplingData SamplingData, ContextInfo *
     map_tau_cupti_samples_lock.unlock();
 }
 
-
 static bool
 GetPcSamplingDataFromCupti(
     CUpti_PCSamplingGetDataParams &pcSamplingGetDataParams,
     ContextInfo *pContextInfo)
 {
-    //printf("GetPcSamplingDataFromCupti\n");
-    if(disabled)
+    if (disabled || pContextInfo == nullptr)
         return false;
     TAU_VERBOSE("Request all samples in CUPTI GPU buffers\n");
-    /*TAU_VERBOSE("-StorePcSampDataInFileThread col %d rem %d tot %d, full %u ?\n", 
-        pContextInfo->pcSamplingData.collectNumPcs, 
-        pContextInfo->pcSamplingData.remainingNumPcs, 
-        pContextInfo->pcSamplingData.totalNumPcs,
-        pContextInfo->pcSamplingData.hardwareBufferFull);*/
-    CUPTI_PC_BufferMutex.lock(); 
-    pcSamplingGetDataParams.pcSamplingData = (void *)&CUPTI_PC_Buffer;
+
+    std::lock_guard<std::mutex> lock(pContextInfo->getBufferMutex);
+    pcSamplingGetDataParams.pcSamplingData = (void *)&pContextInfo->pcSamplingGetBuffer;
     CUptiResult cuptiStatus = cuptiPCSamplingGetData(&pcSamplingGetDataParams);
     if (cuptiStatus != CUPTI_SUCCESS)
     {
-        const char *pErrorString;                                                   
-        cuptiGetResultString(cuptiStatus, &pErrorString);                               
-                                                                                    
-        std::cerr << "\n\nError:" << __FILE__ << ":" << __LINE__ 
-            << " failed with error(" << cuptiStatus << "): "            
+        const char *pErrorString;
+        cuptiGetResultString(cuptiStatus, &pErrorString);
+
+        std::cerr << "\n\nError:" << __FILE__ << ":" << __LINE__
+            << " failed with error(" << cuptiStatus << "): "
             << pErrorString << ".\n\n";
 
         CUpti_PCSamplingData *samplingData = (CUpti_PCSamplingData*)pcSamplingGetDataParams.pcSamplingData;
-        
-        /*TAU_VERBOSE("--StorePcSampDataInFileThread col %d rem %d tot %d, full ? %u \n", 
-            samplingData->collectNumPcs, 
-            samplingData->remainingNumPcs, 
-            samplingData->totalNumPcs,
-            samplingData->hardwareBufferFull);*/
-        if (samplingData->hardwareBufferFull )
+
+        if (samplingData->hardwareBufferFull)
         {
             printf("ERROR!! hardware buffer is full, need to increase hardware buffer size (TAU_CUPTI_PC_HWB) or frequency of pc sample data decoding (TAU_CUPTI_PC_PERIOD)\n");
-            CUPTI_PC_BufferMutex.unlock();
             return false;
         }
     }
 
-    GetSamplesFromSamplingData( CUPTI_PC_Buffer,  pContextInfo);
-    
-    CUPTI_PC_BufferMutex.unlock();
+    GetSamplesFromSamplingData(pContextInfo->pcSamplingGetBuffer, pContextInfo, pcSamplingGetDataParams.ctx);
 
     return true;
 }
 
-
-
 static void
-PreallocateBufferForRecords()
+PreallocateBufferForRecords(ContextInfo *pContextInfo, size_t numStallReasons)
 {
-    int i;
-    CUPTI_PC_Buffer.size = sizeof(CUpti_PCSamplingData);
-    CUPTI_PC_Buffer.collectNumPcs = CUPTI_PC_bufSize;
-    CUPTI_PC_Buffer.pPcData = (CUpti_PCSamplingPCData *)malloc(CUPTI_PC_Buffer.collectNumPcs * sizeof(CUpti_PCSamplingPCData));
-    MEMORY_ALLOCATION_CALL(CUPTI_PC_Buffer.pPcData);
-    for (size_t i = 0; i < CUPTI_PC_Buffer.collectNumPcs; i++)
+    if (pContextInfo == nullptr || numStallReasons == 0)
     {
-        CUPTI_PC_Buffer.pPcData[i].stallReason = (CUpti_PCSamplingStallReason *)malloc(stallReasonsCount * sizeof(CUpti_PCSamplingStallReason));
-        MEMORY_ALLOCATION_CALL(CUPTI_PC_Buffer.pPcData[i].stallReason);
+        return;
     }
 
+    pContextInfo->pcSamplingGetBuffer.size = sizeof(CUpti_PCSamplingData);
+    pContextInfo->pcSamplingGetBuffer.collectNumPcs = CUPTI_PC_bufSize;
+    pContextInfo->pcSamplingGetBuffer.pPcData =
+        (CUpti_PCSamplingPCData *)malloc(CUPTI_PC_bufSize * sizeof(CUpti_PCSamplingPCData));
+    MEMORY_ALLOCATION_CALL(pContextInfo->pcSamplingGetBuffer.pPcData);
+    for (size_t i = 0; i < CUPTI_PC_bufSize; i++)
+    {
+        pContextInfo->pcSamplingGetBuffer.pPcData[i].stallReason =
+            (CUpti_PCSamplingStallReason *)malloc(numStallReasons * sizeof(CUpti_PCSamplingStallReason));
+        MEMORY_ALLOCATION_CALL(pContextInfo->pcSamplingGetBuffer.pPcData[i].stallReason);
+    }
 }
-
-
-
 
 static void FreePreallocatedMemory()
 {
-
-    for (size_t i = 0; i < CUPTI_PC_Buffer.collectNumPcs; i++)
-    {
-        free(CUPTI_PC_Buffer.pPcData[i].stallReason);
-    }
-
-    free(CUPTI_PC_Buffer.pPcData);
-
-
+    g_contextInfoMutex.lock();
     for (auto& itr: g_contextInfoMap)
     {
+        for (size_t i = 0; i < itr.second->pcSamplingGetBuffer.collectNumPcs; i++)
+        {
+            free(itr.second->pcSamplingGetBuffer.pPcData[i].stallReason);
+        }
+        free(itr.second->pcSamplingGetBuffer.pPcData);
+
         // Free PC sampling buffer.
         for (uint32_t i = 0; i < g_pcConfigBufRecordCount; i++)
         {
@@ -723,11 +720,18 @@ static void FreePreallocatedMemory()
         free(itr.second->pcSamplingStallReasons.stallReasons);
         free(itr.second->pcSamplingStallReasons.stallReasonIndex);
 
-        free(itr.second);
+        delete itr.second;
     }
+    g_contextInfoMutex.unlock();
 
     for(auto& itr: g_contextInfoToFreeInEndVector)
     {
+        for (size_t i = 0; i < itr->pcSamplingGetBuffer.collectNumPcs; i++)
+        {
+            free(itr->pcSamplingGetBuffer.pPcData[i].stallReason);
+        }
+        free(itr->pcSamplingGetBuffer.pPcData);
+
         // Free PC sampling buffer.
         for (uint32_t i = 0; i < g_pcConfigBufRecordCount; i++)
         {
@@ -742,9 +746,10 @@ static void FreePreallocatedMemory()
         free(itr->pcSamplingStallReasons.stallReasons);
         free(itr->pcSamplingStallReasons.stallReasonIndex);
 
-        free(itr);
+        delete itr;
     }
-    //Function name must be freed at the end, according to the documentation
+
+    // Function name must be freed at the end, according to the documentation
     for (auto it = functions.begin(); it != functions.end(); ++it)
     {
         free(*it);
@@ -766,6 +771,7 @@ PCSamplingThread()
         else
         {
             //May need to add lock
+            g_contextInfoMutex.lock();
             for (auto& itr: g_contextInfoMap)
             {
                 /*TAU_VERBOSE("StorePcSampDataInFileThread col %d rem %d tot %d\n", 
@@ -785,6 +791,7 @@ PCSamplingThread()
                     }
                 }
             }
+            g_contextInfoMutex.unlock();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(THREAD_SLEEP_TIME));
     }
@@ -795,12 +802,14 @@ void
 ConfigureActivity(
     CUcontext cuCtx)
 {
+    g_contextInfoMutex.lock();
     std::map<CUcontext, ContextInfo*>::iterator contextStateMapItr = g_contextInfoMap.find(cuCtx);
     if (contextStateMapItr == g_contextInfoMap.end())
     {
         std::cout << "Error: No context found." << std::endl;
         exit (EXIT_FAILURE);
     }
+    g_contextInfoMutex.unlock();
 
     CUpti_PCSamplingConfigurationInfo sampPeriod = {};
     CUpti_PCSamplingConfigurationInfo stallReason = {};
@@ -935,6 +944,7 @@ ConfigureActivity(
     contextStateMapItr->second->pcSamplingStallReasons.numStallReasons = numStallReasons;
     contextStateMapItr->second->pcSamplingStallReasons.stallReasons = pStallReasons;
     contextStateMapItr->second->pcSamplingStallReasons.stallReasonIndex = pStallReasonIndex;
+    PreallocateBufferForRecords(contextStateMapItr->second, numStallReasons);
 
     // Find configuration info and store it in context info to dump in file.
     scratchBufferSize.attributeType = CUPTI_PC_SAMPLING_CONFIGURATION_ATTR_TYPE_SCRATCH_BUFFER_SIZE;
@@ -1011,74 +1021,6 @@ Detour_RtlExitUserProcess(
 #endif
 
 
-
-static const char *GetLaunchKernelName(const CUpti_CallbackData *cbInfo)
-{
-    if (cbInfo == nullptr)
-    {
-        return "<unknown>";
-    }
-    if (cbInfo->symbolName != nullptr && cbInfo->symbolName[0] != '\0')
-    {
-        return cbInfo->symbolName;
-    }
-    return (cbInfo->functionName != nullptr && cbInfo->functionName[0] != '\0')
-               ? cbInfo->functionName
-               : "<unknown>";
-}
-
-static uint32_t GetLaunchStream(
-    CUcontext context,
-    CUpti_CallbackId callbackId,
-    const void *functionParams)
-{
-    if (context == nullptr || functionParams == nullptr)
-    {
-        return 0;
-    }
-
-    CUstream hStream = nullptr;
-    switch (callbackId)
-    {
-        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel:
-        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz:
-            hStream = static_cast<const cuLaunchKernel_params *>(functionParams)->hStream;
-            break;
-
-        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch:
-        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz:
-            hStream = static_cast<const cuGraphLaunch_params *>(functionParams)->hStream;
-            break;
-
-        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel:
-        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz:
-            hStream = static_cast<const cuLaunchCooperativeKernel_params *>(functionParams)->hStream;
-            break;
-
-        case CUPTI_DRIVER_TRACE_CBID_cuLaunchGridAsync:
-            hStream = static_cast<const cuLaunchGridAsync_params *>(functionParams)->hStream;
-            break;
-
-        default:
-            return 0;
-    }
-
-    const uint8_t perThreadStream =
-        (callbackId == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz ||
-         callbackId == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz ||
-         callbackId == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz)
-            ? 1U
-            : 0U;
-
-    uint32_t streamId = 0;
-    if (cuptiGetStreamIdEx(context, hStream, perThreadStream, &streamId) != CUPTI_SUCCESS)
-    {
-        return 0;
-    }
-
-    return streamId;
-}
-
 void CallbackHandler(
     void *pUserdata,
     CUpti_CallbackDomain domain,
@@ -1124,53 +1066,36 @@ void CallbackHandler(
                     {
                         break;
                     }
+                    g_contextInfoMutex.lock();
+                    std::map<CUcontext, ContextInfo*>::iterator contextStateMapItr = g_contextInfoMap.find(pCallbackInfo->context);
+                    if (contextStateMapItr == g_contextInfoMap.end())
+                    {
+                        std::cout << "Error: Context not found in map." << std::endl;
+                        g_contextInfoMutex.unlock();
+                        exit(EXIT_FAILURE);
+                    }
+                    if (!contextStateMapItr->second->contextUid && pCallbackInfo->contextUid)
+                    {
+                        contextStateMapItr->second->contextUid = pCallbackInfo->contextUid;
+                    }
+                    g_contextInfoMutex.unlock();
 
-                    uint32_t deviceId = 0;
-                    bool hasDeviceId = (cuptiGetDeviceId(pCallbackInfo->context, &deviceId) == CUPTI_SUCCESS);
-
-                    uint32_t streamId = GetLaunchStream(pCallbackInfo->context, callbackId, pCallbackInfo->functionParams);
-
-                    uint64_t taskId = hasDeviceId ? GetTaskIdForDeviceStream(deviceId, streamId) : 0;
+                    const uint32_t uid = contextStateMapItr->second->contextUid
+                                             ? contextStateMapItr->second->contextUid
+                                             : pCallbackInfo->contextUid;
 
                     if (pCallbackInfo->callbackSite == CUPTI_API_ENTER)
                     {
-                        std::ostringstream oss;
-                        oss << "[TAU CUPTI] site=ENTER"
-                            << " taskId=" << taskId
-                            << " kernel=" << GetLaunchKernelName(pCallbackInfo)
-                            << " deviceId=" << (hasDeviceId ? static_cast<long>(deviceId) : -1L)
-                            << " streamId=" << streamId
-                            << " ctx=" << pCallbackInfo->context << "\n";
-                        std::cout << oss.str();
+                        const int entryTaskId = GetTaskIdForContextUid(uid, pCallbackInfo->context);
+                        (void)entryTaskId;
                     }
                     else if (pCallbackInfo->callbackSite == CUPTI_API_EXIT)
                     {
-                        std::ostringstream oss;
-                        oss << "[TAU CUPTI] site=EXIT"
-                            << " taskId=" << taskId
-                            << " kernel=" << GetLaunchKernelName(pCallbackInfo)
-                            << " deviceId=" << (hasDeviceId ? static_cast<long>(deviceId) : -1L)
-                            << " streamId=" << streamId
-                            << " ctx=" << pCallbackInfo->context << "\n";
-                        std::cout << oss.str();
+                        const int exitTaskId = GetTaskIdForContextUid(uid, pCallbackInfo->context);
+                        (void)exitTaskId;
 
-
-                        //TAU_VERBOSE("CUPTI_CB_DOMAIN_DRIVER_API\n");
-                        //printf("%u %d\n", pCallbackInfo->contextUid, RtsLayer::myNode());
-                        std::map<CUcontext, ContextInfo*>::iterator contextStateMapItr = g_contextInfoMap.find(pCallbackInfo->context);
-                        if (contextStateMapItr == g_contextInfoMap.end())
-                        {
-                            std::cout << "Error: Context not found in map." << std::endl;
-                            exit(EXIT_FAILURE);
-                        }
-                        if (!contextStateMapItr->second->contextUid)
-                        {
-                            contextStateMapItr->second->contextUid = pCallbackInfo->contextUid;
-                            //TAU_VERBOSE("CUPTI_CB_DOMAIN_DRIVER_API 1\n");
-                        }
                         while (contextStateMapItr->second->pcSamplingData.remainingNumPcs > 0)
                         {
-                            //TAU_VERBOSE("CUPTI_CB_DOMAIN_DRIVER_API 2\n");
                             CUpti_PCSamplingGetDataParams pcSamplingGetDataParams = {};
                             pcSamplingGetDataParams.size = CUpti_PCSamplingGetDataParamsSize;
                             pcSamplingGetDataParams.ctx = pCallbackInfo->context;
@@ -1196,31 +1121,21 @@ void CallbackHandler(
             {
                 case CUPTI_CBID_RESOURCE_CONTEXT_CREATED:
                 {
-                    {
-                        TAU_VERBOSE("Injection - Context created\n");
+                    TAU_VERBOSE("Injection - Context created\n");
 
-                        // insert new entry for context.
-                        ContextInfo *pContextInfo = (ContextInfo *)calloc(1, sizeof(ContextInfo));
-                        MEMORY_ALLOCATION_CALL(pContextInfo);
-                        g_contextInfoMutex.lock();
-                        g_contextInfoMap.insert(std::make_pair(pResourceData->context, pContextInfo));
-                        g_contextInfoMutex.unlock();
+                    // insert new entry for context.
+                    ContextInfo *pContextInfo = new ContextInfo();
+                    MEMORY_ALLOCATION_CALL(pContextInfo);
+                    g_contextInfoMutex.lock();
+                    g_contextInfoMap.insert(std::make_pair(pResourceData->context, pContextInfo));
+                    g_contextInfoMutex.unlock();
 
-                        CUpti_PCSamplingEnableParams pcSamplingEnableParams = {};
-                        pcSamplingEnableParams.size = CUpti_PCSamplingEnableParamsSize;
-                        pcSamplingEnableParams.ctx = pResourceData->context;
-                        CUPTI_API_CALL(cuptiPCSamplingEnable(&pcSamplingEnableParams));
+                    CUpti_PCSamplingEnableParams pcSamplingEnableParams = {};
+                    pcSamplingEnableParams.size = CUpti_PCSamplingEnableParamsSize;
+                    pcSamplingEnableParams.ctx = pResourceData->context;
+                    CUPTI_API_CALL(cuptiPCSamplingEnable(&pcSamplingEnableParams));
 
-                        ConfigureActivity(pResourceData->context);
-
-                        CUPTI_PC_BufferMutex.lock();
-                        if (!allocatedBuffer)
-                        {
-                            PreallocateBufferForRecords();
-                            allocatedBuffer = true;
-                        }
-                        CUPTI_PC_BufferMutex.unlock();
-                    }
+                    ConfigureActivity(pResourceData->context);
                 }
                 break;
                 case CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING:
@@ -1276,7 +1191,7 @@ void CallbackHandler(
                     {
                         //printf("!! CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING totalNumPcs > 0\n");
 
-                        GetSamplesFromSamplingData(itr->second->pcSamplingData, itr->second);
+                        GetSamplesFromSamplingData(itr->second->pcSamplingData, itr->second, pResourceData->context);
                     }
                     g_contextInfoMutex.lock();
                     g_contextInfoToFreeInEndVector.push_back(itr->second);
@@ -1329,7 +1244,7 @@ void CallbackHandler(
                     // Collect all records filled in provided buffer during configuration.
                     while (contextStateMapItr->second->pcSamplingData.totalNumPcs > 0)
                     {
-                         GetSamplesFromSamplingData(contextStateMapItr->second->pcSamplingData, contextStateMapItr->second);
+                        GetSamplesFromSamplingData(contextStateMapItr->second->pcSamplingData, contextStateMapItr->second, pResourceData->context);
                     }
                     // Collect if any extra records which could not accommodated in provided buffer during configuration.
                     while (contextStateMapItr->second->pcSamplingData.remainingNumPcs > 0)
@@ -1379,13 +1294,6 @@ void cupti_pcsampling_init()
         CUPTI_API_CALL(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020));
         g_initializedInjection = true;
     }
-    if(taskid == -1)
-    {
-        TAU_CREATE_TASK(taskid);
-	    metric_set_gpu_timestamp(taskid, cpu_first_ts);
-        Tau_create_top_level_timer_if_necessary_task(taskid);
-        Tau_add_metadata_for_task("CUPTI SAMPLES", taskid, taskid);
-    }
     g_initializeInjectionMutex.unlock();
 
 }
@@ -1424,6 +1332,7 @@ void cupti_pcsampling_exit()
     if(g_running)
     {
         g_running=false;
+        g_contextInfoMutex.lock();
         for (auto& itr: g_contextInfoMap)
         {
             while(itr.second->pcSamplingData.remainingNumPcs > 0)
@@ -1448,19 +1357,15 @@ void cupti_pcsampling_exit()
             {
                 //printf("!! CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING totalNumPcs > 0\n");
 
-                GetSamplesFromSamplingData(itr.second->pcSamplingData, itr.second);
+                GetSamplesFromSamplingData(itr.second->pcSamplingData, itr.second, itr.first);
             }
         }
+        g_contextInfoMutex.unlock();
         disabled = true;
         Tau_store_all_CUPTIPC_samples();
         FreePreallocatedMemory();
         CUPTI_API_CALL(cuptiUnsubscribe(subscriber));
     }
-    if(taskid == -1)
-	    return;
-    uint64_t cpu_end_ts = TauTraceGetTimeStamp(0);
-    metric_set_gpu_timestamp(taskid, cpu_end_ts);
-    Tau_create_top_level_timer_if_necessary_task(taskid);
 }
 
 #else
