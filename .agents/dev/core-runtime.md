@@ -22,14 +22,21 @@
 
 ## Hot-path invariants
 
-Timer entry/exit costs multiply by every instrumented call:
+Per-call overhead multiplies across timer entry/exit, user-event triggers, trace writes, and runtime wrappers (memory, MPI, OMPT, GPU, I/O, and C/Fortran/Python entry points):
 
 - No heap allocation, string formatting, I/O, logging, or repeated env/config parsing in timer entry/exit or per-event counter updates.
-- Reuse `TauEnv_get_*` accessors and hoisted/cached settings (e.g., callsite/callpath/compensation flags in `Profiler.cpp`).
+- Reuse `TauEnv_get_*` accessors and cached flags to gate rare/debug checks so the common path stays fast; check callers before adding work to shared helpers.
 - Avoid global locks on per-thread counters. `Profiler.cpp` uses a `thread_local` `ProfilerData` cache and only acquires `ProfilerVectorMutex` on lookup/growth.
-- Preserve `RtsLayer::LockDB` / `UnLockDB` pairing and narrow lock scope; never invoke unknown callbacks or blocking calls while holding a profile DB lock.
 - `tau_instrumentation_enabled` (in `RtsLayer.cpp`) is a direct-access C symbol for the `IsThrottled()` hot path—keep it cheap and C-ABI compatible.
 - Gate all plugin dispatch behind `Tau_plugins_enabled.<event>` so disabled/unregistered callbacks stay near-zero cost.
+
+## Locking traps
+
+- Prefer thread-local/subsystem-local state or atomics over adding or widening shared locks where practical.
+- `RtsLayer::LockDB` / `UnLockDB` (`PthreadLayer::tauDBMutex`, `OpenMPLayer::tauDBmutex`) is **non-recursive**. Lazy-init singletons (`TheFunctionDB()`, `TheEventDB()`, `Tau_init_initializeTAU()`, `TauMetrics_init()`) can acquire `LockDB()` on first call—resolve them *before* locking, as shared/OMPT builds can mask first-call self-deadlocks that break static or non-OMPT builds.
+- Preserve `LockDB` / `UnLockDB` pairing across all exits (prefer RAII), keep scopes narrow, and avoid callbacks or blocking calls under a DB lock.
+- Keep `TauInternalFunctionGuard` active if allocation can happen under a lock (to avoid re-entering TAU's memory wrapper).
+- Watch lock ordering against other TAU and runtime locks (`TauAllocation::mtx`, `ProfilerVectorMutex`, Python GIL, MPI/OMPT/GPU locks).
 
 ## Sampling and asynchronous contexts
 
