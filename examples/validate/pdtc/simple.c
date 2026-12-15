@@ -1,5 +1,6 @@
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifdef TAU_MPI
 /* NOTE: MPI is just used to spawn multiple copies of the kernel to different ranks.
@@ -20,7 +21,7 @@ int main (int argc, char **argv) {
   rc = MPI_Init(&argc, &argv); 
 #endif /* THREADS */
   if (rc != MPI_SUCCESS) {
-    char *errorstring;
+    char errorstring[MPI_MAX_ERROR_STRING];
     int length = 0;
     MPI_Error_string(rc, errorstring, &length);
     printf("Error: MPI_Init failed, rc = %d\n%s\n", rc, errorstring);

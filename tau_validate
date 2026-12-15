@@ -5,8 +5,10 @@ import os
 import subprocess
 import glob
 import fnmatch
+import html as html_mod
 import shlex
 import shutil
+import signal
 
 uniqID = 1
 
@@ -54,7 +56,7 @@ def end():
             cleanup()
     else:
         print("Encountered %d errors" % errorsFound)
-        code = errorsFound
+        code = min(errorsFound, 125)
     if (html):
         print("</pre></body></html>\n")
     sys.exit(code)
@@ -69,7 +71,7 @@ def usesOption(makefile, option):
 
 
 def shortMakefile(makefile):
-    return makefile[makefile.find("/lib/") + 5:]
+    return os.path.basename(makefile)
 
 
 def stubSuffix(fullmakefile):
@@ -100,6 +102,7 @@ def tauExecBindingArgs(fullmakefile):
 
 
 def hasNonEmptyStubVar(fullmakefile, varname):
+    value = None
     try:
         with open(fullmakefile, 'r', errors='replace') as fh:
             for line in fh:
@@ -107,12 +110,20 @@ def hasNonEmptyStubVar(fullmakefile, varname):
                 if stripped.startswith(varname):
                     rest = stripped[len(varname):].lstrip()
                     if rest.startswith("="):
-                        rhs = rest[1:].split("#", 1)[0].strip()
-                        if rhs:
-                            return True
+                        value = rest[1:].split("#", 1)[0].strip()
     except OSError:
         return False
-    return False
+    return bool(value)
+
+
+def _kill_proc_tree(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def findSaltParser():
@@ -127,7 +138,7 @@ def findSaltParser():
 def system(command, timeout_sec=None, env=None):
     if verbose:
         if html:
-            print("<b>" + os.getcwd() + "> " + command + "</b>")
+            print("<b>" + html_mod.escape(os.getcwd() + "> " + command, quote=False) + "</b>")
         else:
             print(os.getcwd() + "> " + command)
         sys.stdout.flush()
@@ -145,31 +156,38 @@ def system(command, timeout_sec=None, env=None):
     try:
         if verbose:
             fdout = subprocess.PIPE
+            fderr = subprocess.STDOUT
         else:
             if sys.version_info >= (3, 3):
                 fdout = subprocess.DEVNULL
             else:
                 fdout = None
+            fderr = fdout
         proc = subprocess.Popen([command], shell=True,
-                                stdout=fdout, stderr=fdout, env=run_env)
-        stdout_data, stderr_data = proc.communicate(timeout=timeout_sec)
-        ##The following produces unhelpful lines like "b''". Consider scrubbing these and reactivating.
-        #if verbose:
-        #    print(stdout_data, file=sys.stdout)
-        #    print(stderr_data, file=sys.stderr)
+                                stdout=fdout, stderr=fderr,
+                                env=run_env, start_new_session=True)
+        stdout_data, _ = proc.communicate(timeout=timeout_sec)
+        if verbose and stdout_data:
+            text = stdout_data.decode('utf-8', errors='replace')
+            if html:
+                text = html_mod.escape(text, quote=False)
+            sys.stdout.write(text)
+            if not text.endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
         return proc.returncode
     except Exception:
         # Many different exceptions can be thrown by subprocess,
         # but all of them indicate an unrecoverable failure, so just
         # swallow them all and return a generic error
         if proc is not None:
-            proc.kill()
+            _kill_proc_tree(proc)
             # Empty the pipes and reap child process
             proc.communicate()
         return -1
     except BaseException:
         if proc is not None:
-            proc.kill()
+            _kill_proc_tree(proc)
             proc.communicate()
         raise
 
@@ -177,7 +195,7 @@ def system(command, timeout_sec=None, env=None):
 def chdir(directory):
     if verbose:
         if html:
-            print("<b>" + os.getcwd() + "> cd " + directory + "</b>")
+            print("<b>" + html_mod.escape(os.getcwd() + "> cd " + directory, quote=False) + "</b>")
         else:
             print(os.getcwd() + "> cd " + directory)
     if not os.path.isdir(directory):
@@ -186,23 +204,9 @@ def chdir(directory):
     os.chdir(directory)
 
 
-def prependPath(directory):
-    print("<b>" + os.getcwd() + "> PATH=" + directory + ":$PATH</b>")
-    os.environ['PATH'] = directory + os.pathsep + os.environ['PATH']
-
-
-def setEnviron(variable, value):
-    print("<b>" + os.getcwd() + "> export " + variable + "=" + value + "</b>")
-    os.environ[variable] = value
-
-
-def unsetEnviron(variable):
-    print("<b>" + os.getcwd() + "> unset " + variable + "</b>")
-    del os.environ[variable]
-
-
-def openTable(tests):
-    if html:
+def openTable(tests, as_html=None):
+    use_html = html if as_html is None else as_html
+    if use_html:
         print("<table border=1>")
         print("<tr><td rowspan=2>Stub Makefile</td>")
         for test in tests:
@@ -211,29 +215,31 @@ def openTable(tests):
 
         print("<tr>")
         for test in tests:
-            print("<td colspan>build</td>")
-            print("<td colspan>run</td>")
+            print("<td>build</td>")
+            print("<td>run</td>")
         print("</tr>")
 
 
-def closeTable():
-    if html:
-        print("</tr>")
+def closeTable(as_html=None):
+    use_html = html if as_html is None else as_html
+    if use_html:
         print("</table>")
 
 
-def outputSingle(tests, makefile):
-    if verbose and not html:
+def outputSingle(tests, makefile, as_html=None):
+    use_html = html if as_html is None else as_html
+    if verbose and not use_html:
         for test in tests:
             print(
-                "%4s : %40s : %s %s" %
+                "%4s/%-4s : %-20s : %s %s" %
                 (test.buildresult,
+                 test.runresult,
                  test.name,
                  makefile,
                  test.message))
         return
 
-    if html:
+    if use_html:
         print("<tr><td>" + makefile + "</td>")
         for test in tests:
             if test.buildresult == "pass":
@@ -261,6 +267,7 @@ def outputSingle(tests, makefile):
                     (test.errorID))
             else:
                 print("<td bgcolor=#CCCCCC>N/A</td>")
+        print("</tr>")
 
 
 def outputSummary(testgrid):
@@ -274,7 +281,8 @@ def outputSummary(testgrid):
 
         outputSingle(tests, makefile)
 
-    closeTable()
+    if first == 0:
+        closeTable()
 
 
 class Test:
@@ -299,7 +307,13 @@ class Test:
 
     def checkResults(self):
         if os.path.exists("profile.0.0.0"):
-            retval = system("pprof")
+            pprof = findTauTool(self.fullmakefile, "pprof")
+            if pprof is not None:
+                retval = system(shlex.quote(pprof))
+                if retval != 0:
+                    self.error("Error: pprof failed on profile.0.0.0")
+                    self.runresult = "fail"
+                    return
             self.runresult = "pass"
         elif os.path.exists("tautrace.0.0.0.trc"):
             self.runresult = "pass"
@@ -350,33 +364,31 @@ class SimpleTest(Test):
         if not self.checkApplicable():
             return
         chdir(TEST_ROOT + "/" + self.getActualTest())
-        system("rm -rf " + self.buildpath)
+        qmk = shlex.quote(self.fullmakefile)
+        qbp = shlex.quote(self.buildpath)
+        system("rm -rf " + qbp)
         system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make clean")
         retval = system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make")
         if retval != 0 or not os.path.exists("simple"):
             self.error("Error: failed to build")
             self.buildresult = "fail"
             return
         self.buildresult = "pass"
-        system("mkdir " + self.buildpath)
-        system("cp simple " + self.buildpath)
+        system("mkdir " + qbp)
+        system("cp simple " + qbp)
 
     def getRunEnv(self):
         return {'TAU_METRICS': 'GET_TIME_OF_DAY'}
 
     def runTest(self, timeout):
         outputHeader("SimpleTest(" + self.getActualTest() +
-                     ", run (" + self.fullmakefile + ")")
+                     "), run (" + self.fullmakefile + ")")
         if not self.checkApplicable():
             return
 
@@ -397,7 +409,7 @@ class SimpleTest(Test):
 
     def runMPITest(self, timeout):
         outputHeader("MPITest(" + self.getActualTest() +
-                     ", run (" + self.fullmakefile + ")")
+                     "), run (" + self.fullmakefile + ")")
         if parallel_runner == "":
             output("Skipping Test (TAU_VALIDATE_PARALLEL is not set, can't run MPI)")
             return
@@ -455,7 +467,7 @@ class CompInstCTest(SimpleTest):
                 self.makefile, "mpi") and usesOption(
                 self.makefile, "epilog"):
             return False
-        if system("grep \"^TAU_COMPINST_OPTION\" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_COMPINST_OPTION"):
             return False
         return True
 
@@ -476,7 +488,7 @@ class CompInstCPPTest(SimpleTest):
                 self.makefile, "mpi") and usesOption(
                 self.makefile, "epilog"):
             return False
-        if system("grep \"^TAU_COMPINST_OPTION\" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_COMPINST_OPTION"):
             return False
         return True
 
@@ -495,13 +507,13 @@ class CompInstF90Test(SimpleTest):
             return False
         if usesOption(self.makefile, "upc"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         if usesOption(
                 self.makefile, "mpi") and usesOption(
                 self.makefile, "epilog"):
             return False
-        if system("grep \"^TAU_COMPINST_OPTION\" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_COMPINST_OPTION"):
             return False
         return True
 
@@ -520,7 +532,7 @@ class FflinkTest(SimpleTest):
             return False
         if usesOption(self.makefile, "upc"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         if usesOption(
                 self.makefile, "mpi") and usesOption(
@@ -543,7 +555,7 @@ class FcpplinkTest(SimpleTest):
             return False
         if usesOption(self.makefile, "upc"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         if usesOption(
                 self.makefile, "mpi") and usesOption(
@@ -566,7 +578,7 @@ class FclinkTest(SimpleTest):
             return False
         if usesOption(self.makefile, "upc"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         if usesOption(
                 self.makefile, "mpi") and usesOption(
@@ -605,7 +617,7 @@ class MpiFTest(SimpleTest):
         if not usesOption(self.makefile, "mpi"):
             output("Skipping, not configured with MPI")
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -625,8 +637,7 @@ class PdtTest(Test):
             "Build: Test=" +
             self.getActualTest() +
             ", Makefile=" +
-            self.fullmakefile +
-            ")")
+            self.fullmakefile)
 
         if not usesOption(self.makefile, "pdt"):
             output("Skipping, not configured with PDT")
@@ -636,22 +647,20 @@ class PdtTest(Test):
             return
 
         chdir(TEST_ROOT + "/" + self.getActualTest())
-        system("rm -rf " + self.buildpath)
+        qmk = shlex.quote(self.fullmakefile)
+        qbp = shlex.quote(self.buildpath)
+        system("rm -rf " + qbp)
 
         system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make clean")
         system("rm -f *.inst.*")
         retval = system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make")
-        if retval != 0:
+        if retval != 0 or not os.path.exists("simple"):
             self.error("Error: failed to build")
             self.buildresult = "fail"
             return
@@ -662,16 +671,15 @@ class PdtTest(Test):
             return
 
         self.buildresult = "pass"
-        system("mkdir " + self.buildpath)
-        system("cp simple " + self.buildpath)
+        system("mkdir " + qbp)
+        system("cp simple " + qbp)
 
     def runTest(self, timeout):
         outputHeader(
             "Run: Test=" +
             self.getActualTest() +
             ", Makefile=" +
-            self.fullmakefile +
-            ")")
+            self.fullmakefile)
 
         if not usesOption(self.makefile, "pdt"):
             output("Skipping, not configured with PDT")
@@ -700,8 +708,7 @@ class PdtTest(Test):
             "Run (MPI): Test=" +
             self.getActualTest() +
             ", Makefile=" +
-            self.fullmakefile +
-            ")")
+            self.fullmakefile)
 
         if parallel_runner == "":
             output("Skipping Test (TAU_VALIDATE_PARALLEL is not set, can't run MPI)")
@@ -792,7 +799,7 @@ class PdtTestF(PdtTest):
                 self.makefile, "mpi") and usesOption(
                 self.makefile, "epilog"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -815,7 +822,7 @@ class PdtTestGF(PdtTest):
                 self.makefile, "mpi") and usesOption(
                 self.makefile, "epilog"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -879,7 +886,7 @@ class PdtMPITestF(PdtTest):
         if not usesOption(self.makefile, "mpi"):
             output("Skipping, not configured with MPI")
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -904,7 +911,7 @@ class PdtMPITestGF(PdtTest):
         if not usesOption(self.makefile, "mpi"):
             output("Skipping, not configured with MPI")
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -1051,7 +1058,7 @@ class TauExecTest(SimpleTest):
 
     def runTest(self, timeout):
         outputHeader("TauExecTest(" + self.getActualTest() +
-                     ", run (" + self.fullmakefile + ")")
+                     "), run (" + self.fullmakefile + ")")
         if not self.checkApplicable():
             return
         chdir(TEST_ROOT + "/" + self.getActualTest())
@@ -1260,13 +1267,14 @@ class SaltTest(Test):
             "Build: Test=" +
             self.getActualTest() +
             ", Makefile=" +
-            self.fullmakefile +
-            ")")
+            self.fullmakefile)
         if not self.checkApplicable():
             return
 
         chdir(TEST_ROOT + "/" + self.getActualTest())
-        system("rm -rf " + self.buildpath)
+        qmk = shlex.quote(self.fullmakefile)
+        qbp = shlex.quote(self.buildpath)
+        system("rm -rf " + qbp)
 
         env_parser = os.environ.get("TAU_SALT_PARSER", "").strip()
         inst_opts = "-optSaltInst -optKeepFiles"
@@ -1274,17 +1282,13 @@ class SaltTest(Test):
             inst_opts = inst_opts + " -optSaltParser=" + env_parser
 
         system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make clean")
         system("rm -f *.inst.*")
         retval = system(
-            "TAU_MAKEFILE=" +
-            self.fullmakefile +
-            " TAU_TEST_MAKEFILE=" +
-            self.fullmakefile +
+            "TAU_MAKEFILE=" + qmk +
+            " TAU_TEST_MAKEFILE=" + qmk +
             " make TAU_INST_OPTS=" +
             shlex.quote(inst_opts))
         if retval != 0 or not os.path.exists("simple"):
@@ -1298,16 +1302,15 @@ class SaltTest(Test):
             return
 
         self.buildresult = "pass"
-        system("mkdir " + self.buildpath)
-        system("cp simple " + self.buildpath)
+        system("mkdir " + qbp)
+        system("cp simple " + qbp)
 
     def runTest(self, timeout):
         outputHeader(
             "Run: Test=" +
             self.getActualTest() +
             ", Makefile=" +
-            self.fullmakefile +
-            ")")
+            self.fullmakefile)
         if not self.checkApplicable():
             return
 
@@ -1355,7 +1358,7 @@ class SaltTestF(SaltTest):
             return False
         if usesOption(self.makefile, "upc"):
             return False
-        if system("grep \"^TAU_F90 \" " + self.fullmakefile) != 0:
+        if not hasNonEmptyStubVar(self.fullmakefile, "TAU_F90"):
             return False
         return True
 
@@ -1532,6 +1535,9 @@ for arg in args:
     elif arg == "--table":
         separateTable = True
         nextArgTable = True
+    elif arg.startswith("-"):
+        sys.stderr.write("Unknown option: %s\n" % arg)
+        usage()
     else:
         if target != "":
             usage()
@@ -1558,6 +1564,10 @@ if target == "":
 
 target = os.path.realpath(target)
 
+if not os.path.exists(target):
+    sys.stderr.write("Couldn't find: " + target + "\n")
+    usage()
+
 
 if 'TAU_VALIDATE_SERIAL' in os.environ:
     serial_runner = os.environ['TAU_VALIDATE_SERIAL']
@@ -1583,10 +1593,6 @@ def runTest(test, tests):
          test.message))
 
 
-if not os.path.exists(target):
-    print("Couldn't find: " + target)
-    usage()
-
 directory = False
 if os.path.isdir(target):
     directory = True
@@ -1596,10 +1602,12 @@ if os.path.isdir(target):
 
     chdir(target)
     if optTag:
-        makefiles = glob.glob("Makefile.tau*-%s-*" % (tag))
-        makefiles = makefiles + glob.glob("Makefile.tau*-%s" % (tag))
+        makefiles = sorted(set(
+            glob.glob("Makefile.tau*-%s-*" % (tag)) +
+            glob.glob("Makefile.tau*-%s" % (tag))
+        ))
     else:
-        makefiles = glob.glob("Makefile.tau*")
+        makefiles = sorted(glob.glob("Makefile.tau*"))
 
 else:
     makefiles = [target]
@@ -1670,10 +1678,10 @@ for makefile in makefiles:
             fsock = open(os.path.join(PWD, table_filename), 'w')
             sys.stdout = fsock
             print("<html><body>")
-            openTable(tests)
+            openTable(tests, as_html=True)
 
         sys.stdout = fsock
-        outputSingle(tests, makefile)
+        outputSingle(tests, makefile, as_html=True)
         fsock.flush()
         sys.stdout = saveout
 
@@ -1682,7 +1690,7 @@ if found == 0:
 
 if separateTable and first == 0:
     sys.stdout = fsock
-    closeTable()
+    closeTable(as_html=True)
     print("</body></html>")
     sys.stdout = saveout
     fsock.close()
