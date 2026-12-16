@@ -11,8 +11,8 @@
 // CUDA headers
 #include <cuda.h>
 
-#define CUDA_MIN 12000
-#if CUDA_VERSION  >= CUDA_MIN
+#define CUDA_PC_MIN 12000
+#if CUDA_VERSION  >= CUDA_PC_MIN
 #include <string>
 #include <vector>
 #include <inttypes.h>
@@ -179,6 +179,8 @@ do                                                                              
     }                                                                               \
 } while (0)
 
+
+
 typedef struct ModuleDetails_st
 {
     uint32_t cubinSize;
@@ -189,6 +191,8 @@ typedef struct ContextInfo_st
 {
     uint32_t contextUid;
     CUpti_PCSamplingData pcSamplingData;
+    CUpti_PCSamplingData pcSamplingGetBuffer;
+    std::mutex getBufferMutex;
     std::vector<CUpti_PCSamplingConfigurationInfo> pcSamplingConfigurationInfo;
     PcSamplingStallReasons pcSamplingStallReasons;
 } ContextInfo;
@@ -246,7 +250,7 @@ static void FreePreallocatedMemory();
 void ConfigureActivity( CUcontext cuCtx );
 void CallbackHandler( void *pUserdata, CUpti_CallbackDomain domain, CUpti_CallbackId callbackId, void *pCallbackData );
 
-#endif //CUDA_VERSION  >= CUDA_MIN
+#endif //CUDA_VERSION  >= CUDA_PC_MIN
 void cupti_pcsampling_init();
 void cupti_pcsampling_exit();
 
