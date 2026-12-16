@@ -612,6 +612,20 @@ int tau_pthread_join(pthread_t thread, void ** retval)
   return tau_pthread_join_wrapper(pthread_join, thread, retval);
 }
 
+#ifdef __APPLE__
+// -Dpthread_join=tau_pthread_join has no parameter list, so it also
+// renames the bare pthread_join token in the SDK's asm label.
+// -D__DARWIN_NON_CANCELABLE=1 programs call tau_pthread_join$NOCANCEL.
+extern "C" int pthread_join_nocancel(pthread_t, void **) __asm("_pthread_join$NOCANCEL");
+extern "C" int tau_pthread_join_nocancel(pthread_t, void **) __asm("_tau_pthread_join$NOCANCEL");
+
+extern "C"
+int tau_pthread_join_nocancel(pthread_t thread, void ** retval)
+{
+  return tau_pthread_join_wrapper(pthread_join_nocancel, thread, retval);
+}
+#endif /* __APPLE__ */
+
 extern "C"
 void tau_pthread_exit(void * value_ptr)
 {
