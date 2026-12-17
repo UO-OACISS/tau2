@@ -36,12 +36,14 @@ Per-call overhead multiplies across timer entry/exit, user-event triggers, trace
 - `RtsLayer::LockDB` / `UnLockDB` (`PthreadLayer::tauDBMutex`, `OpenMPLayer::tauDBmutex`) is **non-recursive**. Lazy-init singletons (`TheFunctionDB()`, `TheEventDB()`, `Tau_init_initializeTAU()`, `TauMetrics_init()`) can acquire `LockDB()` on first call—resolve them *before* locking, as shared/OMPT builds can mask first-call self-deadlocks that break static or non-OMPT builds.
 - Preserve `LockDB` / `UnLockDB` pairing across all exits (prefer RAII), keep scopes narrow, and avoid callbacks or blocking calls under a DB lock.
 - Keep `TauInternalFunctionGuard` active if allocation can happen under a lock (to avoid re-entering TAU's memory wrapper).
-- Watch lock ordering against other TAU and runtime locks (`TauAllocation::mtx`, `ProfilerVectorMutex`, Python GIL, MPI/OMPT/GPU locks).
+- Watch lock ordering against other TAU and runtime locks (`TauAllocation::mtx`, `ProfilerVectorMutex`, `papiRWLock`, `papiVectorMutex`, `TMMVectorMutex`, Python GIL, MPI/OMPT/GPU locks).
 
 ## Sampling and asynchronous contexts
 
 - `Tau_sampling_handler` (`src/Profile/TauSampling.cpp`) handles timer signals, extracts the PC, and calls `Tau_sampling_handle_sample`; PAPI overflow uses a parallel handler path.
 - Treat all handler-reachable code as asynchronous and reentrant: no mutex waits, `malloc`/`new`, `stdio`, env parsing, non-reentrant symbol resolution, or arbitrary callbacks. Defer heavy work to a safe context.
+- Query `Tau_sampling_in_handler()` (`include/Profile/TauSampling.h`, stubbed in `TauPinHelper.cpp`) in shared helpers reachable from both normal instrumentation and sample handlers. Blocking on any lock whose holder can call `malloc`/`new`/`realloc` (including `std::vector` growth or `PAPI_create_eventset()`) can AB-BA deadlock with glibc's malloc arena lock when `SIGPROF` interrupts an allocator call.
+- Handler-reachable per-thread tables (`PapiLayer`, `TauMmapMemMgr`) use a `thread_local` cache (with an atomic generation counter when `fork()` can invalidate entries) plus non-blocking `try_lock`/`tryrdlock` fallbacks when `Tau_sampling_in_handler()` is set, and never perform lazy initialization in signal context. In `Tau_sampling_init()`, initialize per-thread metrics and materialize handler TLS slots before arming the OS timer.
 - Changes to handler init, chaining with application signal handlers, or enable/suspend flags must be tested for nested/repeated samples and chained app handlers.
 - `DEBUG_PROF` paths inside sample handlers read metrics and log for diagnostics—never copy that pattern into production signal paths.
 

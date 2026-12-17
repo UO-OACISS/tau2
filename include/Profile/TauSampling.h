@@ -82,6 +82,7 @@
 
 #define Tau_sampling_init_if_necessary()
 #define Tau_sampling_finalize_if_necessary(tid)
+#define Tau_sampling_in_handler() (0)
 #define Tau_sampling_outputTraceCallpath(tid, pc, context)
 #define Tau_sampling_outputTraceCallstack(tid, pc, context)
 #define Tau_sampling_register_external_range(start, end, funcname)
@@ -108,6 +109,12 @@ void Tau_sampling_timer_resume(void);
 void Tau_sampling_init_if_necessary(void);
 
 void Tau_sampling_defer_init(void);
+
+/* Returns non-zero when the calling thread is executing inside the EBS
+ * sampling signal handler (itimer/POSIX timer or PAPI overflow). Metric
+ * readers and other shared subsystems query this to remain non-blocking
+ * and async-signal-safe when invoked from a sample interrupt. */
+int Tau_sampling_in_handler(void);
 
 /* For TauMpi.c to invoke sampling finalization at MPI_Finalize */
 void Tau_sampling_finalize_if_necessary(int tid);

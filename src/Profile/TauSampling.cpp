@@ -1913,8 +1913,30 @@ int Tau_sampling_event_stop(int tid, double *stopTime)
 /*********************************************************************
  * Sample Handling
  ********************************************************************/
+/* Per-thread flag indicating that the calling thread is inside an EBS
+ * sampling signal handler (itimer/POSIX timer or PAPI overflow). Queried by
+ * metric backends such as PapiLayer to take strictly non-blocking,
+ * allocation-free paths during signal delivery. Materialized on thread
+ * sampling setup so the first access does not occur inside a signal handler. */
+static thread_local volatile sig_atomic_t tau_in_sampling_handler = 0;
+
+extern "C" int Tau_sampling_in_handler(void)
+{
+  return tau_in_sampling_handler ? 1 : 0;
+}
+
 void Tau_sampling_handle_sample(void *pc, ucontext_t *context)
 {
+  struct SamplingHandlerGuard {
+    sig_atomic_t prev;
+    SamplingHandlerGuard() : prev(tau_in_sampling_handler) {
+      tau_in_sampling_handler = 1;
+    }
+    ~SamplingHandlerGuard() {
+      tau_in_sampling_handler = prev;
+    }
+  } handler_guard;
+
   if (collectingSamples) {
     int tid = Tau_get_local_tid();
 	//printf("%d SAMPLE: %p\n", tid, pc);
@@ -2022,6 +2044,11 @@ int Tau_sampling_init(int tid, pid_t pid)
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
+  /* Materialize the thread-local handler flag in normal context before any
+   * sampling timer is armed, avoiding lazy dynamic-TLS allocation inside a
+   * signal handler. */
+  tau_in_sampling_handler = 0;
+
   int threshold = TauEnv_get_ebs_period();
 
 #ifdef TAU_UNWIND
@@ -2090,21 +2117,24 @@ int Tau_sampling_init(int tid, pid_t pid)
    }
    */
 
-  /*  *CWL* - NOTE: It is fine to establish the timer interrupts here
-   (and the PAPI overflow interrupts elsewhere) only because we
-   enable sample handling for each thread after init(tid) completes.
-   See Tau_sampling_handle_sample().
-   */
+  /* Install the signal handler and resolve any deferred threads first, then
+   * initialize per-thread metrics (e.g., PAPI EventSets) and baseline
+   * timestamps BEFORE arming the OS timer. Arming the timer only after metric
+   * initialization avoids delivering spurious SIGPROF interrupts to a thread
+   * while it is still inside PAPI_create_eventset() / PAPI_start(). */
+  bool useTimer = true;
 #ifndef TAU_BGQ
   // TauEnv_get_ebs_source_orig() still returns the original value even
   // after it's overridden later with TauEnv_override_ebs_source.
   // This avoids a race condition where one thread changes
-  // TAU_EBS_SOURCE, causing this if to evaluate false on
+  // TAU_EBS_SOURCE, causing this check to evaluate false on
   // later-executing threads.
-  if (strcmp(TauEnv_get_ebs_source_orig(), "itimer") == 0 ||
-      strcmp(TauEnv_get_ebs_source_orig(), "TIME") == 0)
-  {
+  useTimer = (strcmp(TauEnv_get_ebs_source_orig(), "itimer") == 0 ||
+              strcmp(TauEnv_get_ebs_source_orig(), "TIME") == 0);
 #endif // TAU_BGQ
+
+  if (useTimer)
+  {
 
   static bool sigaction_initialized = false;
   // Deferred thread sampling init will happen inside this same function,
@@ -2250,9 +2280,22 @@ int Tau_sampling_init(int tid, pid_t pid)
   if(pid == 0) {
     RtsLayer::UnLockEnv();
   }
-#ifndef TAU_BGQ
-#endif
+  } // if (useTimer) sigaction setup
 
+  // Initialize per-thread metrics (including PAPI EventSets) and baseline
+  // timestamps before arming the sampling timer.
+  double values[TAU_MAX_COUNTERS] = { 0 };
+  // *CWL* - sampling_init can happen within the TAU init in the non-MPI case.
+  //         So, we invoke a call that insists that TAU Metrics are available
+  //         and ready to use. This requires that sampling init happens after
+  //         metric init under all possible initialization conditions.
+  TauMetrics_internal_alwaysSafeToGetMetrics(tid, values);
+  for (int y = 0; y < Tau_Global_numCounters; y++) {
+    tau_sampling_flags_by_tid(tid)->previousTimestamp[y] = values[y];
+  }
+
+  if (useTimer)
+  {
 /* on Linux systems, we have the option of sampling based on the Wall clock
  * on a per-thread basis.  We don't have this ability everywhere - on those
  * systems, we have to use ITIMER_PROF with setitimer. */
@@ -2333,26 +2376,8 @@ int Tau_sampling_init(int tid, pid_t pid)
   //TAU_VERBOSE("Thread %d called setitimer...\n", tid);
   //DEBUGMSG("setitimer called");
 #endif //SIGEV_THREAD_ID
+  } // if (useTimer) timer arming
 
-#ifndef TAU_BGQ
-}    //(TauEnv_get_ebs_source() == "itimer" || "TIME")
-#endif
-
-  // set up the base timers
-  double values[TAU_MAX_COUNTERS] = { 0 };
-  /* Get the current metric values */
-  //    TauMetrics_getMetrics(tid, values, 0);
-  // *CWL* - sampling_init can happen within the TAU init in the non-MPI case.
-  //         So, we invoke a call that insists that TAU Metrics are available
-  //         and ready to use. This requires that sampling init happens after
-  //         metric init under all possible initialization conditions.
-  TauMetrics_internal_alwaysSafeToGetMetrics(tid, values);
-  //for (int x = 0; x < TAU_MAX_THREADS; x++) {
-    for (int y = 0; y < Tau_Global_numCounters; y++) {
-      tau_sampling_flags_by_tid(tid)->previousTimestamp[y] = values[y];
-    }
-    //printf("tid = %d, init previousTimestamp = %llu\n", tid, tau_sampling_flags()->previousTimestamp[y]); fflush(stdout);
-  //}
   tau_sampling_flags_by_tid(tid)->samplingEnabled = 1;
   collectingSamples = 1;
   return 0;
@@ -2434,6 +2459,9 @@ int Tau_sampling_finalize(int tid)
 // are initialized once MPI_Init happens.
 extern "C" void Tau_sampling_defer_init(void) {
     TauInternalFunctionGuard protects_this_function;
+    /* Materialize this thread's signal-handler TLS slot in normal context
+     * before another thread later arms a deferred timer targeting it. */
+    tau_in_sampling_handler = 0;
     const int tid = RtsLayer::localThreadId();
 #ifdef SIGEV_THREAD_ID
 #ifndef TAU_ANDROID

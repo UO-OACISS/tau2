@@ -85,9 +85,62 @@ int PapiLayer::numCounters = 0;
 int PapiLayer::counterList[MAX_PAPI_COUNTERS];
 bool PapiLayer::destroyed=false;
 std::mutex PapiLayer::papiVectorMutex;
+std::atomic<uint64_t> PapiLayer::papiGeneration(1);
+
+/* Per-thread TLS cache of the calling thread's fully initialized
+ * PapiThreadValue.
+ *
+ * Locking and async-signal-safety model for PAPI reads:
+ *  - Normal timer enter/exit calls and EBS sampling signal handlers both enter
+ *    getAllCounters(). Looking up ThePapiThreadList()[tid] acquires
+ *    papiVectorMutex, which guards std::vector growth (heap allocation).
+ *  - If SIGPROF interrupts a thread inside malloc/realloc/free while that
+ *    thread holds glibc's arena lock, blocking on papiVectorMutex or
+ *    papiRWLock can AB-BA deadlock with another thread in initializeThread()
+ *    that holds papiRWLock (write) and calls realloc() inside
+ *    PAPI_create_eventset().
+ *  - Caching the calling thread's own PapiThreadValue* in TLS eliminates
+ *    papiVectorMutex on the hot path and guarantees the signal handler can
+ *    always read the thread's last cached CounterValues lock-free.
+ *  - Entries are published only after PAPI_start() succeeds so a signal
+ *    interrupting initializeThread() never reads an unstarted EventSet, and
+ *    are tagged with papiGeneration so fork()/reinitializePAPI() invalidates
+ *    every thread's cache without taking a lock. */
+struct PapiThreadCache {
+  PapiThreadValue *value;
+  uint64_t generation;
+  int tid;
+};
+static thread_local PapiThreadCache tlsPapiCache = { NULL, 0, -1 };
+
+PapiThreadValue* PapiLayer::getCachedThreadValue(int tid) {
+  if (destroyed) {
+    return NULL;
+  }
+  uint64_t gen = papiGeneration.load(std::memory_order_acquire);
+  if (tlsPapiCache.value != NULL &&
+      tlsPapiCache.tid == tid &&
+      tlsPapiCache.generation == gen) {
+    return tlsPapiCache.value;
+  }
+  return NULL;
+}
+
+void PapiLayer::setCachedThreadValue(int tid, PapiThreadValue* tv) {
+  uint64_t gen = papiGeneration.load(std::memory_order_acquire);
+  tlsPapiCache.value = tv;
+  tlsPapiCache.tid = tid;
+  tlsPapiCache.generation = gen;
+}
+
+void PapiLayer::invalidateThreadCaches(void) {
+  papiGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
 /* Reader-writer lock serializing concurrent PAPI-level operations.
  * initializeThread() acquires it exclusively; getAllCounters() acquires
- * it shared.  This prevents PAPI's internal global EventSet table from
+ * it shared (or non-blocking tryrdlock when invoked from a sampling signal
+ * handler).  This prevents PAPI's internal global EventSet table from
  * being reallocated (by PAPI_create_eventset in a new thread) while
  * another thread is doing an unlocked _papi_hwi_lookup_EventSet inside
  * PAPI_read / PAPI_reset. */
@@ -186,6 +239,7 @@ void Tau_child(void)
   int tid = Tau_get_thread();
   numCounters = PapiLayer::numCounters;
   TAU_VERBOSE("inside Tau_child: pid = %d\n", RtsLayer::getPid());
+  PapiLayer::invalidateThreadCaches();
   TheSafeToDumpData() = 1;
   TAU_VERBOSE("--->[pid=%d, Rank=%d]: Setting TheSafeToDumpData=1\n", RtsLayer::getPid(), RtsLayer::myNode());
 
@@ -257,6 +311,8 @@ void Tau_child(void)
     fprintf(stderr, "pid=%d: TAU (tau_child2): Error calling PAPI_start: %s, tid = %d\n", RtsLayer::getPid(), PAPI_strerror(rc), tid);
     return;
   }
+
+  PapiLayer::setCachedThreadValue(tid, localThreadValue);
 
   // Before traversing the callstack. Reset any negative exclusive times for
   // papi counters
@@ -459,6 +515,12 @@ int PapiLayer::initializeThread(int tid)
           }
         }
       }
+      /* Publish to the thread-local fast-path cache only after every EventSet
+       * has been created and started, so an async signal interrupting
+       * initializeThread() never observes a partially initialized EventSet. */
+      if (tid == RtsLayer::unsafeThreadId()) {
+        setCachedThreadValue(tid, localThreadValue);
+      }
     dmesg(10, "ThreadList[%d] = %p\n", tid, localThreadValue);
     } /*if (!ThreadList[tid]) */
     RtsLayer::UnLockDB();
@@ -474,11 +536,19 @@ int PapiLayer::initializeThread(int tid)
 long long *PapiLayer::getAllCounters(int tid, int *numValues) {
   int rc=0;
   long long tmpCounters[MAX_PAPI_COUNTERS] = {0};
+  static long long zeroCounters[MAX_PAPI_COUNTERS] = {0};
 
   /* Task API does not have a real thread associated with it. It is fake */
   if (Tau_is_thread_fake(tid) == 1) { return NULL; }
 
+  const bool in_signal_handler = (Tau_sampling_in_handler() != 0);
+
   if (!papiInitialized) {
+    /* Library initialization acquires LockDB() and allocates heap memory;
+     * never perform it from inside an async signal handler. */
+    if (in_signal_handler) {
+      return NULL;
+    }
     if (initializePapiLayer()) {
       return NULL;
     }
@@ -489,8 +559,9 @@ long long *PapiLayer::getAllCounters(int tid, int *numValues) {
     return NULL;
   }
 
-  PapiThreadValue* localThreadValue=getThreadValue(tid);
   *numValues = numCounters;
+
+  const bool is_self = (tid == RtsLayer::unsafeThreadId());
 
   /* Never initialize or read another thread's PAPI EventSet.
    * PAPI EventSets are bound to the thread that creates and starts them, so
@@ -499,19 +570,43 @@ long long *PapiLayer::getAllCounters(int tid, int *numValues) {
    * to or reads the wrong thread's counters. Return the target thread's last
    * cached values, or zeros (rather than NULL, which leaves caller arrays
    * untouched) if it has not yet initialized PAPI. */
-  if (tid != RtsLayer::unsafeThreadId()) {
-    if (localThreadValue != NULL) {
-      return localThreadValue->CounterValues;
+  if (!is_self) {
+    if (in_signal_handler) {
+      return zeroCounters;
     }
-    static long long zeroCounters[MAX_PAPI_COUNTERS] = {0};
+    PapiThreadValue* otherThreadValue = getThreadValue(tid);
+    if (otherThreadValue != NULL) {
+      return otherThreadValue->CounterValues;
+    }
     return zeroCounters;
   }
 
-  if (localThreadValue==NULL) {
-    if(initializeThread(tid)) {
-      return NULL;
+  /* Fast path: read this thread's PapiThreadValue from TLS without touching
+   * papiVectorMutex. This keeps both normal timer calls and async sampling
+   * handlers off the shared vector lock. */
+  PapiThreadValue* localThreadValue = getCachedThreadValue(tid);
+
+  if (localThreadValue == NULL) {
+    /* In signal context, never touch papiVectorMutex or call initializeThread()
+     * (which acquires papiRWLock exclusively, acquires LockDB(), and allocates
+     * inside PAPI_create_eventset()). A thread that has not completed normal
+     * PAPI initialization (e.g., a runtime background thread whose sampling
+     * timer was deferred across MPI_Init) reports zeros until initialized in
+     * a safe context. */
+    if (in_signal_handler) {
+      return zeroCounters;
     }
-    localThreadValue=getThreadValue(tid);
+    localThreadValue = getThreadValue(tid);
+    if (localThreadValue == NULL) {
+      if (initializeThread(tid)) {
+        return NULL;
+      }
+      localThreadValue = getThreadValue(tid);
+      if (localThreadValue == NULL) {
+        return NULL;
+      }
+    }
+    setCachedThreadValue(tid, localThreadValue);
   }
 
 #ifdef TAU_PAPI_DEBUG
@@ -522,14 +617,36 @@ long long *PapiLayer::getAllCounters(int tid, int *numValues) {
 #endif
 
   /* Shared (read) lock: multiple threads may read their own EventSets
-   * concurrently, but we must block if another thread is currently
-   * inside initializeThread() (exclusive lock) to prevent use-after-
-   * free on PAPI's reallocated global EventSet pointer array. */
+   * concurrently while initializeThread() holds the exclusive write lock to
+   * prevent use-after-free on PAPI's reallocated global EventSet table.
+   *
+   * When invoked from an async sampling signal handler, blocking on
+   * pthread_rwlock_rdlock can deadlock if this thread was interrupted while
+   * holding glibc's malloc arena lock and the writer in initializeThread() is
+   * blocked inside PAPI_create_eventset() -> realloc(). Use a non-blocking
+   * tryrdlock in signal context and fall back to the thread's last cached
+   * cumulative CounterValues on EBUSY: that yields a monotonic zero (or
+   * partial) delta for the skipped sample while the next sample captures the
+   * full accumulated hardware count. */
   struct RWReadLockGuard {
     pthread_rwlock_t* rw;
-    RWReadLockGuard(pthread_rwlock_t* r) : rw(r) { pthread_rwlock_rdlock(rw); }
-    ~RWReadLockGuard() { pthread_rwlock_unlock(rw); }
-  } readerLock(&papiRWLock);
+    bool locked;
+    RWReadLockGuard(pthread_rwlock_t* r, bool nonblocking) : rw(r), locked(false) {
+      if (nonblocking) {
+        locked = (pthread_rwlock_tryrdlock(rw) == 0);
+      } else {
+        locked = (pthread_rwlock_rdlock(rw) == 0);
+      }
+    }
+    ~RWReadLockGuard() {
+      if (locked) {
+        pthread_rwlock_unlock(rw);
+      }
+    }
+  } readerLock(&papiRWLock, in_signal_handler);
+  if (!readerLock.locked) {
+    return localThreadValue->CounterValues;
+  }
   for (int comp=0; comp<TAU_PAPI_MAX_COMPONENTS; comp++) {
     if (localThreadValue->NumEvents[comp] > 0) { // if there were active counters for this component
       if (PAPI_read(localThreadValue->EventSet[comp], tmpCounters) != PAPI_OK)
@@ -601,6 +718,7 @@ int PapiLayer::reinitializePAPI() {
     RtsLayer::LockDB();
     if (papiInitialized) {
       TAU_VERBOSE("Reinitializing papi...");
+      invalidateThreadCaches();
       for(int i=0; i<ThePapiThreadList().size(); i++){
 	    PapiThreadValue* localThreadValue=getThreadValue(i);
         if (localThreadValue != NULL) {

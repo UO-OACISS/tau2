@@ -17,8 +17,10 @@
 #define _PAPI_LAYER_H_
 
 #ifdef TAU_PAPI
+#include <atomic>
 #include <mutex>
 #include <pthread.h>
+#include <stdint.h>
 // TODO Make this dynamically sized 
 #ifndef TAU_PAPI_MAX_COMPONENTS
 #define TAU_PAPI_MAX_COMPONENTS 16
@@ -60,6 +62,10 @@ public:
         return ThePapiThreadList()[tid];
   }   
 
+  static PapiThreadValue* getCachedThreadValue(int tid);
+  static void setCachedThreadValue(int tid, PapiThreadValue* tv);
+  static void invalidateThreadCaches(void);
+
 private:
   static int initializeSingleCounter();
   static int initializeThread(int tid);
@@ -84,8 +90,17 @@ private:
   
   static PapiThreadList & ThePapiThreadList();
   static std::mutex papiVectorMutex;
-  /* Reader-writer lock for PAPI operations: exclusive during
-   * initializeThread(), shared during getAllCounters() PAPI reads.
+  /* Monotonically increasing generation counter for the per-thread TLS cache
+   * of PapiThreadValue pointers. Bumped whenever ThePapiThreadList() entries
+   * are invalidated or freed (e.g., fork() / reinitializePAPI()) so every
+   * thread drops its cached pointer without locking. */
+  static std::atomic<uint64_t> papiGeneration;
+  /* Reader-writer lock serializing PAPI's internal EventSet table across
+   * threads: initializeThread() holds it exclusively while creating and
+   * starting EventSets (which can reallocate PAPI's global EventSet array),
+   * while getAllCounters() acquires a shared lock around PAPI_read(). In
+   * async signal context (EBS sampling), readers use tryrdlock to avoid
+   * blocking against a writer waiting on glibc's allocator lock.
    * Using pthread_rwlock_t for C++11 compatibility (std::shared_mutex is C++17). */
   static pthread_rwlock_t papiRWLock;
   static inline void checkPAPIVector(int tid){

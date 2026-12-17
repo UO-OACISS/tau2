@@ -659,6 +659,7 @@ void FunctionInfo::addPcSample(unsigned long *pcStack, int tid, double interval[
      * destructor. I think the best place for that is in the destructor for
      * the hash table. */
     accumulator = (TauPathAccumulator*)Tau_MemMgr_malloc(tid, sizeof(TauPathAccumulator));
+    if (accumulator == NULL) return;
     new (accumulator) TauPathAccumulator(1, interval);
 
     bool success = GetPathHistogram(tid)->insert(pcStack, *accumulator);//pathHistogram[tid]->insert(pcStack, *accumulator);//TODO: DYNAPROF

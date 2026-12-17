@@ -1,6 +1,7 @@
 #ifndef TAU_WINDOWS
 #include <Profile/Profiler.h>
 #include <Profile/TauMmapMemMgr.h>
+#include <Profile/TauSampling.h>
 
 #include <stdio.h>
 
@@ -73,6 +74,17 @@ struct TMMVector : public vector<TMMUnit*> {
 std::mutex TMMVectorMutex;
 static TMMVector TMMList;
 
+/* Per-thread TLS cache of the calling thread's TMMUnit*.
+ * TMMUnit entries in TMMList are append-only and never moved or freed during
+ * execution. Tau_MemMgr_malloc() is invoked from async EBS sampling signal
+ * handlers (FunctionInfo::addPcSample), while normal threads may grow TMMList
+ * via new/malloc under TMMVectorMutex. Caching the calling thread's own
+ * TMMUnit* in TLS avoids TMMVectorMutex on every allocation and prevents
+ * AB-BA deadlocks against glibc's malloc arena lock when SIGPROF interrupts
+ * malloc/realloc/free. */
+static thread_local TMMUnit *tlsTmmUnit = NULL;
+static thread_local int tlsTmmTid = -1;
+
 inline void checkTMMVector(int tid){
 	while(TMMList.size()<=tid){
     //std::lock_guard<std::mutex> guard(TMMVectorMutex);
@@ -80,6 +92,33 @@ inline void checkTMMVector(int tid){
     thread_TTM->memInfo = (TauMemMgrInfo*) malloc(TauEnv_get_env_memmgr_max_memblocks()*sizeof(TauMemMgrInfo));
 		TMMList.push_back(thread_TTM);
 	}
+}
+
+static inline TMMUnit* getMemUnit(int tid, bool allow_alloc) {
+  const bool is_self = (tid >= 0 && tid == RtsLayer::unsafeThreadId());
+  if (is_self && tlsTmmUnit != NULL && tlsTmmTid == tid) {
+    return tlsTmmUnit;
+  }
+  if (!allow_alloc) {
+    std::unique_lock<std::mutex> guard(TMMVectorMutex, std::try_to_lock);
+    if (!guard.owns_lock() || tid < 0 || (size_t)tid >= TMMList.size()) {
+      return NULL;
+    }
+    TMMUnit *unit = TMMList[tid];
+    if (is_self && unit != NULL) {
+      tlsTmmUnit = unit;
+      tlsTmmTid = tid;
+    }
+    return unit;
+  }
+  std::lock_guard<std::mutex> guard(TMMVectorMutex);
+  checkTMMVector(tid);
+  TMMUnit *unit = TMMList[tid];
+  if (is_self && unit != NULL) {
+    tlsTmmUnit = unit;
+    tlsTmmTid = tid;
+  }
+  return unit;
 }
 
 inline void freeTMMVector(){
@@ -91,14 +130,10 @@ inline void freeTMMVector(){
 }
 
 inline TauMemMgrSummary& getMemSummary(int tid){
-    std::lock_guard<std::mutex> guard(TMMVectorMutex);
-    checkTMMVector(tid);
-    return TMMList[tid]->memSummary;
+    return getMemUnit(tid, true)->memSummary;
 }
 inline TauMemMgrInfo& getMemInfo(int tid,int block){
-    std::lock_guard<std::mutex> guard(TMMVectorMutex);    
-    checkTMMVector(tid);
-    return TMMList[tid]->memInfo[block];
+    return getMemUnit(tid, true)->memInfo[block];
 }
 inline int getMemSumSize(){
   std::lock_guard<std::mutex> guard(TMMVectorMutex);
@@ -152,7 +187,7 @@ extern "C" void Tau_MemMgr_finalizeIfNecessary(void) {
   }
 }
 
-void *Tau_MemMgr_mmap(int tid, size_t size)
+static void *Tau_MemMgr_mmap_unit(TMMUnit *unit, size_t size)
 {
   int prot, flags, fd;
   void *addr;
@@ -182,24 +217,30 @@ void *Tau_MemMgr_mmap(int tid, size_t size)
     fprintf(stderr, "Tau_MemMgr_mmap: mmap failed\n");
     addr = NULL;
   } else {
-    int numBlocks = getMemSummary(tid).numBlocks;
-    getMemInfo(tid,numBlocks).start = (unsigned long)addr;
-    getMemInfo(tid,numBlocks).size = size;
-    getMemInfo(tid,numBlocks).low = (unsigned long)addr;
-    getMemInfo(tid,numBlocks).high = (unsigned long)addr + size;
-    getMemSummary(tid).numBlocks++;
-    //printf("********* %d: Incremented numblocks! %d\n", tid, memSummary[tid].numBlocks); fflush(stdout);
-    getMemSummary(tid).totalAllocatedMemory += size;
+    int numBlocks = unit->memSummary.numBlocks;
+    unit->memInfo[numBlocks].start = (unsigned long)addr;
+    unit->memInfo[numBlocks].size = size;
+    unit->memInfo[numBlocks].low = (unsigned long)addr;
+    unit->memInfo[numBlocks].high = (unsigned long)addr + size;
+    unit->memSummary.numBlocks++;
+    unit->memSummary.totalAllocatedMemory += size;
   }
 
-//  TAU_VERBOSE("Tau_MemMgr_mmap: tid=%d, size = %ld, fd = %d, addr = %p, blocks = %ld, used = %ld\n", tid, size, fd,
-//      addr, memSummary[tid].numBlocks, memSummary[tid].totalAllocatedMemory);
   return addr;
 }
 
-int Tau_MemMgr_findFit(int tid, size_t size)
+void *Tau_MemMgr_mmap(int tid, size_t size)
 {
-  int numBlocks = getMemSummary(tid).numBlocks;
+  TMMUnit *unit = getMemUnit(tid, Tau_sampling_in_handler() == 0);
+  if (unit == NULL) {
+    return NULL;
+  }
+  return Tau_MemMgr_mmap_unit(unit, size);
+}
+
+static int Tau_MemMgr_findFit_unit(TMMUnit *unit, size_t size)
+{
+  int numBlocks = unit->memSummary.numBlocks;
   size_t blockSize = TAU_MEMMGR_DEFAULT_BLOCKSIZE;
   // If the request bigger than the default size.
   if (size > TAU_MEMMGR_DEFAULT_BLOCKSIZE) {
@@ -208,22 +249,31 @@ int Tau_MemMgr_findFit(int tid, size_t size)
 
   // Hunt for an existing block with sufficient memory.
   for (int i = 0; i < numBlocks; i++) {
-    if (getMemInfo(tid,i).high - getMemInfo(tid,i).low > size) {
+    if (unit->memInfo[i].high - unit->memInfo[i].low > size) {
       return i;
     }
   }
 
   // Didn't find any suitable block. Attempt to acquire a new one.
   if (numBlocks < TauEnv_get_env_memmgr_max_memblocks()) {
-    if (!Tau_MemMgr_mmap(tid, blockSize)) {
+    if (!Tau_MemMgr_mmap_unit(unit, blockSize)) {
       return TAU_MEMMGR_MAP_CREATION_FAILED;
     }
     // return index to new block
-    return getMemSummary(tid).numBlocks - 1;
+    return unit->memSummary.numBlocks - 1;
   } else {
     printf("********* TAU_MEMMGR_MAX_MEMBLOCKS_REACHED\n Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
     return TAU_MEMMGR_MAX_MEMBLOCKS_REACHED;
   }
+}
+
+int Tau_MemMgr_findFit(int tid, size_t size)
+{
+  TMMUnit *unit = getMemUnit(tid, Tau_sampling_in_handler() == 0);
+  if (unit == NULL) {
+    return TAU_MEMMGR_MAP_CREATION_FAILED;
+  }
+  return Tau_MemMgr_findFit_unit(unit, size);
 }
 
 #ifdef USE_RECYCLER
@@ -277,9 +327,15 @@ void * Tau_MemMgr_malloc(int tid, size_t size)
   }
 #endif
 
+  const bool in_signal_handler = (Tau_sampling_in_handler() != 0);
+  TMMUnit *unit = getMemUnit(tid, !in_signal_handler);
+  if (unit == NULL) {
+    return NULL;
+  }
+
   // Find (and attempt to create) a suitably sized memory block
   size_t myRequest = (size + (TAU_MEMMGR_ALIGN-1)) & ~(TAU_MEMMGR_ALIGN-1);
-  int myBlock = Tau_MemMgr_findFit(tid, myRequest);
+  int myBlock = Tau_MemMgr_findFit_unit(unit, myRequest);
   if (myBlock < 0) {
     // failure.
     switch (myBlock) {
@@ -304,7 +360,7 @@ void * Tau_MemMgr_malloc(int tid, size_t size)
   // memset() each other's live allocations, which is the root cause of the
   // NULL-key corruption seen in contextMap.  On x86-64 this compiles to a
   // single `lock xadd` instruction; overhead is negligible.
-  TauMemMgrInfo& block = getMemInfo(tid, myBlock);
+  TauMemMgrInfo& block = unit->memInfo[myBlock];
   unsigned long oldLow = __atomic_fetch_add(&block.low, myRequest, __ATOMIC_RELAXED);
   void * addr = (void *)((oldLow + (TAU_MEMMGR_ALIGN-1)) & ~(TAU_MEMMGR_ALIGN-1));
 
