@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <mutex>
 #include <vector>
 #ifdef TAU_OPENMP
 #  include <omp.h>
@@ -167,37 +168,57 @@ extern "C" void ___rouent2(struct s1 *p) {
   int tid = Tau_get_local_tid();
   
   if (!p->isseen) {
-		RtsLayer::LockEnv();
-		/* Some routines like length__Q2_3std20char_traits__tm__2_cSFPCc are called
-			 before main and get called repeatedly when <iostream> and cout are used
-			 in a C++ application. We need to create a top level timer if necessary */
-  	char routine[2048];
-    snprintf (routine, sizeof(routine),  "%s [{%s} {%ld,0}]", p->rout, p->file, p->lineno);
-    char* modpos;
-    
-    /* fix opari output file names */
-    if ( (modpos = strstr(p->file, ".mod.")) != NULL ) {
-      strcpy(modpos, modpos+4);
+    /* Create the top-level timer outside any lock so we do not hold a lock
+     * across Tau_create_top_level_timer_if_necessary_task() / Tau_start_timer(). */
+    Tau_create_top_level_timer_if_necessary_task(tid);
+
+    /* Serialize first-time descriptor initialization with a dedicated mutex
+     * rather than RtsLayer::LockEnv() (tauDBMutex). Holding tauDBMutex across
+     * TAU_PROFILER_CREATE() / Tau_start_timer() inverts lock order against
+     * get_pure_map_mutex() and PapiLayer::papiRWLock. */
+    static std::mutex pgiInitMutex;
+    FunctionInfo *fi = NULL;
+    {
+      std::lock_guard<std::mutex> lock(pgiInitMutex);
+      if (!p->isseen) {
+        char routine[2048];
+        snprintf (routine, sizeof(routine),  "%s [{%s} {%ld,0}]", p->rout, p->file, p->lineno);
+        char* modpos;
+
+        /* fix opari output file names */
+        if ( (modpos = strstr(p->file, ".mod.")) != NULL ) {
+          strcpy(modpos, modpos+4);
+        }
+        void *vp;
+        TAU_PROFILER_CREATE(vp, routine, "", TAU_DEFAULT);
+        fi = (FunctionInfo *)vp;
+        p->rid = Tau_get_function_index_in_DB(fi);
+        if (!(fi->GetProfileGroup() & RtsLayer::TheProfileMask())) {
+          p->isseen = ROUTINE_THROTTLED;
+        } else {
+          p->isseen = ROUTINE_CREATED;
+        }
+      }
     }
-		void *vp;
-		if (!p->isseen) {
-			Tau_create_top_level_timer_if_necessary_task(tid); 
-			TAU_PROFILER_CREATE(vp, routine, "", TAU_DEFAULT);
-			FunctionInfo *fi = (FunctionInfo *)vp;
-			p->rid = Tau_get_function_index_in_DB(fi);
-			Tau_start_timer(fi, 0, Tau_get_thread());
-			if (!(fi->GetProfileGroup() & RtsLayer::TheProfileMask())) {
-				Tau_ignore_count(tid)++; // the rouent2 shouldn't call stop
-				p->isseen = ROUTINE_THROTTLED;	
-			}
-			else {
-				p->isseen = ROUTINE_CREATED;
-			}
-		}
-		RtsLayer::UnLockEnv();
-	} // seen this routine before, no need to create another FunctionInfo object.
-	else 
-	{
+
+    if (fi == NULL) {
+      if (p->isseen == ROUTINE_THROTTLED) {
+        Tau_ignore_count(tid)++; // the rouent2 shouldn't call stop
+        return;
+      }
+      RtsLayer::LockDB();
+      fi = (FunctionInfo*)(TheFunctionDB()[p->rid]);
+      RtsLayer::UnLockDB();
+    }
+
+    Tau_start_timer(fi, 0, Tau_get_thread());
+    if (!(fi->GetProfileGroup() & RtsLayer::TheProfileMask())) {
+      Tau_ignore_count(tid)++; // the rouent2 shouldn't call stop
+      p->isseen = ROUTINE_THROTTLED;
+    }
+  } // seen this routine before, no need to create another FunctionInfo object.
+  else
+  {
     if (p->isseen == ROUTINE_THROTTLED) {
       Tau_ignore_count(tid)++; // the rouent2 shouldn't call stop
       return;
