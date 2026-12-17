@@ -10,6 +10,7 @@
 
 #include <vector>
 #include <map>
+#include <atomic>
 #include <mutex>
 
 #include <Profile/TauEnv.h>
@@ -274,9 +275,6 @@ static int Tau_MemMgr_findFit_unit(TMMUnit *unit, size_t size)
     // return index to new block
     return unit->memSummary.numBlocks - 1;
   } else {
-    if (!Tau_sampling_in_handler()) {
-      printf("********* TAU_MEMMGR_MAX_MEMBLOCKS_REACHED\n Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
-    }
     return TAU_MEMMGR_MAX_MEMBLOCKS_REACHED;
   }
 }
@@ -351,21 +349,40 @@ void * Tau_MemMgr_malloc(int tid, size_t size)
   size_t myRequest = (size + (TAU_MEMMGR_ALIGN-1)) & ~(TAU_MEMMGR_ALIGN-1);
   int myBlock = Tau_MemMgr_findFit_unit(unit, myRequest);
   if (myBlock < 0) {
-    // failure. Avoid stdio in async signal handler context.
+    // failure. Avoid stdio in async signal handler context; print once in
+    // normal context to avoid flooding the console on pool exhaustion.
     if (!in_signal_handler) {
+      static std::atomic<bool> warnedMmapFailed(false);
+      static std::atomic<bool> warnedMaxBlocks(false);
+      static std::atomic<bool> warnedUnknown(false);
       switch (myBlock) {
       case TAU_MEMMGR_MAP_CREATION_FAILED:
-        printf("Tau_MemMgr_malloc: MMAP FAILED!\n");
+        if (!warnedMmapFailed.exchange(true, std::memory_order_relaxed)) {
+          fprintf(stderr, "Tau_MemMgr_malloc: MMAP FAILED! (further occurrences omitted)\n");
+        } else {
+          TAU_VERBOSE("Tau_MemMgr_malloc: MMAP FAILED!\n");
+        }
         break;
       case TAU_MEMMGR_MAX_MEMBLOCKS_REACHED:
-        printf("Tau_MemMgr_malloc: MMAP MAX MEMBLOCKS REACHED!\n");
-        printf("Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
+        if (!warnedMaxBlocks.exchange(true, std::memory_order_relaxed)) {
+          fprintf(stderr,
+                  "Tau_MemMgr_malloc: MMAP MAX MEMBLOCKS REACHED! Current is %d, "
+                  "increase environment variable TAU_MEMMGR_MAX_BLOCKS "
+                  "(further occurrences omitted)\n",
+                  TauEnv_get_env_memmgr_max_memblocks());
+        } else {
+          TAU_VERBOSE("Tau_MemMgr_malloc: MMAP MAX MEMBLOCKS REACHED! (current=%d)\n",
+                      TauEnv_get_env_memmgr_max_memblocks());
+        }
         break;
       default:
-        printf("Tau_MemMgr_malloc: UNKNOWN ERROR!\n");
+        if (!warnedUnknown.exchange(true, std::memory_order_relaxed)) {
+          fprintf(stderr, "Tau_MemMgr_malloc: UNKNOWN ERROR! (further occurrences omitted)\n");
+        } else {
+          TAU_VERBOSE("Tau_MemMgr_malloc: UNKNOWN ERROR!\n");
+        }
         break;
       }
-      fflush(stdout);
     }
     return NULL;
   }

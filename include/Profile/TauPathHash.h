@@ -251,7 +251,7 @@ void TauPathHashTable<T>::growTable(int tid) {
     return;
   }
   int oldSize = tableSize;
-  int newSize = tableSize * (2 + 1);
+  int newSize = (tableSize * 2) + 1;
   struct HashElement **newTable =
     (struct HashElement **)Tau_MemMgr_malloc(tid,
 					     sizeof(struct HashElement *)*newSize);
