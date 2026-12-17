@@ -20,10 +20,11 @@
 #include <Profile/TauIoWrap.h>
 #include <Profile/TauPin.h>
 #include <stdio.h>
+#include <atomic>
+#include <mutex>
 #include <vector>
 #include <deque>
 #include <utility>
-#include <sstream>
 #include <string>
 #ifndef TAU_WINDOWS
 #include <sys/time.h>
@@ -33,7 +34,19 @@
 using namespace std;
 using namespace tau;
 
+/* Leaf lock protecting TheIoWrapEvents() and TheFidMap(). Must never be held
+ * across TAU API calls that acquire other locks (e.g. Tau_get_context_userevent
+ * or RtsLayer::LockDB) to prevent lock-order inversions. Initialized before
+ * TheIoWrapEvents() and TheFidMap() so it outlives them during teardown. */
+static std::mutex & TheIoWrapMutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
 struct TauFidMap : public std::map<int, const char *> {
+    TauFidMap() {
+        (void)TheIoWrapMutex();
+    }
     ~TauFidMap() {
         Tau_destructor_trigger();
     }
@@ -44,15 +57,20 @@ TauFidMap & TheFidMap() {
     return fidMap;
 }
 
+static std::atomic<int> lightsOut{0};
+
 const char * Tau_get_pathname_from_fid(int fid) {
     static const char * empty = "";
-    if (fid == 0) {
+    if (fid == 0 || lightsOut.load(std::memory_order_acquire)) {
         return empty;
     }
-    if (TheFidMap().count(fid) == 0) {
+    std::lock_guard<std::mutex> lock(TheIoWrapMutex());
+    TauFidMap const & fidMap = TheFidMap();
+    TauFidMap::const_iterator it = fidMap.find(fid);
+    if (it == fidMap.end()) {
         return empty;
     }
-    return TheFidMap()[fid];
+    return it->second;
 }
 
 
@@ -74,14 +92,14 @@ void * global_bytes_read = 0;
  * IOvector subclasses vector to provide custom constructor/destructor
  * to enable/disable wrapping
  ********************************************************************/
-static int lightsOut = 0;
 struct IOvector : public vector<AtomicEventDB>
 {
   IOvector(int farg) : vector<AtomicEventDB>(farg) {
-    lightsOut = 0;
+    (void)TheIoWrapMutex();
+    lightsOut.store(0, std::memory_order_release);
   }
   ~IOvector() {
-    lightsOut = 1;
+    lightsOut.store(1, std::memory_order_release);
   }
 };
 
@@ -113,7 +131,7 @@ int Tau_iowrap_checkPassThrough()
 {
 
     /* Volitile checks. These must be evaluatd every time*/
-    if (lightsOut || (Tau_global_get_insideTAU() > 0)) {
+    if (lightsOut.load(std::memory_order_relaxed) || (Tau_global_get_insideTAU() > 0)) {
         return 1;
     }
 
@@ -149,37 +167,60 @@ int Tau_iowrap_checkPassThrough()
 extern "C"
 void Tau_iowrap_registerEvents(int fid, const char *pathname)
 {
+  if (lightsOut.load(std::memory_order_acquire)) {
+    return;
+  }
+
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  RtsLayer::LockDB();
-  // save the pathname so we can look it up later
-  TheFidMap()[fid] = strdup(pathname);
-
-  IOvector & iowrap_events = TheIoWrapEvents();
-  dprintf("Asked to register %d with %s (current size=%d)\n", fid, pathname, TheIoWrapEvents()[0].size());
-  fid++;    // skip the "unknown" descriptor
-
+  /* Resolve context user events and duplicate the pathname BEFORE taking
+   * TheIoWrapMutex(). Tau_get_context_userevent() acquires its own mutex
+   * and then RtsLayer::LockDB(); holding RtsLayer::LockDB() or another lock
+   * across it causes an AB-BA deadlock with concurrent callers of
+   * Tau_get_context_userevent(). */
+  const char *path_copy = strdup(pathname);
+  void *events[NUM_EVENTS];
+  size_t path_len = strlen(pathname);
   for (int i = 0; i < NUM_EVENTS; i++) {
-    TauUserEvent *unknown_ptr = 0;
-    if (iowrap_events[i].size() > 0) {
-      unknown_ptr = iowrap_events[i][0];
-    }
-    while ((int)(iowrap_events[i].size()) <= fid) {
-      iowrap_events[i].push_back(unknown_ptr);
-      if ((int)(iowrap_events[i].size() - 1) != fid) {
-        dprintf("Registering %d with unknown\n", iowrap_events[i].size() - 2);
-      }
-    }
-    void *event = 0;
-    std::stringstream ss;
-    ss << iowrap_event_names[i] << " <file=" << pathname << ">";
-    std::string ename(ss.str());
-    Tau_get_context_userevent(&event, ename.c_str());
-    iowrap_events[i][fid] = (TauUserEvent*)event;
+    events[i] = 0;
+    std::string ename;
+    ename.reserve(strlen(iowrap_event_names[i]) + 8 + path_len);
+    ename.append(iowrap_event_names[i]);
+    ename.append(" <file=");
+    ename.append(pathname, path_len);
+    ename.push_back('>');
+    Tau_get_context_userevent(&events[i], ename.c_str());
   }
-  dprintf("Registering %d with %s\n", fid - 1, pathname);
-  RtsLayer::UnLockDB();
+
+  {
+    std::lock_guard<std::mutex> lock(TheIoWrapMutex());
+    if (lightsOut.load(std::memory_order_relaxed)) {
+      free(const_cast<char *>(path_copy));
+      return;
+    }
+    // save the pathname so we can look it up later
+    TheFidMap()[fid] = path_copy;
+
+    IOvector & iowrap_events = TheIoWrapEvents();
+    dprintf("Asked to register %d with %s (current size=%d)\n", fid, pathname, iowrap_events[0].size());
+    int idx = fid + 1;    // skip the "unknown" descriptor
+
+    for (int i = 0; i < NUM_EVENTS; i++) {
+      TauUserEvent *unknown_ptr = 0;
+      if (iowrap_events[i].size() > 0) {
+        unknown_ptr = iowrap_events[i][0];
+      }
+      while ((int)(iowrap_events[i].size()) <= idx) {
+        iowrap_events[i].push_back(unknown_ptr);
+        if ((int)(iowrap_events[i].size() - 1) != idx) {
+          dprintf("Registering %d with unknown\n", iowrap_events[i].size() - 2);
+        }
+      }
+      iowrap_events[i][idx] = (TauUserEvent*)events[i];
+    }
+  }
+  dprintf("Registering %d with %s\n", fid, pathname);
 }
 
 /*********************************************************************
@@ -187,10 +228,17 @@ void Tau_iowrap_registerEvents(int fid, const char *pathname)
  ********************************************************************/
 extern "C" void Tau_iowrap_unregisterEvents(unsigned int fid)
 {
+  if (lightsOut.load(std::memory_order_acquire)) {
+    return;
+  }
+
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  RtsLayer::LockDB();
+  std::lock_guard<std::mutex> lock(TheIoWrapMutex());
+  if (lightsOut.load(std::memory_order_relaxed)) {
+    return;
+  }
 
   IOvector & iowrap_events = TheIoWrapEvents();
   dprintf("Un-registering %d\n", fid);
@@ -206,7 +254,6 @@ extern "C" void Tau_iowrap_unregisterEvents(unsigned int fid)
     }
     iowrap_events[i][fid] = unknown_ptr;
   }
-  RtsLayer::UnLockDB();
 }
 
 /*********************************************************************
@@ -215,10 +262,17 @@ extern "C" void Tau_iowrap_unregisterEvents(unsigned int fid)
  ********************************************************************/
 extern "C" void Tau_iowrap_dupEvents(unsigned int oldfid, unsigned int newfid)
 {
+  if (lightsOut.load(std::memory_order_acquire)) {
+    return;
+  }
+
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  RtsLayer::LockDB();
+  std::lock_guard<std::mutex> lock(TheIoWrapMutex());
+  if (lightsOut.load(std::memory_order_relaxed)) {
+    return;
+  }
 
   IOvector & iowrap_events = TheIoWrapEvents();
   dprintf("dup (old=%d, new=%d)\n", oldfid, newfid);
@@ -226,12 +280,12 @@ extern "C" void Tau_iowrap_dupEvents(unsigned int oldfid, unsigned int newfid)
   newfid++;
 
   for (int i = 0; i < NUM_EVENTS; i++) {
+    TauUserEvent *unknown_ptr = iowrap_events[i].empty() ? 0 : iowrap_events[i][0];
     while (iowrap_events[i].size() <= newfid) {
-      iowrap_events[i].push_back(0);
+      iowrap_events[i].push_back(unknown_ptr);
     }
-    iowrap_events[i][newfid] = iowrap_events[i][oldfid];
+    iowrap_events[i][newfid] = (oldfid < iowrap_events[i].size()) ? iowrap_events[i][oldfid] : unknown_ptr;
   }
-  RtsLayer::UnLockDB();
 }
 
 /*********************************************************************
@@ -239,62 +293,70 @@ extern "C" void Tau_iowrap_dupEvents(unsigned int oldfid, unsigned int newfid)
  ********************************************************************/
 extern "C" void Tau_iowrap_checkInit()
 {
-  static int init = 0;
+  static std::atomic<bool> init_done{false};
+  static std::mutex init_mutex;
   static thread_local bool seen{false};
-  if (init) {
-    // Never explicitly register the main thread: it is implicitly TAU thread 0,
-    // and calling Tau_register_thread() on it here would hand it a different,
-    // non-zero thread id partway through execution (e.g. after a pthread created
-    // via the wrapped pthread_create() happened to perform I/O first and consumed
-    // this one-time initialization). That would desync any timers already pushed
-    // under the implicit id 0 from timers/stops looked up under the new id.
-    if (!seen) {
-        seen = true;
-        if (!iowrap_is_main_thread &&
-            Tau_init_check_initialized() && !Tau_global_getLightsOut()) {
-            /* Set seen=true before calling functions that may trigger IO.  Without
-             * this guard, any IO intercepted during Tau_register_thread() (e.g.
-             * from the TAU_VERBOSE call inside it) would re-enter this function
-             * with seen=false, causing infinite recursion and a stack overflow.
-             * Also increment insideTAU so that any such IO passes straight through
-             * the wrapper without being tracked during thread registration. */
-            Tau_global_incr_insideTAU();
-            Tau_register_thread();
-            Tau_global_decr_insideTAU();
-            Tau_create_top_level_timer_if_necessary();
-        }
-    }
+
+  if (seen) {
     return;
   }
-  init = 1;
+
+  if (!init_done.load(std::memory_order_acquire)) {
+    bool did_init = false;
+    {
+      /* Hold insideTAU > 0 before taking init_mutex so any nested I/O emitted
+       * during Tau_init_initializeTAU() or event registration passes straight
+       * through checkPassThrough() instead of re-entering init_mutex or reading
+       * partially populated IOvector entries. */
+      TauInternalFunctionGuard protects_this_function;
+      std::lock_guard<std::mutex> lock(init_mutex);
+      if (!init_done.load(std::memory_order_relaxed)) {
+        global_write_bandwidth = 0;
+        global_read_bandwidth = 0;
+        global_bytes_written = 0;
+        global_bytes_read = 0;
+
+        Tau_init_initializeTAU();
+        Tau_iowrap_registerEvents(-1, "unknown");
+        Tau_iowrap_registerEvents(0, "stdin");
+        Tau_iowrap_registerEvents(1, "stdout");
+        Tau_iowrap_registerEvents(2, "stderr");
+        Tau_get_context_userevent(&global_write_bandwidth, "Write Bandwidth (MB/s)");
+        Tau_get_context_userevent(&global_read_bandwidth, "Read Bandwidth (MB/s)");
+        Tau_get_context_userevent(&global_bytes_written, "Bytes Written");
+        Tau_get_context_userevent(&global_bytes_read, "Bytes Read");
+
+        init_done.store(true, std::memory_order_release);
+        did_init = true;
+      }
+    }
+    if (did_init) {
+      seen = true;
+      Tau_create_top_level_timer_if_necessary();
+      return;
+    }
+  }
+
+  // Never explicitly register the main thread: it is implicitly TAU thread 0,
+  // and calling Tau_register_thread() on it here would hand it a different,
+  // non-zero thread id partway through execution (e.g. after a pthread created
+  // via the wrapped pthread_create() happened to perform I/O first and consumed
+  // this one-time initialization). That would desync any timers already pushed
+  // under the implicit id 0 from timers/stops looked up under the new id.
   seen = true;
-
-  global_write_bandwidth = 0;
-  global_read_bandwidth = 0;
-  global_bytes_written = 0;
-  global_bytes_read = 0;
-
-  /* Block write() re-entrancy while the per-FD event vectors are being
-   * populated.  Tau_init_initializeTAU() may emit TAU_VERBOSE output (via
-   * fprintf/write) before registerEvents has run.  If TAU was already
-   * initialized (e.g. via static constructors before main()), both
-   * Tau_init_initializingTAU() and !Tau_init_check_initialized() are false,
-   * so checkPassThrough would allow those nested writes through.  They would
-   * then call getEvent() on an empty IOvector, causing undefined behaviour
-   * and a NULL dereference.  Holding insideTAU > 0 makes checkPassThrough
-   * return 1 (bypass) for the duration of the initialisation. */
-  Tau_global_incr_insideTAU();
-  Tau_init_initializeTAU();
-  Tau_iowrap_registerEvents(-1, "unknown");
-  Tau_iowrap_registerEvents(0, "stdin");
-  Tau_iowrap_registerEvents(1, "stdout");
-  Tau_iowrap_registerEvents(2, "stderr");
-  Tau_get_context_userevent(&global_write_bandwidth, "Write Bandwidth (MB/s)");
-  Tau_get_context_userevent(&global_read_bandwidth, "Read Bandwidth (MB/s)");
-  Tau_get_context_userevent(&global_bytes_written, "Bytes Written");
-  Tau_get_context_userevent(&global_bytes_read, "Bytes Read");
-  Tau_global_decr_insideTAU();
-  Tau_create_top_level_timer_if_necessary();
+  if (!iowrap_is_main_thread &&
+      Tau_init_check_initialized() && !Tau_global_getLightsOut()) {
+    /* Set seen=true before calling functions that may trigger IO.  Without
+     * this guard, any IO intercepted during Tau_register_thread() (e.g.
+     * from the TAU_VERBOSE call inside it) would re-enter this function
+     * with seen=false, causing infinite recursion and a stack overflow.
+     * Also increment insideTAU so that any such IO passes straight through
+     * the wrapper without being tracked during thread registration. */
+    Tau_global_incr_insideTAU();
+    Tau_register_thread();
+    Tau_global_decr_insideTAU();
+    Tau_create_top_level_timer_if_necessary();
+  }
 }
 
 /*********************************************************************
@@ -302,20 +364,32 @@ extern "C" void Tau_iowrap_checkInit()
  ********************************************************************/
 extern "C" void *Tau_iowrap_getEvent(event_type type, unsigned int fid)
 {
-  IOvector const & iowrap_events = TheIoWrapEvents();
-  fid++;    // skip the "unknown" descriptor
-
-  if (fid >= iowrap_events[(int)type].size()) {
-    dprintf("************** unknown fid! %d\n", fid - 1);
-    fid = 0;    // use the "unknown" descriptor
-  }
-  /* Guard against the window between init=1 being set and registerEvents
-   * completing: if the vector is still empty, return NULL rather than
-   * invoking undefined behaviour on an empty std::vector. */
-  if (iowrap_events[(int)type].empty()) {
+  if (lightsOut.load(std::memory_order_acquire)) {
     return NULL;
   }
-  return iowrap_events[(int)type][fid];
+
+  void *event = NULL;
+  bool unknown = false;
+  {
+    std::lock_guard<std::mutex> lock(TheIoWrapMutex());
+    if (lightsOut.load(std::memory_order_relaxed)) {
+      return NULL;
+    }
+    IOvector const & iowrap_events = TheIoWrapEvents();
+    unsigned int idx = fid + 1;    // skip the "unknown" descriptor
+
+    if (idx >= iowrap_events[(int)type].size()) {
+      unknown = true;
+      idx = 0;    // use the "unknown" descriptor
+    }
+    if (!iowrap_events[(int)type].empty()) {
+      event = iowrap_events[(int)type][idx];
+    }
+  }
+  if (unknown) {
+    dprintf("************** unknown fid! %u\n", fid);
+  }
+  return event;
 }
 
 enum io_event_kind {
