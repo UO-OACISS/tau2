@@ -1361,14 +1361,10 @@ void * Tau_monitoring_plugin_threaded_function(void* data) {
         }
         if (should_exit) { break; }
         periodic_index++;
-        tp.tv_usec = tp.tv_usec + (nanoseconds/1000);
-        // check for overflow
-        if (tp.tv_usec >= ONE_MILLION){
-            tp.tv_usec = tp.tv_usec - ONE_MILLION;
-            seconds = seconds + 1;
-        }
-        // add our seconds of delay
-        tp.tv_sec  = (tp.tv_sec + seconds);
+        // Advance baseline directly from the already-normalized wake time ts
+        // to avoid double-counting sub-second carry into seconds.
+        tp.tv_sec = ts.tv_sec;
+        tp.tv_usec = ts.tv_nsec / 1000;
     }
     if (get_my_rank() == 0) TAU_VERBOSE("TAU Monitoring thread exiting...\n"); fflush(stderr);
 
