@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <signal.h>
+#include <atomic>
 //#if !defined(TAU_WINDOWS) && !defined(TAU_ANDROID)
 //#include <ucontext.h>
 //#endif //TAU_WINDOWS
@@ -354,8 +355,49 @@ static void tauToggleInstrumentationHandler(int sig)
   }
 }
 
+/* File-scope atomic so first access inside a signal handler never invokes
+ * C++ static-local __cxa_guard_acquire (which is not async-signal-safe). */
+static std::atomic<int> tau_in_backtrace_handler(0);
+
 static void tauBacktraceHandler(int sig, siginfo_t *si, void *context)
 {
+  /* Guard against re-entry or concurrent fatal signals while profile/backtrace
+   * teardown is in progress, and restore default disposition immediately so a
+   * second delivery terminates cleanly instead of re-entering a hung handler. */
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  sigaction(sig, &dfl, NULL);
+
+  if (tau_in_backtrace_handler.exchange(1, std::memory_order_acq_rel) != 0) {
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+#if defined(PTHREADS) || defined(TAU_OPENMP)
+    pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+#else
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+#endif
+    raise(sig);
+    _exit(128 + sig);
+  }
+
+  /* Arm an async-signal-safe SIGALRM watchdog before invoking TAU routines
+   * that acquire mutexes (e.g. TAU_REGISTER_CONTEXT_EVENT / TAU_PROFILE_EXIT).
+   * If the process was already deadlocked on a TAU or allocator lock when this
+   * signal arrived, the watchdog forces termination instead of hanging. */
+  sigaction(SIGALRM, &dfl, NULL);
+  sigset_t alrm_unblock;
+  sigemptyset(&alrm_unblock);
+  sigaddset(&alrm_unblock, SIGALRM);
+#if defined(PTHREADS) || defined(TAU_OPENMP)
+  pthread_sigmask(SIG_UNBLOCK, &alrm_unblock, NULL);
+#else
+  sigprocmask(SIG_UNBLOCK, &alrm_unblock, NULL);
+#endif
+  alarm(15);
+
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
