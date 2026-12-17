@@ -533,6 +533,13 @@ extern "C"
 int tau_pthread_join_wrapper(pthread_join_p pthread_join_call,
     pthread_t thread, void ** retval)
 {
+  // If we are already inside a TAU function (e.g., END_OF_EXECUTION plugin
+  // callbacks invoked during TauProfiler_StoreData / teardown), pass through
+  // without starting or stopping a re-entrant timer on the unwinding stack.
+  if (Tau_global_get_insideTAU() > 0) {
+    return pthread_join_call(thread, retval);
+  }
+
   TauInternalFunctionGuard protects_this_function;
   PthreadLayer::InitializeThreadData();
   bool * wrapped = (bool*)pthread_getspecific(wrapper_flags_key);
@@ -574,6 +581,10 @@ extern "C"
 int tau_pthread_barrier_wait_wrapper(pthread_barrier_wait_p pthread_barrier_wait_call,
     pthread_barrier_t * barrier)
 {
+  if (Tau_global_get_insideTAU() > 0) {
+    return pthread_barrier_wait_call(barrier);
+  }
+
   TauInternalFunctionGuard protects_this_function;
   PthreadLayer::InitializeThreadData();
   bool * wrapped = (bool*)pthread_getspecific(wrapper_flags_key);
