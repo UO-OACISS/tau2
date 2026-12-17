@@ -17,6 +17,7 @@
 #define UNUSED(_x_) (void)(_x_)
 
 extern "C" bool Tau_MemMgr_initIfNecessary(void);
+extern "C" void Tau_MemMgr_initThread(int tid);
 extern "C" void *Tau_MemMgr_mmap(int tid, std::size_t size);
 extern "C" void *Tau_MemMgr_malloc(int tid, std::size_t size);
 extern "C" void Tau_MemMgr_free(int tid, void *addr, std::size_t size);

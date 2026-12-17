@@ -335,13 +335,33 @@ public:
   inline TauPathHashTable<TauPathAccumulator>* GetPathHistogram(int tid){//TODO: DYNAPROF
     return getFunctionMetric(tid)->pathHistogram;
   }
+  inline TauPathHashTable<TauPathAccumulator>* GetPathHistogramSignalSafe(unsigned int tid) {
+    // Non-blocking, allocation-free lookup for async sampling signal handlers.
+    // Reads the TLS cache without mutating it, and falls back to try_to_lock on
+    // fInfoVectorMutex without growing FMetricList or allocating.
+    if (use_metric_tls.load(std::memory_order_relaxed) &&
+        !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified &&
+        tid == (unsigned int)RtsLayer::unsafeThreadId()) {
+      if (MetricThreadCache.size() > function_info_id) {
+        FunctionMetrics *m = MetricThreadCache.operator[](function_info_id);
+        if (m != NULL) {
+          return m->pathHistogram;
+        }
+      }
+    }
+    std::unique_lock<std::mutex> guard(fInfoVectorMutex, std::try_to_lock);
+    if (!guard.owns_lock() || tid >= FMetricList.size() || FMetricList[tid] == NULL) {
+      return NULL;
+    }
+    return FMetricList[tid]->pathHistogram;
+  }
   inline int getPathHistogramSize()
   {
 	return FMetricList.size();
   }
 
   /* EBS Sampling Profiles */
-  void addPcSample(unsigned long *pc, int tid, double interval[TAU_MAX_COUNTERS]);
+  bool addPcSample(unsigned long *pc, int tid, double interval[TAU_MAX_COUNTERS]);
 //#endif /* _AIX */
 #endif // TAU_WINDOWS
 

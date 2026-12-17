@@ -56,6 +56,7 @@ using namespace std;
 #include <Profile/TauInit.h>
 #include <Profile/TauUtil.h>
 #include <Profile/TauPin.h>
+#include <Profile/TauSampling.h>
 
 #include <Profile/TauPluginInternals.h>
 
@@ -642,12 +643,13 @@ char const * FunctionInfo::GetFullName()
 
 #ifndef TAU_WINDOWS
 //#ifndef _AIX
-void FunctionInfo::addPcSample(unsigned long *pcStack, int tid, double interval[TAU_MAX_COUNTERS])
+bool FunctionInfo::addPcSample(unsigned long *pcStack, int tid, double interval[TAU_MAX_COUNTERS])
 {
-  // Add to the mmap-ed histogram. We start with a temporary conversion. This
-  //   becomes unnecessary once we stop using the vector.
-  if (GetPathHistogram(tid) == NULL) return;
-  TauPathAccumulator * accumulator = GetPathHistogram(tid)->get(pcStack);
+  // Use the non-blocking signal-safe lookup so an async sample cannot
+  // deadlock on fInfoVectorMutex or allocate in signal context.
+  TauPathHashTable<TauPathAccumulator> *histogram = GetPathHistogramSignalSafe(tid);
+  if (histogram == NULL) return false;
+  TauPathAccumulator * accumulator = histogram->get(pcStack);
   if (accumulator == NULL) {
     /* KAH - Whoops!! We can't call "new" here, because malloc is not
      * safe in signal handling. therefore, use the special memory
@@ -659,12 +661,15 @@ void FunctionInfo::addPcSample(unsigned long *pcStack, int tid, double interval[
      * destructor. I think the best place for that is in the destructor for
      * the hash table. */
     accumulator = (TauPathAccumulator*)Tau_MemMgr_malloc(tid, sizeof(TauPathAccumulator));
-    if (accumulator == NULL) return;
+    if (accumulator == NULL) return false;
     new (accumulator) TauPathAccumulator(1, interval);
 
-    bool success = GetPathHistogram(tid)->insert(pcStack, *accumulator);//pathHistogram[tid]->insert(pcStack, *accumulator);//TODO: DYNAPROF
+    bool success = histogram->insert(pcStack, *accumulator);
     if (!success) {
-      fprintf(stderr, "addPcSample: Failed to insert sample.\n");
+      if (!Tau_sampling_in_handler()) {
+        fprintf(stderr, "addPcSample: Failed to insert sample.\n");
+      }
+      return false;
     }
   } else {
     accumulator->count++;
@@ -672,6 +677,7 @@ void FunctionInfo::addPcSample(unsigned long *pcStack, int tid, double interval[
       accumulator->accumulator[i] += interval[i];
     }
   }
+  return true;
 }
 //#endif // _AIX
 #endif // TAU_WINDOWS

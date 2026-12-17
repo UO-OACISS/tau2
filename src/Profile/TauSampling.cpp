@@ -88,6 +88,7 @@
 #include <stdlib.h>
 #include <strings.h>
 #include <stdint.h>
+#include <atomic>
 #include <mutex>
 #include <cinttypes>
 
@@ -386,6 +387,8 @@ struct tau_sampling_flags {
   long long numSamples;
   long long samplesDroppedTau;
   long long samplesDroppedSuspended;
+  long long samplesDroppedNoTimer;
+  long long samplesDroppedAlloc;
   // save the previous timestamp so that we can increment the accumulator
   // each time we get a sample
   double previousTimestamp[TAU_MAX_COUNTERS];
@@ -394,6 +397,7 @@ struct tau_sampling_flags {
 
   tau_sampling_flags() : samplingEnabled(0), suspendSampling(0), 
     numSamples(0), samplesDroppedTau(0), samplesDroppedSuspended(0), 
+    samplesDroppedNoTimer(0), samplesDroppedAlloc(0),
     previousTimestamp(), ebsTrace(NULL) {
     
   };
@@ -904,6 +908,10 @@ void Tau_sampling_handle_sampleTrace(void *pc, ucontext_t *context, int tid)
 
   TauSamplingRecord theRecord;
   Profiler *profiler = TauInternal_CurrentProfiler(tid);
+  if (profiler == NULL) {
+    tau_sampling_flags()->samplesDroppedNoTimer++;
+    return;
+  }
 
   struct timeval tp;
   gettimeofday(&tp, 0);
@@ -1685,6 +1693,20 @@ void Tau_sampling_finalizeProfile(int tid)
   snprintf(tmpstr, sizeof(tmpstr),  "%lld", tau_sampling_flags_by_tid(tid)->samplesDroppedSuspended);
   TAU_METADATA(tmpname, tmpstr);
 
+  long long droppedNoTimer = tau_sampling_flags_by_tid(tid)->samplesDroppedNoTimer;
+  if (droppedNoTimer > 0) {
+    snprintf(tmpname, sizeof(tmpname),  "TAU_EBS_SAMPLES_DROPPED_NO_TIMER_%d", tid);
+    snprintf(tmpstr, sizeof(tmpstr),  "%lld", droppedNoTimer);
+    TAU_METADATA(tmpname, tmpstr);
+  }
+
+  long long droppedAlloc = tau_sampling_flags_by_tid(tid)->samplesDroppedAlloc;
+  if (droppedAlloc > 0) {
+    snprintf(tmpname, sizeof(tmpname),  "TAU_EBS_SAMPLES_DROPPED_ALLOC_%d", tid);
+    snprintf(tmpstr, sizeof(tmpstr),  "%lld", droppedAlloc);
+    TAU_METADATA(tmpname, tmpstr);
+  }
+
   while (!candidates.empty()) {
     CallSiteCandidate * tmp = candidates.back();
     candidates.pop_back();
@@ -1696,22 +1718,11 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
 
   Profiler * profiler = TauInternal_CurrentProfiler(tid);
   if (profiler == NULL) {
-    Tau_create_top_level_timer_if_necessary_task(tid);
-    profiler = TauInternal_CurrentProfiler(tid);
-	if (profiler == NULL) {
-      if (TauEnv_get_ebs_enabled_tau()) {
-	    // if we are sampling to measure TAU, the profile might not be done yet
-	    return;
-      } else if (collectingSamples == 0) {
-	    // Are we wrapping up?
-	    return;
-	  } else {
-	    printf("STILL no top level timer on thread %d!\n", tid);
-	    fflush(stdout);
-        abort();
-	    exit(999);
-	  }
-	}
+    /* Drop samples arriving before the top-level timer is active (or after
+     * teardown); creating a top-level timer requires non-recursive mutexes
+     * and heap allocation, which are unsafe in signal context. */
+    tau_sampling_flags()->samplesDroppedNoTimer++;
+    return;
   }
 
   // ok to be temporary. Hash table on the other end will copy the details.
@@ -1742,9 +1753,10 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
     samplingContext = profiler->ThisFunction;
   }
 
-#ifndef __NEC__
-  TAU_ASSERT(samplingContext != NULL, "samplingContext == NULL!");
-#endif
+  if (samplingContext == NULL) {
+    tau_sampling_flags()->samplesDroppedNoTimer++;
+    return;
+  }
 
   /* Get the current metric values */
   double values[TAU_MAX_COUNTERS] = { 0.0 };
@@ -1795,7 +1807,9 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
       // Instead, it will look it up and return the ones we created during
       // the OpenMP Collector API initialization.
       FunctionInfo *stateContext = Tau_create_thread_state_if_necessary_string(*state_name);
-      stateContext->addPcSample(pcStack, tid, deltaValues);
+      if (!stateContext->addPcSample(pcStack, tid, deltaValues)) {
+        tau_sampling_flags()->samplesDroppedAlloc++;
+      }
     }
 #else
     // ORA returns an integer, which has to be mapped to a std::string
@@ -1805,15 +1819,21 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
       // Instead, it will look it up and return the ones we created during
       // the OpenMP Collector API initialization.
       FunctionInfo *stateContext = Tau_create_thread_state_if_necessary_string(gTauOmpStates(thread_state));
-      stateContext->addPcSample(pcStack, tid, deltaValues);
+      if (!stateContext->addPcSample(pcStack, tid, deltaValues)) {
+        tau_sampling_flags()->samplesDroppedAlloc++;
+      }
     }
 #endif
   } else {
-    samplingContext->addPcSample(pcStack, tid, deltaValues);
+    if (!samplingContext->addPcSample(pcStack, tid, deltaValues)) {
+      tau_sampling_flags()->samplesDroppedAlloc++;
+    }
   }
 #else
   // also do the regular context!
-  samplingContext->addPcSample(pcStack, tid, deltaValues);
+  if (!samplingContext->addPcSample(pcStack, tid, deltaValues)) {
+    tau_sampling_flags()->samplesDroppedAlloc++;
+  }
 #endif
 }
 
@@ -2044,10 +2064,13 @@ int Tau_sampling_init(int tid, pid_t pid)
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  /* Materialize the thread-local handler flag in normal context before any
-   * sampling timer is armed, avoiding lazy dynamic-TLS allocation inside a
-   * signal handler. */
+  /* Materialize per-thread signal-handler TLS caches in normal context before
+   * arming any timer to avoid lazy TLS allocation or mutex waits in SIGPROF. */
   tau_in_sampling_handler = 0;
+  if (pid == 0) {
+    (void)TauInternal_CurrentProfiler(tid);
+    Tau_MemMgr_initThread(tid);
+  }
 
   int threshold = TauEnv_get_ebs_period();
 
@@ -2075,6 +2098,8 @@ int Tau_sampling_init(int tid, pid_t pid)
   tau_sampling_tls_flags->numSamples = 0;
   tau_sampling_tls_flags->samplesDroppedTau = 0;
   tau_sampling_tls_flags->samplesDroppedSuspended = 0;
+  tau_sampling_tls_flags->samplesDroppedNoTimer = 0;
+  tau_sampling_tls_flags->samplesDroppedAlloc = 0;
   tau_sampling_tls_flags->ebsTrace = NULL;
   pthread_setspecific(tau_sampling_tls_key, tau_sampling_tls_flags);
 #elif defined(TAU_USE_TLS)
@@ -2083,6 +2108,8 @@ int Tau_sampling_init(int tid, pid_t pid)
   tau_sampling_flags_by_tid(tid)->numSamples = 0;
   tau_sampling_flags_by_tid(tid)->samplesDroppedTau = 0;
   tau_sampling_flags_by_tid(tid)->samplesDroppedSuspended = 0;
+  tau_sampling_flags_by_tid(tid)->samplesDroppedNoTimer = 0;
+  tau_sampling_flags_by_tid(tid)->samplesDroppedAlloc = 0;
   tau_sampling_flags_by_tid(tid)->ebsTrace = NULL;
 #else
   tau_sampling_flags()->samplingEnabled = 0;
@@ -2090,6 +2117,8 @@ int Tau_sampling_init(int tid, pid_t pid)
   tau_sampling_flags()->numSamples = 0;
   tau_sampling_flags()->samplesDroppedTau = 0;
   tau_sampling_flags()->samplesDroppedSuspended = 0;
+  tau_sampling_flags()->samplesDroppedNoTimer = 0;
+  tau_sampling_flags()->samplesDroppedAlloc = 0;
   tau_sampling_flags()->ebsTrace = NULL;
 #endif
 
@@ -2436,6 +2465,46 @@ int Tau_sampling_finalize(int tid)
     Tau_sampling_finalizeProfile(tid);
   }
 
+  /* Report dropped samples once in normal context (stdio is unsafe in SIGPROF). */
+  {
+    struct tau_sampling_flags *flags = tau_sampling_flags_by_tid(tid);
+    if (flags->samplesDroppedAlloc > 0) {
+      static std::atomic<bool> warnedAlloc(false);
+      if (!warnedAlloc.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr,
+                "TAU: Warning: EBS dropped %lld sample(s) on thread %d due to signal-safe "
+                "memory/histogram unavailability (increase TAU_MEMMGR_MAX_BLOCKS if the "
+                "mmap pool was exhausted; further threads omitted).\n",
+                flags->samplesDroppedAlloc, tid);
+      } else {
+        TAU_VERBOSE("TAU: EBS dropped %lld sample(s) on thread %d due to signal-safe "
+                    "memory/histogram unavailability.\n",
+                    flags->samplesDroppedAlloc, tid);
+      }
+    }
+    if (flags->samplesDroppedNoTimer > 0) {
+      long long eligible = flags->numSamples - flags->samplesDroppedTau - flags->samplesDroppedSuspended;
+      if (eligible > 0 && flags->samplesDroppedNoTimer >= eligible) {
+        static std::atomic<bool> warnedNoTimer(false);
+        if (!warnedNoTimer.exchange(true, std::memory_order_relaxed)) {
+          fprintf(stderr,
+                  "TAU: Warning: EBS dropped all %lld eligible sample(s) on thread %d "
+                  "because no TAU timer was active (ensure a top-level timer runs on "
+                  "manually registered threads; further threads omitted).\n",
+                  flags->samplesDroppedNoTimer, tid);
+        } else {
+          TAU_VERBOSE("TAU: EBS dropped all %lld eligible sample(s) on thread %d "
+                      "(no active TAU timer).\n",
+                      flags->samplesDroppedNoTimer, tid);
+        }
+      } else {
+        TAU_VERBOSE("TAU: EBS dropped %lld sample(s) on thread %d before top-level timer "
+                    "init or after teardown.\n",
+                    flags->samplesDroppedNoTimer, tid);
+      }
+    }
+  }
+
   if (tid == 0) {
     // clear the hash map to eliminate memory leaks
     CallSiteCacheMap & mytab = TheCallSiteCache();
@@ -2459,10 +2528,15 @@ int Tau_sampling_finalize(int tid)
 // are initialized once MPI_Init happens.
 extern "C" void Tau_sampling_defer_init(void) {
     TauInternalFunctionGuard protects_this_function;
-    /* Materialize this thread's signal-handler TLS slot in normal context
-     * before another thread later arms a deferred timer targeting it. */
+    /* Materialize per-thread signal-handler TLS caches in normal context before
+     * another thread later arms a deferred timer targeting this thread. */
     tau_in_sampling_handler = 0;
     const int tid = RtsLayer::localThreadId();
+    (void)TauInternal_CurrentProfiler(tid);
+    Tau_MemMgr_initThread(tid);
+#ifdef TAU_USE_TLS
+    (void)tau_sampling_flags_by_tid(tid);
+#endif
 #ifdef SIGEV_THREAD_ID
 #ifndef TAU_ANDROID
 #ifndef TAU_FUJITSU

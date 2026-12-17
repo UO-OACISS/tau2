@@ -19,6 +19,7 @@ extern "C" {
   void * Tau_MemMgr_malloc(int tid, size_t size) { return NULL; }
   void Tau_sampling_resume(int tid) { return ; }
   bool Tau_MemMgr_initIfNecessary(void) { return false; } 
+  void Tau_MemMgr_initThread(int tid) { (void)tid; return; }
   void Tau_sampling_init_if_necessary(void) { return; }
   int Tau_sampling_in_handler(void) { return 0; }
   void Tau_MemMgr_finalizeIfNecessary(void) { return; }

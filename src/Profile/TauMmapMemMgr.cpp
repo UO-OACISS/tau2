@@ -174,6 +174,16 @@ bool Tau_MemMgr_initIfNecessary(void)
   return true;
 }
 
+extern "C" void Tau_MemMgr_initThread(int tid)
+{
+#ifndef TAU_DISABLE_MEM_MANAGER
+  Tau_MemMgr_initIfNecessary();
+  (void)getMemUnit(tid, true);
+#else
+  (void)tid;
+#endif
+}
+
 extern "C" void Tau_MemMgr_finalizeIfNecessary(void) {
   if (!finalized) {
     Tau_global_incr_insideTAU();
@@ -214,7 +224,9 @@ static void *Tau_MemMgr_mmap_unit(TMMUnit *unit, size_t size)
 
   addr = mmap(NULL, size, prot, flags, fd, 0);
   if (addr == MAP_FAILED) {
-    fprintf(stderr, "Tau_MemMgr_mmap: mmap failed\n");
+    if (!Tau_sampling_in_handler()) {
+      fprintf(stderr, "Tau_MemMgr_mmap: mmap failed\n");
+    }
     addr = NULL;
   } else {
     int numBlocks = unit->memSummary.numBlocks;
@@ -262,7 +274,9 @@ static int Tau_MemMgr_findFit_unit(TMMUnit *unit, size_t size)
     // return index to new block
     return unit->memSummary.numBlocks - 1;
   } else {
-    printf("********* TAU_MEMMGR_MAX_MEMBLOCKS_REACHED\n Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
+    if (!Tau_sampling_in_handler()) {
+      printf("********* TAU_MEMMGR_MAX_MEMBLOCKS_REACHED\n Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
+    }
     return TAU_MEMMGR_MAX_MEMBLOCKS_REACHED;
   }
 }
@@ -337,20 +351,22 @@ void * Tau_MemMgr_malloc(int tid, size_t size)
   size_t myRequest = (size + (TAU_MEMMGR_ALIGN-1)) & ~(TAU_MEMMGR_ALIGN-1);
   int myBlock = Tau_MemMgr_findFit_unit(unit, myRequest);
   if (myBlock < 0) {
-    // failure.
-    switch (myBlock) {
-    case TAU_MEMMGR_MAP_CREATION_FAILED:
-      printf("Tau_MemMgr_malloc: MMAP FAILED!\n");
-      break;
-    case TAU_MEMMGR_MAX_MEMBLOCKS_REACHED:
-      printf("Tau_MemMgr_malloc: MMAP MAX MEMBLOCKS REACHED!\n");
-      printf("Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
-      break;
-    default:
-      printf("Tau_MemMgr_malloc: UNKNOWN ERROR!\n");
-      break;
+    // failure. Avoid stdio in async signal handler context.
+    if (!in_signal_handler) {
+      switch (myBlock) {
+      case TAU_MEMMGR_MAP_CREATION_FAILED:
+        printf("Tau_MemMgr_malloc: MMAP FAILED!\n");
+        break;
+      case TAU_MEMMGR_MAX_MEMBLOCKS_REACHED:
+        printf("Tau_MemMgr_malloc: MMAP MAX MEMBLOCKS REACHED!\n");
+        printf("Current is %d, increase environmental variable TAU_MEMMGR_MAX_BLOCKS\n", TauEnv_get_env_memmgr_max_memblocks()); fflush(stdout);
+        break;
+      default:
+        printf("Tau_MemMgr_malloc: UNKNOWN ERROR!\n");
+        break;
+      }
+      fflush(stdout);
     }
-    fflush(stdout);
     return NULL;
   }
 
@@ -412,6 +428,9 @@ void Tau_MemMgr_free(int tid, void *addr, size_t size)
 #include <stdlib.h>
 extern "C" bool Tau_MemMgr_initIfNecessary(void) {
 	return true;
+}
+extern "C" void Tau_MemMgr_initThread(int tid) {
+	(void)tid;
 }
 extern "C" void Tau_MemMgr_finalizeIfNecessary(void) {
 }

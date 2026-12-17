@@ -109,21 +109,22 @@ template <class T> class TauPathHashTable {
     struct HashElement *newEntry =
       (struct HashElement *)Tau_MemMgr_malloc(tid, sizeof(struct HashElement));
     if (newEntry == NULL) {
-      /* Memory allocation failed! */
-      fprintf(stderr, "ERROR tid %d: Failed to create new hash element. Tau_MemMgr_malloc failed.\n",
-	      tid);
+      /* Memory allocation failed (or unavailable in signal handler). */
       return NULL;
     }
     struct KeyValuePair *newPair =
       (struct KeyValuePair *)Tau_MemMgr_malloc(tid, sizeof(struct KeyValuePair));
     if (newPair == NULL) {
-      /* Memory allocation failed! */
-      fprintf(stderr, "ERROR tid %d: Failed to create new hash key-value pair. Tau_MemMgr_malloc failed.\n",
-	      tid);
+      /* Memory allocation failed (or unavailable in signal handler). */
+      return NULL;
+    }
+    unsigned long *copiedKey = copyKey(tid, key);
+    if (key != NULL && copiedKey == NULL) {
+      /* Key allocation failed (or unavailable in signal handler). */
       return NULL;
     }
     newEntry->pair = newPair;
-    newEntry->pair->key = copyKey(tid, key);
+    newEntry->pair->key = copiedKey;
     newEntry->pair->value = val;
     newEntry->next = NULL;
     //    printf("next:%p key:%p value:%ld\n", newEntry->next, newEntry->pair->key, newEntry->pair->value);
@@ -158,8 +159,10 @@ template <class T> class TauPathHashTable {
     table = (struct HashElement **)Tau_MemMgr_malloc(tid,
 						     sizeof(struct HashElement *)*tableSize);
     //TAU_VERBOSE("Table created %p at size %d\n", table, tableSize);
-    for (int i=0; i<tableSize; i++) {
-      table[i] = NULL;
+    if (table != NULL) {
+      for (int i=0; i<tableSize; i++) {
+        table[i] = NULL;
+      }
     }
     oldTable = NULL;
   }
@@ -221,6 +224,9 @@ unsigned long *TauPathHashTable<T>::copyKey(int tid, const unsigned long *key) {
   if (key != NULL) {
     int length = key[0];
     newKey = (unsigned long *)Tau_MemMgr_malloc(tid, sizeof(unsigned long)*(length+1));
+    if (newKey == NULL) {
+      return NULL;
+    }
     for (int i=0; i<length; i++) {
       newKey[i+1] = key[i+1];
     }
@@ -241,13 +247,20 @@ bool TauPathHashTable<T>::growThreshold(int tid) {
 // Decision made to resize the table
 template <class T>
 void TauPathHashTable<T>::growTable(int tid) {
+  if (table == NULL) {
+    return;
+  }
   int oldSize = tableSize;
-  oldTable = table; // hang on to the old table for the rehash
-
-  tableSize *= 2 + 1;
-  table =
+  int newSize = tableSize * (2 + 1);
+  struct HashElement **newTable =
     (struct HashElement **)Tau_MemMgr_malloc(tid,
-					     sizeof(struct HashElement *)*tableSize);
+					     sizeof(struct HashElement *)*newSize);
+  if (newTable == NULL) {
+    return;
+  }
+  oldTable = table; // hang on to the old table for the rehash
+  tableSize = newSize;
+  table = newTable;
   for (int i=0; i<tableSize; i++) {
     table[i] = NULL;
   }
@@ -295,6 +308,9 @@ void TauPathHashTable<T>::insertNoAllocate(int tid, struct HashElement *element)
 
 template <class T>
 void TauPathHashTable<T>::printTable() {
+  if (table == NULL) {
+    return;
+  }
   for (int i=0; i<tableSize; i++) {
     struct HashElement *currentElement = table[i];
     if (currentElement != NULL) {
@@ -314,6 +330,9 @@ void TauPathHashTable<T>::printTable() {
 // returns NULL or a reference to the element
 template <class T>
 T* TauPathHashTable<T>::get(const unsigned long *key) {
+  if (table == NULL) {
+    return NULL;
+  }
   unsigned long bucket = hashSequence(key);
   //  printf("INFO: tid=%d bucket %d\n", tid, bucket);
   struct HashElement *entryPtr = table[bucket];
@@ -337,6 +356,9 @@ T* TauPathHashTable<T>::get(const unsigned long *key) {
 // returns true if successful.
 template <class T>
 bool TauPathHashTable<T>::insert(const unsigned long *key, T val) {
+  if (table == NULL) {
+    return false;
+  }
   unsigned long bucket = hashSequence(key);
   //  printf("INFO: tid=%d bucket %d\n", tid, bucket);
   struct HashElement *newEntry = NULL;
@@ -393,7 +415,7 @@ std::pair<unsigned long *, T> *TauPathHashTable<T>::nextIter()
 
   //  printf("numElements = %d\n", numElements);
   //  printf("IterPtr starts at %p\n", iterPtr);
-  if (iterCount == numElements) {
+  if (table == NULL || iterCount == numElements) {
     //    printf("Iteration count of %d has hit limit of %d\n", iterCount, numElements);
     return NULL ;
   }
