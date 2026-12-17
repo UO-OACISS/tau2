@@ -211,10 +211,10 @@ void Tau_ADIOS2_stop_worker(void) {
     if (!_threaded) return;
     pthread_mutex_lock(&_my_mutex);
     done = true;
+    pthread_cond_signal(&_my_cond);
     pthread_mutex_unlock(&_my_mutex);
     if (thePluginOptions().env_periodic) {
         TAU_VERBOSE("TAU ADIOS2 thread joining...\n"); fflush(stderr);
-        pthread_cond_signal(&_my_cond);
         int ret = pthread_join(worker_thread, NULL);
         if (ret != 0) {
             switch (ret) {
@@ -703,14 +703,23 @@ void * Tau_ADIOS2_thread_function(void* data) {
         // first, add the period to the current microseconds
         int tmp_usec = tp.tv_usec + thePluginOptions().env_period;
         int flow_sec = 0;
-        if (tmp_usec > one_second) { // did we overflow?
+        if (tmp_usec >= one_second) { // did we overflow?
             flow_sec = tmp_usec / one_second; // how many seconds?
             tmp_usec = tmp_usec % one_second; // get the remainder
         }
         ts.tv_sec  = (tp.tv_sec + flow_sec);
         ts.tv_nsec = (1000 * tmp_usec);
         pthread_mutex_lock(&_my_mutex);
+        if (done) {
+            pthread_mutex_unlock(&_my_mutex);
+            break;
+        }
         int rc = pthread_cond_timedwait(&_my_cond, &_my_mutex, &ts);
+        bool should_exit = done;
+        pthread_mutex_unlock(&_my_mutex);
+        if (should_exit) {
+            break;
+        }
         if (rc == ETIMEDOUT) {
             TAU_VERBOSE("%d Sending data from TAU thread...\n", RtsLayer::myNode()); fflush(stderr);
             Tau_plugin_event_dump_data_t dummy_data;
@@ -723,8 +732,6 @@ void * Tau_ADIOS2_thread_function(void* data) {
             TAU_VERBOSE("Mutex not locked!\n"); fflush(stderr);
         }
     }
-    // unlock after being signalled.
-    pthread_mutex_unlock(&_my_mutex);
     pthread_exit((void*)0L);
 	return(NULL);
 }

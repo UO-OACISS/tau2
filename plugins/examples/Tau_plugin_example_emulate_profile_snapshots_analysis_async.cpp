@@ -101,14 +101,23 @@ void * Tau_plugin_threaded_analytics(void* data) {
         // first, add the period to the current microseconds
         int tmp_usec = tp.tv_usec + period_microseconds;
         int flow_sec = 0;
-        if (tmp_usec > one_second) { // did we overflow?
+        if (tmp_usec >= one_second) { // did we overflow?
             flow_sec = tmp_usec / one_second; // how many seconds?
             tmp_usec = tmp_usec % one_second; // get the remainder
         }
         ts.tv_sec  = (tp.tv_sec + flow_sec);
         ts.tv_nsec = (1000 * tmp_usec);
         pthread_mutex_lock(&_my_mutex);
+        if (done) {
+            pthread_mutex_unlock(&_my_mutex);
+            break;
+        }
         int rc = pthread_cond_timedwait(&_my_cond, &_my_mutex, &ts);
+        bool should_exit = done;
+        pthread_mutex_unlock(&_my_mutex);
+        if (should_exit) {
+            break;
+        }
         if (rc == ETIMEDOUT) {
 
            struct rusage r_usage;
@@ -125,8 +134,6 @@ void * Tau_plugin_threaded_analytics(void* data) {
             TAU_VERBOSE("Mutex not locked!\n"); fflush(stderr);
         }
     }
-    // unlock after being signalled.
-    pthread_mutex_unlock(&_my_mutex);
     pthread_exit((void*)0L);
 	return(NULL);
 }

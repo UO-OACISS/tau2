@@ -1260,6 +1260,7 @@ void stop_worker(void) {
     if (done) return;
     pthread_mutex_lock(&_my_mutex);
     done = true;
+    pthread_cond_signal(&_my_cond);
     pthread_mutex_unlock(&_my_mutex);
     // If the thread isn't attached, we can't join it - so just sleep the usual
     // measurement period and hope it gets the message that we're done.
@@ -1280,7 +1281,6 @@ void stop_worker(void) {
         return;
     }
     if (get_my_rank() == 0) TAU_VERBOSE("TAU Monitoring thread joining...\n"); fflush(stderr);
-    pthread_cond_signal(&_my_cond);
     int ret = pthread_join(worker_thread, NULL);
     if (ret != 0) {
         switch (ret) {
@@ -1335,17 +1335,23 @@ void * Tau_monitoring_plugin_threaded_function(void* data) {
         // add our nanoseconds of delay
         ts.tv_nsec = (1000 * tp.tv_usec) + nanoseconds;
         // check for overflow
-        if (ts.tv_nsec > ONE_BILLION){
+        if (ts.tv_nsec >= ONE_BILLION){
             ts.tv_nsec = ts.tv_nsec - ONE_BILLION;
             seconds = seconds + 1;
         }
         // add our seconds of delay
         ts.tv_sec  = (tp.tv_sec + seconds);
-        // before we lock and wait, make sure we haven't exited in the meantime
-        if (done) { break; }
+        // Check done under _my_mutex so stop_worker()'s signal cannot be lost,
+        // and release _my_mutex before the next read_components() iteration.
         pthread_mutex_lock(&_my_mutex);
+        if (done) {
+            pthread_mutex_unlock(&_my_mutex);
+            break;
+        }
         // wait the time period.
         int rc = pthread_cond_timedwait(&_my_cond, &_my_mutex, &ts);
+        bool should_exit = done;
+        pthread_mutex_unlock(&_my_mutex);
         if (rc == ETIMEDOUT) {
             //TAU_VERBOSE("%d Timeout from plugin.\n", RtsLayer::myNode()); fflush(stderr);
         } else if (rc == EINVAL) {
@@ -1353,10 +1359,11 @@ void * Tau_monitoring_plugin_threaded_function(void* data) {
         } else if (rc == EPERM) {
             TAU_VERBOSE("Mutex not locked!\n"); fflush(stderr);
         }
+        if (should_exit) { break; }
         periodic_index++;
         tp.tv_usec = tp.tv_usec + (nanoseconds/1000);
         // check for overflow
-        if (tp.tv_usec > ONE_MILLION){
+        if (tp.tv_usec >= ONE_MILLION){
             tp.tv_usec = tp.tv_usec - ONE_MILLION;
             seconds = seconds + 1;
         }
@@ -1365,8 +1372,6 @@ void * Tau_monitoring_plugin_threaded_function(void* data) {
     }
     if (get_my_rank() == 0) TAU_VERBOSE("TAU Monitoring thread exiting...\n"); fflush(stderr);
 
-    // unlock after being signalled.
-    pthread_mutex_unlock(&_my_mutex);
     //pthread_exit((void*)0L);
     return(NULL);
 }
