@@ -507,7 +507,7 @@ void Tau_app_report_file_read_stop(const char * name, size_t size) {
 
     tfio_read_bw_map_t * tfio_read_bw_map = tau_tfio_read_bw_map();
     tfio_read_bw_map_t::const_iterator it2 = tfio_read_bw_map->find(nameStr);
-    if(it == tfio_read_bw_map->end()) {
+    if(it2 == tfio_read_bw_map->end()) {
         fprintf(stderr, "TAU: ERROR: File read stop seen for %s without start!\n", name);
         return;
     }
@@ -562,7 +562,7 @@ void Tau_app_report_file_write_stop(const char * name, size_t size) {
 
     tfio_write_bw_map_t * tfio_write_bw_map = tau_tfio_write_bw_map();
     tfio_write_bw_map_t::const_iterator it2 = tfio_write_bw_map->find(nameStr);
-    if(it == tfio_write_bw_map->end()) {
+    if(it2 == tfio_write_bw_map->end()) {
         fprintf(stderr, "TAU: ERROR: File write stop seen for %s without start!\n", name);
         return;
     }
