@@ -57,6 +57,7 @@ typedef struct snapshot_buffer {
 snapshot_buffer_t s_buffer[N_SNAPSHOTS]; //Store upto N_SNAPSHOTS snapshots
 
 int done = 0;
+bool worker_running = false;
 pid_t process_id;
 ifstream memusage;
 
@@ -71,6 +72,7 @@ void init_lock(void) {
         perror("pthread_mutex_init error");
         exit(1);
     }
+    pthread_mutexattr_destroy(&Attr);
     if ((rc = pthread_cond_init(&_my_cond, NULL)) != 0) {
         errno = rc;
         perror("pthread_cond_init error");
@@ -78,11 +80,42 @@ void init_lock(void) {
     }
 }
 
+void stop_worker(void) {
+    if (!worker_running) return;
+    pthread_mutex_lock(&_my_mutex);
+    done = 1;
+    pthread_cond_signal(&_my_cond);
+    pthread_mutex_unlock(&_my_mutex);
+    int ret = pthread_join(worker_thread, NULL);
+    if (ret != 0 && ret != ESRCH && ret != EINVAL && ret != EDEADLK) {
+        errno = ret;
+        perror("Warning: pthread_join failed\n");
+    }
+    worker_running = false;
+    pthread_cond_destroy(&_my_cond);
+    pthread_mutex_destroy(&_my_mutex);
+#ifdef TAU_MPI
+    int mpi_finalized = 0;
+    PMPI_Finalized(&mpi_finalized);
+    if (!mpi_finalized && newcomm != MPI_COMM_NULL) {
+        PMPI_Comm_free(&newcomm);
+        newcomm = MPI_COMM_NULL;
+    }
+#endif
+}
+
+int Tau_plugin_event_pre_end_of_execution(Tau_plugin_event_pre_end_of_execution_data_t *data) {
+    (void)data;
+    /* Stop the worker and free newcomm before PMPI_Finalize() so it cannot
+     * call PMPI_Reduce() against a finalized MPI runtime. */
+    stop_worker();
+    return 0;
+}
+
 int Tau_plugin_event_end_of_execution(Tau_plugin_event_end_of_execution_data_t *data) {
-
-  //sem_destroy(&mutex);
-
-  return 0;
+    (void)data;
+    stop_worker();
+    return 0;
 }
 
 void * Tau_plugin_threaded_analytics(void* data) {
@@ -145,9 +178,11 @@ extern "C" int Tau_plugin_init_func(int argc, char **argv, int id) {
   Tau_plugin_callbacks * cb = (Tau_plugin_callbacks*)malloc(sizeof(Tau_plugin_callbacks));
   TAU_UTIL_INIT_TAU_PLUGIN_CALLBACKS(cb);
 
+  cb->PreEndOfExecution = Tau_plugin_event_pre_end_of_execution;
   cb->EndOfExecution = Tau_plugin_event_end_of_execution;
 
 #ifdef TAU_MPI
+  newcomm = MPI_COMM_NULL;
   PMPI_Comm_dup(MPI_COMM_WORLD, &newcomm);
 #endif
 
@@ -159,6 +194,7 @@ extern "C" int Tau_plugin_init_func(int argc, char **argv, int id) {
                 perror("Error: pthread_create (1) fails\n");
                 exit(1);
   }
+  worker_running = true;
 
 
   TAU_UTIL_PLUGIN_REGISTER_CALLBACKS(cb, id);

@@ -39,15 +39,38 @@ int index_ = 0;
 int latest_work = 0;
 int should_rebalance = 0;
 
-int Tau_plugin_event_end_of_execution(Tau_plugin_event_end_of_execution_data_t *data) {
+int done = 0;
+bool worker_running = false;
 
-  #ifdef TAU_MPI
-  #endif
+void stop_worker(void) {
+  if (!worker_running) return;
+  pthread_mutex_lock(&_my_mutex);
+  done = 1;
+  pthread_cond_signal(&_my_cond);
+  pthread_mutex_unlock(&_my_mutex);
+  int ret = pthread_join(worker_thread, NULL);
+  if (ret != 0 && ret != ESRCH && ret != EINVAL && ret != EDEADLK) {
+    errno = ret;
+    perror("Warning: pthread_join failed\n");
+  }
+  worker_running = false;
+  pthread_cond_destroy(&_my_cond);
+  pthread_mutex_destroy(&_my_mutex);
+}
 
+int Tau_plugin_event_pre_end_of_execution(Tau_plugin_event_pre_end_of_execution_data_t *data) {
+  (void)data;
+  /* Stop the worker before PMPI_Finalize() so it cannot issue MPI collectives
+   * against a finalized MPI runtime. */
+  stop_worker();
   return 0;
 }
 
-int done = 0;
+int Tau_plugin_event_end_of_execution(Tau_plugin_event_end_of_execution_data_t *data) {
+  (void)data;
+  stop_worker();
+  return 0;
+}
 
 void init_lock(void) {
     if (!_threaded) return;
@@ -60,6 +83,7 @@ void init_lock(void) {
         perror("pthread_mutex_init error");
         exit(1);
     }
+    pthread_mutexattr_destroy(&Attr);
 
     if ((rc = pthread_cond_init(&_my_cond, NULL)) != 0) {
         errno = rc;
@@ -174,6 +198,7 @@ extern "C" int Tau_plugin_init_func(int argc, char **argv, int id) {
   TAU_UTIL_INIT_TAU_PLUGIN_CALLBACKS(cb);
 
   cb->Trigger = Tau_plugin_event_trigger;
+  cb->PreEndOfExecution = Tau_plugin_event_pre_end_of_execution;
   cb->EndOfExecution = Tau_plugin_event_end_of_execution;
 
   init_lock();
@@ -184,6 +209,7 @@ extern "C" int Tau_plugin_init_func(int argc, char **argv, int id) {
                 perror("Error: pthread_create (1) fails\n");
                 exit(1);
   }
+  worker_running = true;
 
   TAU_UTIL_PLUGIN_REGISTER_CALLBACKS(cb, id);
 
