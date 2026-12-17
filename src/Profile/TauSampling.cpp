@@ -2167,10 +2167,21 @@ int Tau_sampling_init(int tid, pid_t pid)
 
   static bool sigaction_initialized = false;
   // Deferred thread sampling init will happen inside this same function,
-  // so we only lock if we are NOT currently handling a deferred thread
-  if(pid == 0) {
-    RtsLayer::LockEnv();
-  }
+  // so we only lock if we are NOT currently handling a deferred thread.
+  // Use RAII so every error return releases LockEnv().
+  struct EnvLockGuard {
+    bool locked;
+    EnvLockGuard(bool do_lock) : locked(do_lock) {
+      if (locked) {
+        RtsLayer::LockEnv();
+      }
+    }
+    ~EnvLockGuard() {
+      if (locked) {
+        RtsLayer::UnLockEnv();
+      }
+    }
+  } envLock(pid == 0);
   if(!sigaction_initialized) {
     TAU_VERBOSE("sigaction is being initialized on thread %d\n", tid);
     sigaction_initialized = true;
@@ -2305,11 +2316,7 @@ int Tau_sampling_init(int tid, pid_t pid)
   } else { //!sigaction_initialized
       TAU_VERBOSE("In init on thread %d, sigaction already initialized; skipping\n", tid);
   }
-  // Unlock if we're NOT handling a deferred thread (and therefore locked above)
-  if(pid == 0) {
-    RtsLayer::UnLockEnv();
-  }
-  } // if (useTimer) sigaction setup
+  } // if (useTimer) sigaction setup (envLock released here)
 
   // Initialize per-thread metrics (including PAPI EventSets) and baseline
   // timestamps before arming the sampling timer.

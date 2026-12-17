@@ -222,7 +222,10 @@ static int Tau_snapshot_writeSnapshot(const char *name, int to_buffer) {
   char threadid[4096];
   snprintf(threadid, sizeof(threadid),  "%d.%d.%d.%d", RtsLayer::myNode(), RtsLayer::myContext(), tid, RtsLayer::getPid());
   
-  RtsLayer::LockDB();
+  struct DBLockGuard {
+    DBLockGuard() { RtsLayer::LockDB(); }
+    ~DBLockGuard() { RtsLayer::UnLockDB(); }
+  } dbLock;
   int numFunc = TheFunctionDB().size();
   int numEvents = TheEventDB().size();
 
@@ -313,9 +316,6 @@ static int Tau_snapshot_writeSnapshot(const char *name, int to_buffer) {
    Tau_util_output (out, "</profile>\n");
    Tau_util_output (out, "\n</profile_xml>\n");
 
-
-   RtsLayer::UnLockDB();
-   
    return 0;
 }
 
@@ -328,7 +328,10 @@ int Tau_snapshot_writeUnifiedBuffer(int tid) {
   char threadid[4096];
   snprintf(threadid, sizeof(threadid),  "%d.%d.%d.%d", RtsLayer::myNode(), RtsLayer::myContext(), tid, RtsLayer::getPid());
   
-  RtsLayer::LockDB();
+  struct DBLockGuard {
+    DBLockGuard() { RtsLayer::LockDB(); }
+    ~DBLockGuard() { RtsLayer::UnLockDB(); }
+  } dbLock;
 
    if (!out) {
      int to_buffer=1;
@@ -354,6 +357,7 @@ int Tau_snapshot_writeUnifiedBuffer(int tid) {
    TauProfiler_updateIntermediateStatistics(tid);
 
    if (TauEnv_get_summary_only()) { /* skip event unification. */
+     free(globalmap);
      return 0;
    }
 
@@ -435,9 +439,6 @@ int Tau_snapshot_writeUnifiedBuffer(int tid) {
    Tau_util_output (out, "</profile>\n");
    Tau_util_output (out, "\n</profile_xml>\n");
 
-
-   RtsLayer::UnLockDB();
-   
    return 0;
 }
 #endif /* TAU_UNIFY */

@@ -1967,7 +1967,10 @@ int TauProfiler_writeData(int tid, const char *prefix, bool increment, const cha
 
   TauProfiler_updateIntermediateStatistics(tid);
 
-  RtsLayer::LockDB();
+  struct DBLockGuard {
+    DBLockGuard() { RtsLayer::LockDB(); }
+    ~DBLockGuard() { RtsLayer::UnLockDB(); }
+  } dbLock;
 
   //If we haven't created any directories yet go ahead and keep checking until we have. Otherwise we may give up before initializing metrics
   static bool createdDirectories=false;
@@ -2161,8 +2164,6 @@ int TauProfiler_writeData(int tid, const char *prefix, bool increment, const cha
       writeProfile(fp, metricHeader, tid, i, inFuncs, numFuncs);
     }
   }
-
-  RtsLayer::UnLockDB();
 
   return 0;
 }

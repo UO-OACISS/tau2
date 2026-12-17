@@ -138,8 +138,11 @@ bool Tau_unwind_unwindTauContext(int tid, unsigned long *addresses) {
   int count = 0;
   int idx = 1;
   Dyninst::MachRegisterVal last_address = 0;
-  // StackWalkerAPI is not thread-safe
-  RtsLayer::LockDB();
+  // StackWalkerAPI is not thread-safe; release LockDB on every exit path.
+  struct DBLockGuard {
+    DBLockGuard() { RtsLayer::LockDB(); }
+    ~DBLockGuard() { RtsLayer::UnLockDB(); }
+  } dbLock;
   //  success = walker->walkStack(stackwalk);
   success = walker->walkStackFromFrame(stackwalk, *startFrame);
   if (success) {
@@ -169,8 +172,6 @@ bool Tau_unwind_unwindTauContext(int tid, unsigned long *addresses) {
   } else {
     return false;
   }
-  // StackWalkerAPI is not thread-safe
-  RtsLayer::UnLockDB();
 }
 
 void Tau_sampling_unwindTauContext(int tid, void **addresses) {
