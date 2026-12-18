@@ -29,6 +29,11 @@
 #define TAU_MAX_SOCKET_LEN 1024
 #define TAU_READ TAU_IO
 #define TAU_WRITE TAU_IO
+#ifdef O_TMPFILE
+#define TAU_OPEN_NEEDS_MODE(flags) (((flags) & O_CREAT) != 0 || ((flags) & O_TMPFILE) == O_TMPFILE)
+#else
+#define TAU_OPEN_NEEDS_MODE(flags) (((flags) & O_CREAT) != 0)
+#endif
 extern void Tau_iowrap_checkInit(void);
 
 /* FIX for Apple: */
@@ -86,7 +91,7 @@ int __wrap_open(const char *pathname, int flags, ...)
   int mode_specified = 0;
   TAU_VERBOSE("__wrap_open: pathname = %s\n", pathname);
 
-  if (flags & O_CREAT) {
+  if (TAU_OPEN_NEEDS_MODE(flags)) {
     va_list arg;
     va_start(arg, flags);
     mode = va_arg(arg, int);
@@ -145,7 +150,7 @@ int __wrap_open64(const char *pathname, int flags, ...)
   int mode = 0;
   int mode_specified = 0;
 
-  if (flags & O_CREAT) {
+  if (TAU_OPEN_NEEDS_MODE(flags)) {
     va_list arg;
     va_start(arg, flags);
     mode = va_arg(arg, int);
@@ -695,10 +700,10 @@ int __wrap_fcntl(int fd, int cmd, ...)
 /*********************************************************************
  * read
  ********************************************************************/
-size_t __real_read(int fd, void *buf, size_t nbytes);
-size_t __wrap_read(int fd, void *buf, size_t nbytes)
+ssize_t __real_read(int fd, void *buf, size_t nbytes);
+ssize_t __wrap_read(int fd, void *buf, size_t nbytes)
 {
-  int ret;
+  ssize_t ret;
   double currentRead = 0.0;
   struct timeval t1, t2;
 
@@ -725,7 +730,7 @@ size_t __wrap_read(int fd, void *buf, size_t nbytes)
     TAU_CONTEXT_EVENT(re, (double) ret/currentRead);
     TAU_CONTEXT_EVENT(global_read_bandwidth, (double) ret/currentRead);
   } else {
-    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", ret);
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", currentRead);
   }
 
   if (ret > 0 ) {
@@ -741,7 +746,7 @@ size_t __wrap_read(int fd, void *buf, size_t nbytes)
   }
 
   TAU_PROFILE_STOP(t);
-  TAU_VERBOSE("Read fd %d nbytes %d buf %ld ret %d\n", fd, nbytes, (long)buf, ret);
+  TAU_VERBOSE("Read fd %d nbytes %zu buf %p ret %zd\n", fd, nbytes, buf, ret);
   Tau_global_decr_insideTAU();
 
   return ret;
@@ -785,7 +790,7 @@ size_t __wrap_fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
     TAU_CONTEXT_EVENT(re, (double) count/currentRead);
     TAU_CONTEXT_EVENT(global_read_bandwidth, (double) count/currentRead);
   } else {
-    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", ret);
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", currentRead);
   }
 
   if (ret > 0 ) {
@@ -847,7 +852,7 @@ ssize_t __wrap_readv(int fd, const struct iovec *vec, int count)
     TAU_CONTEXT_EVENT(re, (double) ret/currentRead);
     TAU_CONTEXT_EVENT(global_read_bandwidth, (double) ret/currentRead);
   } else {
-    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", ret);
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", currentRead);
   }
 
   if (ret > 0 ) {
@@ -873,10 +878,10 @@ ssize_t __wrap_readv(int fd, const struct iovec *vec, int count)
 /*********************************************************************
  * write
  ********************************************************************/
-size_t __real_write(int fd, void *buf, size_t nbytes);
-size_t __wrap_write(int fd, void *buf, size_t nbytes)
+ssize_t __real_write(int fd, const void *buf, size_t nbytes);
+ssize_t __wrap_write(int fd, const void *buf, size_t nbytes)
 {
-  int ret;
+  ssize_t ret;
   double currentWrite = 0.0;
   struct timeval t1, t2;
   double bw = 0.0;
@@ -918,7 +923,7 @@ size_t __wrap_write(int fd, void *buf, size_t nbytes)
   }
 
   TAU_PROFILE_STOP(t);
-  TAU_VERBOSE("Write fd %d nbytes %d buf %ld ret %d\n", fd, nbytes, (long)buf, ret);
+  TAU_VERBOSE("Write fd %d nbytes %zu buf %p ret %zd\n", fd, nbytes, buf, ret);
   Tau_global_decr_insideTAU();
 
   return ret;
@@ -1083,7 +1088,7 @@ ssize_t __wrap_pwrite(int fd, void *buf, size_t nbytes, off_t offset)
     TAU_REGISTER_EVENT(pwrite_offset, "PWRITE offset");
     TAU_EVENT(pwrite_fd, fd);
     TAU_EVENT(pwrite_ret, ret);
-    TAU_EVENT(pwrite_ret, offset);
+    TAU_EVENT(pwrite_offset, offset);
   }
 
   TAU_PROFILE_STOP(t);
@@ -1182,7 +1187,7 @@ ssize_t __wrap_pread(int fd, void *buf, size_t nbytes, off_t offset)
     TAU_CONTEXT_EVENT(re, (double) ret/currentRead);
     TAU_CONTEXT_EVENT(global_read_bandwidth, (double) ret/currentRead);
   } else {
-    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", ret);
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", currentRead);
   }
 
   if (ret > 0 ) {
@@ -1240,7 +1245,7 @@ ssize_t __wrap_pread64(int fd, void *buf, size_t nbytes, off64_t offset)
     TAU_CONTEXT_EVENT(re, (double) ret/currentRead);
     TAU_CONTEXT_EVENT(global_read_bandwidth, (double) ret/currentRead);
   } else {
-    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", ret);
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", currentRead);
   }
 
   if (ret > 0 ) {
@@ -1376,7 +1381,7 @@ int __wrap_fdatasync(int fd)
 off_t __real_lseek(int fd, off_t offset, int whence) ;
 off_t __wrap_lseek(int fd, off_t offset, int whence)
 {
-  int ret;
+  off_t ret;
 
 
   if (Tau_iowrap_checkPassThrough()) {
@@ -1412,7 +1417,7 @@ off_t __wrap_lseek(int fd, off_t offset, int whence)
 off64_t __real_lseek64(int fd, off64_t offset, int whence);
 off64_t __wrap_lseek64(int fd, off64_t offset, int whence)
 {
-  int ret;
+  off64_t ret;
 
 
   if (Tau_iowrap_checkPassThrough()) {
@@ -1694,7 +1699,9 @@ int __wrap_dup(int filedes)
   TAU_PROFILE_START(t);
 
   ret = __real_dup(filedes);
-  Tau_iowrap_dupEvents(filedes, ret);
+  if (ret >= 0 && filedes >= 0) {
+    Tau_iowrap_dupEvents((unsigned int)filedes, (unsigned int)ret);
+  }
 
   if (TauEnv_get_track_io_params()) {
     TAU_REGISTER_EVENT(dup_ret, "DUP ret");
@@ -1729,7 +1736,9 @@ int __wrap_dup2(int filedes1, int filedes2)
   TAU_PROFILE_START(t);
 
   ret = __real_dup2(filedes1, filedes2);
-  Tau_iowrap_dupEvents(filedes1, ret);
+  if (ret >= 0 && filedes1 >= 0) {
+    Tau_iowrap_dupEvents((unsigned int)filedes1, (unsigned int)ret);
+  }
 
   if (TauEnv_get_track_io_params()) {
     TAU_REGISTER_EVENT(dup2_ret, "DUP2 ret");
