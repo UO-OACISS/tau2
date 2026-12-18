@@ -51,7 +51,6 @@
 // Thread-specific function handles
 pthread_once_t multithread_init_once = PTHREAD_ONCE_INIT;
 pthread_key_t flag_key;
-pthread_mutex_t flag_mutex;
 /* Serializes one-time dlsym() resolution and wrapper registration across
  * threads, while resolve_owner allows same-thread recursive allocations from
  * inside dlsym() to fall back to bootstrap_alloc() without deadlocking. */
@@ -194,7 +193,6 @@ typedef struct {
 void multithread_init(void)
 {
   pthread_key_create(&flag_key, NULL);
-  pthread_mutex_init(&flag_mutex, NULL);
 }
 
 static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
@@ -205,9 +203,10 @@ static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
 
   state = (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
   if (!state) {
-    pthread_mutex_lock(&flag_mutex);
+    /* bootstrap_alloc() is lock-free (CAS), so allocating the per-thread
+     * state without a mutex is both thread-safe and async-signal-safe when
+     * an EBS sample arrives during thread startup. */
     state = (memory_wrapper_tls_t*)bootstrap_alloc(64, sizeof(memory_wrapper_tls_t));
-    pthread_mutex_unlock(&flag_mutex);
     // Start disabled. TauInit will enable the wrapper when TAU initializes
     state->disabled = 1;
     state->active_free_check = NULL;

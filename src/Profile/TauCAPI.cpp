@@ -206,11 +206,14 @@ CAPIThreadList & TheCAPIThreadList() {
 //static thread_local bool locallock=false;
 std::mutex CAPIVectorMutex;
 void checkTCAPIVector(int tid){
-    if(TheCAPIThreadList().size()<=tid){
-      std::lock_guard<std::mutex> guard(CAPIVectorMutex);
-      while(TheCAPIThreadList().size()<=tid){
-        TheCAPIThreadList().push_back(new Tau_thread_status_flags());
-      }
+    if (tid < 0) {
+      TAU_ASSERT(tid >= 0, "Negative thread id passed to checkTCAPIVector");
+      return;
+    }
+    const size_t utid = static_cast<size_t>(tid);
+    std::lock_guard<std::mutex> guard(CAPIVectorMutex);
+    while(TheCAPIThreadList().size()<=utid){
+      TheCAPIThreadList().push_back(new Tau_thread_status_flags());
     }
  }
 
@@ -222,6 +225,10 @@ static std::mutex g_event_modification_mutex;
 static thread_local int local_tid = RtsLayer::myThread();
 static thread_local Tau_thread_status_flags* flag_cache=0;
 static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
+    if (tid < 0) {
+        TAU_ASSERT(tid >= 0, "Negative thread id passed to getTauThreadFlag");
+        tid = 0;
+    }
 
     if(tid == local_tid){
         if(flag_cache!=0){
@@ -229,12 +236,12 @@ static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
         }
     }
 
-    checkTCAPIVector(tid);
-
-    //Tau_thread_status_flags& test = *(TheCAPIThreadList()[tid]);
-    //printf("stackpos: %d on tid: %d\n", test.Tau_global_stackpos,tid);
+    const size_t utid = static_cast<size_t>(tid);
     std::lock_guard<std::mutex> guard(CAPIVectorMutex);
-    Tau_thread_status_flags* FlagOut=TheCAPIThreadList()[tid];
+    while(TheCAPIThreadList().size()<=utid){
+        TheCAPIThreadList().push_back(new Tau_thread_status_flags());
+    }
+    Tau_thread_status_flags* FlagOut=TheCAPIThreadList()[utid];
     if(tid == local_tid){
         if(flag_cache==0){
             flag_cache=FlagOut;

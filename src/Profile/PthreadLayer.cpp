@@ -77,15 +77,16 @@ pthread_mutex_t PthreadLayer::tauEnvMutex;
 ////////////////////////////////////////////////////////////////////////
 int PthreadLayer::RegisterThread(void)
 {
+  TauInternalFunctionGuard protects_this_function;
   InitializeThreadData();
 
   int * id = (int*)pthread_getspecific(tauPthreadId);
   if (!id) {
-    id = new int;
-    pthread_setspecific(tauPthreadId, id);
     pthread_mutex_lock(&tauThreadcountMutex);
-    *id = RtsLayer::_createThread();
+    int new_id = RtsLayer::_createThread();
     pthread_mutex_unlock(&tauThreadcountMutex);
+    id = new int(new_id);
+    pthread_setspecific(tauPthreadId, id);
     //printf("New thread: tid = %u, tau_tid = %u\n", RtsLayer::getTid(), *id);
   }
   return 0;
@@ -411,9 +412,8 @@ int tau_pthread_create_wrapper(pthread_create_p pthread_create_call,
   PthreadLayer::InitializeThreadData();
   bool * wrapped = (bool*)pthread_getspecific(wrapper_flags_key);
   if (!wrapped) {
-    wrapped = new bool;
+    wrapped = new bool(false);
     pthread_setspecific(wrapper_flags_key, (void*)wrapped);
-    *wrapped = false;
   }
 
   size_t stackSize = TauEnv_get_pthread_stack_size();
@@ -544,9 +544,8 @@ int tau_pthread_join_wrapper(pthread_join_p pthread_join_call,
   PthreadLayer::InitializeThreadData();
   bool * wrapped = (bool*)pthread_getspecific(wrapper_flags_key);
   if (!wrapped) {
-    wrapped = new bool;
+    wrapped = new bool(false);
     pthread_setspecific(wrapper_flags_key, (void*)wrapped);
-    *wrapped = false;
   }
 
   int ret;
@@ -589,9 +588,8 @@ int tau_pthread_barrier_wait_wrapper(pthread_barrier_wait_p pthread_barrier_wait
   PthreadLayer::InitializeThreadData();
   bool * wrapped = (bool*)pthread_getspecific(wrapper_flags_key);
   if (!wrapped) {
-    wrapped = new bool;
+    wrapped = new bool(false);
     pthread_setspecific(wrapper_flags_key, (void*)wrapped);
-    *wrapped = false;
   }
 
   int retval;

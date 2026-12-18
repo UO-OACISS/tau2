@@ -52,17 +52,18 @@ sctk_thread_mutex_t MPCThreadLayer::tauDBMutex = SCTK_THREAD_MUTEX_INITIALIZER;
 
 int MPCThreadLayer::RegisterThread(void)
 {
+  TauInternalFunctionGuard protects_this_function;
   InitializeThreadData();
   int * id = (int*)mpc_thread_getspecific(tauThreadId);
   if (!id) {
-    id = new int;
-    mpc_thread_setspecific(tauThreadId, id);
     sctk_thread_mutex_lock(&tauThreadCountMutex);
     // Which should it be?
-    // *id = RtsLayer::_createThread() - 1;
+    // int new_id = RtsLayer::_createThread() - 1;
     // Or this?
-    *id = tauThreadCount++;
+    int new_id = tauThreadCount++;
     sctk_thread_mutex_unlock(&tauThreadCountMutex);
+    id = new int(new_id);
+    mpc_thread_setspecific(tauThreadId, id);
   }
   //tls_args = (void*)id;
   return *id;
