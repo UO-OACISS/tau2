@@ -1427,11 +1427,11 @@ if [ $track_io = "true" ] ; then
   # Add the io wrapper library to the LD_PRELOAD list
   if [ -r $BASEDIR/lib/$theBinding/libTAU-iowrap$TAU_SHLIBX ] ; then
     TAUEX_LD_PRELOAD=$BASEDIR/lib/$theBinding/libTAU-iowrap$TAU_SHLIBX:$TAUEX_LD_PRELOAD
-    if [ $on_arm64l ];then
-       unset TAUEX_LD_AUDITOR
-    else
-    #use the auditor
-    TAUEX_LD_AUDITOR=$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX
+    if [ "$on_arm64l" = "true" ] ; then
+      unset TAUEX_LD_AUDITOR
+    elif [ -r "$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX" ] ; then
+      # use the auditor
+      TAUEX_LD_AUDITOR=$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX
     fi
     #Needed for the auditor... but DON'T SET IT NOW!
     # Only needed by GDB and the auditor.
@@ -1508,11 +1508,11 @@ if [ $track_memory = "true" ] || [ $memory_debug = "true" ] ; then
   # Add the memory wrapper library to the LD_PRELOAD list
   if [ -r $BASEDIR/lib/$theBinding/libTAU-memorywrap$TAU_SHLIBX ] ; then
     TAUEX_LD_PRELOAD=$BASEDIR/lib/$theBinding/libTAU-memorywrap$TAU_SHLIBX:$TAUEX_LD_PRELOAD
-     if [ $on_arm64l ];then
-       unset TAUEX_LD_AUDITOR
-    else
-    #use the auditor
-    TAUEX_LD_AUDITOR=$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX
+    if [ "$on_arm64l" = "true" ] ; then
+      unset TAUEX_LD_AUDITOR
+    elif [ -r "$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX" ] ; then
+      # use the auditor
+      TAUEX_LD_AUDITOR=$BASEDIR/lib/$theBinding/libTAU-dl-auditor$TAU_SHLIBX
     fi
     #Needed for the auditor... but DON'T SET IT NOW!
     # Only needed by GDB and the auditor.
