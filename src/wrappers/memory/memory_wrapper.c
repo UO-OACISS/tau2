@@ -268,16 +268,21 @@ static memory_wrapper_tls_t * memory_wrapper_tls_alloc(void)
   }
 }
 
+static int multithread_initialized = 0;
+
 void multithread_init(void)
 {
   pthread_key_create(&flag_key, memory_wrapper_tls_destroy);
+  TAU_MEMWRAP_STORE_REL(&multithread_initialized, 1);
 }
 
 static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
 {
   memory_wrapper_tls_t * state;
 
-  pthread_once(&multithread_init_once, multithread_init);
+  if (!TAU_MEMWRAP_LOAD_ACQ(&multithread_initialized)) {
+    pthread_once(&multithread_init_once, multithread_init);
+  }
 
   state = (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
   if (!state) {
@@ -541,16 +546,16 @@ void free_wrapper(void * ptr)
         }
       }
     } else {
-      int is_tau;
+      int handled;
       tls->active_free_check = ptr;
-      is_tau = Tau_memory_is_tau_allocation(ptr);
+      handled = Tau_memory_wrapper_free(ptr, free_system, &tls->active_free_check);
       tls->active_free_check = NULL;
-      if (is_tau) {
-        Tau_free(ptr, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
-      } else if (is_bootstrap(ptr)) {
-        bootstrap_free(ptr);
-      } else {
-        free_system(ptr);
+      if (!handled) {
+        if (is_bootstrap(ptr)) {
+          bootstrap_free(ptr);
+        } else {
+          free_system(ptr);
+        }
       }
     }
   }

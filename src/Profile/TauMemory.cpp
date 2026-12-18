@@ -388,6 +388,79 @@ void TauAllocation::FreePointer(void * ptr, char const * filename, int lineno)
 }
 
 //////////////////////////////////////////////////////////////////////
+// Single-pass lookup + extraction + deallocation for free_wrapper().
+// Caller must already hold TauInternalFunctionGuard (wrapper disabled).
+// Returns 1 if ptr was tracked/guarded by TAU and handled, 0 otherwise.
+//////////////////////////////////////////////////////////////////////
+int TauAllocation::FreePointerIfTracked(void * ptr, void (*free_fn)(void *),
+    void ** active_free_check, char const * filename, int lineno)
+{
+  TauAllocation * alloc = NULL;
+  bool is_tracked = false;
+  bool already_deallocated = false;
+  bool const protect_free = TauEnv_get_memdbg_protect_free();
+
+  {
+    TauAllocMapLock lck(mtx);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
+    if (it != alloc_map.end()) {
+      alloc = it->second;
+      is_tracked = alloc->IsTracked();
+      if (is_tracked || !protect_free) {
+        alloc_map.erase(it);
+      } else if (!alloc->allocated) {
+        already_deallocated = true;
+      }
+    }
+  }
+
+  if (!alloc) {
+    return 0;
+  }
+
+  /* Clear re-entrant _dl_update_slotinfo guard before returning ptr to glibc
+   * so any subsequent internal allocation reusing ptr is freed normally. */
+  if (active_free_check) {
+    *active_free_check = NULL;
+  }
+
+  if (TauEnv_get_show_memory_functions()) {
+    char name[1024];
+    BuildTimerName(name, "void free(void*) C", filename, lineno);
+    TAU_PROFILE_TIMER(t, name, "", TAU_USER);
+    TAU_PROFILE_START(t);
+    if (is_tracked) {
+      if (free_fn) {
+        free_fn(ptr);
+      } else {
+        free(ptr);
+      }
+      alloc->FinishExtractedDeallocation(filename, lineno);
+    } else if (already_deallocated) {
+      alloc->TriggerErrorEvent("Deallocation of unallocated memory", filename, lineno);
+    } else {
+      alloc->Deallocate(filename, lineno);
+    }
+    TAU_PROFILE_STOP(t);
+  } else {
+    if (is_tracked) {
+      if (free_fn) {
+        free_fn(ptr);
+      } else {
+        free(ptr);
+      }
+      alloc->FinishExtractedDeallocation(filename, lineno);
+    } else if (already_deallocated) {
+      alloc->TriggerErrorEvent("Deallocation of unallocated memory", filename, lineno);
+    } else {
+      alloc->Deallocate(filename, lineno);
+    }
+  }
+  return 1;
+}
+
+//////////////////////////////////////////////////////////////////////
 // Thread-safe tracked realloc/reallocf: extracts any existing record
 // for ptr BEFORE calling system realloc() so address reuse by another
 // thread after a moving realloc cannot collide with or UAF the old
@@ -1164,9 +1237,18 @@ unsigned long TauAllocation::LocationHash(unsigned long hash, char const * data)
 // Records memory used at the current time
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::TriggerHeapMemoryUsageEvent(const char * prefix) {
-    std::string tmpstr{prefix == nullptr ? "" : prefix};
-    tmpstr += "Heap Memory Used (KB)";
-  TAU_REGISTER_EVENT(evt, tmpstr.c_str());
+  static std::atomic<void *> evt_cache{nullptr};
+  void * evt = evt_cache.load(std::memory_order_acquire);
+  if (!evt) {
+    if (prefix == nullptr || prefix[0] == '\0') {
+      evt = Tau_get_userevent("Heap Memory Used (KB)");
+    } else {
+      std::string tmpstr(prefix);
+      tmpstr += "Heap Memory Used (KB)";
+      evt = Tau_get_userevent(tmpstr.c_str());
+    }
+    evt_cache.store(evt, std::memory_order_release);
+  }
   /* Make the measurement on thread 0, because we are
    * recording the heap for the process. */
   int tid = 0;
@@ -1197,30 +1279,40 @@ void TauAllocation::TriggerMemDbgOverheadEvent() {
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::TriggerAllocationEvent(size_t size, char const * filename, int lineno)
 {
-  static event_map_t event_map;
-  TauContextUserEvent * event;
+  static std::atomic<TauContextUserEvent *> unknown_event{nullptr};
+  TauContextUserEvent * event = nullptr;
+  bool const is_unknown = (lineno == TAU_MEMORY_UNKNOWN_LINE) &&
+      (strncmp(filename, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_FILE_STRLEN) == 0);
 
-  unsigned long file_hash = LocationHash(lineno, filename);
+  if (is_unknown) {
+    event = unknown_event.load(std::memory_order_acquire);
+  }
 
-  {
-    TauAllocMapLock lck(mtx);
-    TauMemoryWrapperLocalDisable wd;
-    event_map_t::iterator it = event_map.find(file_hash);
-    if (it == event_map.end()) {
-        if ((lineno == TAU_MEMORY_UNKNOWN_LINE) &&
-            !(strncmp(filename, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_FILE_STRLEN)))
-        {
-        event = new TauContextUserEvent("Heap Allocate");
+  if (!event) {
+    static event_map_t event_map;
+    unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
+
+    {
+      TauAllocMapLock lck(mtx);
+      TauMemoryWrapperLocalDisable wd;
+      event_map_t::iterator it = event_map.find(file_hash);
+      if (it == event_map.end()) {
+        if (is_unknown) {
+          event = new TauContextUserEvent("Heap Allocate");
         } else {
-        const int len = strlen(filename)+128;
-        char * name = new char[len];
-        snprintf(name, len,  "Heap Allocate <file=%s, line=%d>", filename, lineno);
-        event = new TauContextUserEvent(name);
-        delete[] name;
+          const int len = strlen(filename)+128;
+          char * name = new char[len];
+          snprintf(name, len,  "Heap Allocate <file=%s, line=%d>", filename, lineno);
+          event = new TauContextUserEvent(name);
+          delete[] name;
         }
         event_map[file_hash] = event;
-    } else {
+      } else {
         event = it->second;
+      }
+    }
+    if (is_unknown) {
+      unknown_event.store(event, std::memory_order_release);
     }
   }
 
@@ -1234,30 +1326,40 @@ void TauAllocation::TriggerAllocationEvent(size_t size, char const * filename, i
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::TriggerDeallocationEvent(size_t size, char const * filename, int lineno)
 {
-  static event_map_t event_map;
+  static std::atomic<TauContextUserEvent *> unknown_event{nullptr};
+  TauContextUserEvent * e = nullptr;
+  bool const is_unknown = (lineno == TAU_MEMORY_UNKNOWN_LINE) &&
+      (strncmp(filename, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_FILE_STRLEN) == 0);
 
-  unsigned long file_hash = LocationHash(lineno, filename);
-  TauContextUserEvent * e;
+  if (is_unknown) {
+    e = unknown_event.load(std::memory_order_acquire);
+  }
 
-  {
-    TauAllocMapLock lck(mtx);
-    TauMemoryWrapperLocalDisable wd;
-    event_map_t::iterator it = event_map.find(file_hash);
-    if (it == event_map.end()) {
-        if ((lineno == TAU_MEMORY_UNKNOWN_LINE) &&
-            !(strncmp(filename, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_FILE_STRLEN)))
-        {
-        e = new TauContextUserEvent("Heap Free");
+  if (!e) {
+    static event_map_t event_map;
+    unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
+
+    {
+      TauAllocMapLock lck(mtx);
+      TauMemoryWrapperLocalDisable wd;
+      event_map_t::iterator it = event_map.find(file_hash);
+      if (it == event_map.end()) {
+        if (is_unknown) {
+          e = new TauContextUserEvent("Heap Free");
         } else {
-        const int len = strlen(filename)+128;
-        char * name = new char[len];
-        snprintf(name, len,  "Heap Free <file=%s, line=%d>", filename, lineno);
-        e = new TauContextUserEvent(name);
-        delete[] name;
+          const int len = strlen(filename)+128;
+          char * name = new char[len];
+          snprintf(name, len,  "Heap Free <file=%s, line=%d>", filename, lineno);
+          e = new TauContextUserEvent(name);
+          delete[] name;
         }
         event_map[file_hash] = e;
-    } else {
+      } else {
         e = it->second;
+      }
+    }
+    if (is_unknown) {
+      unknown_event.store(e, std::memory_order_release);
     }
   }
 
@@ -1413,6 +1515,24 @@ int Tau_memory_is_tau_allocation(void * ptr)
   TauAllocation * alloc = TauAllocation::Find(ptr);
   Tau_global_decr_insideTAU();
   return alloc != NULL;
+}
+
+extern "C"
+int Tau_memory_wrapper_free(void * ptr, void (*free_fn)(void *), void ** active_free_check)
+{
+#ifdef HAVE_FREE
+  if (!ptr) {
+    return 1;
+  }
+  TauInternalFunctionGuard protects_this_function;
+  return TauAllocation::FreePointerIfTracked(ptr, free_fn, active_free_check,
+      TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+#else
+  (void)ptr;
+  (void)free_fn;
+  (void)active_free_check;
+  return 0;
+#endif
 }
 
 extern "C"

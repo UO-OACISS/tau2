@@ -229,6 +229,8 @@ public:
 
   // Thread-safe helpers for untracked-memdbg free and realloc paths
   static void FreePointer(void * ptr, char const * filename, int lineno);
+  static int FreePointerIfTracked(void * ptr, void (*free_fn)(void *), void ** active_free_check,
+      char const * filename, int lineno);
   static void * ReallocTracked(void * ptr, size_t size, bool free_on_fail, char const * filename, int lineno);
   static void FinishTrackedReallocation(TauAllocation * oldAlloc, void * newPtr, void * ptr,
       size_t size, bool free_on_fail, char const * filename, int lineno);
@@ -392,6 +394,7 @@ typedef void (*wrapper_disable_handle_t)(void);
 
 void Tau_memory_initialize(void);
 int Tau_memory_is_tau_allocation(void * ptr);
+int Tau_memory_wrapper_free(void * ptr, void (*free_fn)(void *), void ** active_free_check);
 int Tau_memory_free_if_guarded(void * ptr);
 int Tau_memory_realloc_if_guarded(void * ptr, size_t size, void ** out_ptr);
 int Tau_memory_usable_size_if_guarded(void * ptr, size_t * out_size);
