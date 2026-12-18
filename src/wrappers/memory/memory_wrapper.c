@@ -184,6 +184,11 @@ void bootstrap_free(void * ptr)
  * Wrapper enable/disable
  ********************************************************************/
 
+typedef struct {
+  int disabled;
+  void * active_free_check;
+} memory_wrapper_tls_t;
+
 #ifdef TAU_MULTITHREAD
 void multithread_init(void)
 {
@@ -191,31 +196,42 @@ void multithread_init(void)
   pthread_mutex_init(&flag_mutex, NULL);
 }
 
-int * memory_wrapper_disabled_flag(void)
+static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
 {
-  int * flag;
+  memory_wrapper_tls_t * state;
 
   pthread_once(&multithread_init_once, multithread_init);
 
-  flag = (int*)pthread_getspecific(flag_key);
-  if (!flag) {
+  state = (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
+  if (!state) {
     pthread_mutex_lock(&flag_mutex);
-    flag = (int*)bootstrap_alloc(64, sizeof(int));
+    state = (memory_wrapper_tls_t*)bootstrap_alloc(64, sizeof(memory_wrapper_tls_t));
     pthread_mutex_unlock(&flag_mutex);
     // Start disabled. TauInit will enable the wrapper when TAU initializes
-    *flag = 1;
+    state->disabled = 1;
+    state->active_free_check = NULL;
     // Update thread specific data
-    pthread_setspecific(flag_key, (void*)flag);
+    pthread_setspecific(flag_key, (void*)state);
   }
 
-  return flag;
+  return state;
+}
+
+int * memory_wrapper_disabled_flag(void)
+{
+  return &memory_wrapper_tls_state()->disabled;
 }
 #else
 
-int memory_wrapper_process_flag = 1;
+static memory_wrapper_tls_t memory_wrapper_process_state = { 1, NULL };
+static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
+{
+  return &memory_wrapper_process_state;
+}
+
 int * memory_wrapper_disabled_flag(void)
 {
-  return &memory_wrapper_process_flag;
+  return &memory_wrapper_process_state.disabled;
 }
 #endif
 
@@ -361,6 +377,10 @@ void free_wrapper(void * ptr)
 {
   static int bootstrapped = 0;
 
+  if (!ptr) {
+    return;
+  }
+
   if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
     TAU_RESOLVE_SYSTEM_FN(free_t, free_system, get_system_free);
 
@@ -381,19 +401,31 @@ void free_wrapper(void * ptr)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    if (is_bootstrap(ptr)) {
-      bootstrap_free(ptr);
-    } else if (!Tau_global_getLightsOut()) {
-      free_system(ptr);
-    }
-  } else {
-    if (Tau_memory_is_tau_allocation(ptr)) {
-      Tau_free(ptr, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
-    } else if (is_bootstrap(ptr)) {
-      bootstrap_free(ptr);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (tls->disabled) {
+      if (is_bootstrap(ptr)) {
+        bootstrap_free(ptr);
+      } else if (ptr == tls->active_free_check) {
+        /* Re-entrant free(ptr) from glibc's _dl_update_slotinfo() while the
+         * outer free_wrapper(ptr) is querying Tau_memory_is_tau_allocation();
+         * the outer frame still owns freeing ptr. */
+        return;
+      } else if (!Tau_global_getLightsOut()) {
+        free_system(ptr);
+      }
     } else {
-      free_system(ptr);
+      int is_tau;
+      tls->active_free_check = ptr;
+      is_tau = Tau_memory_is_tau_allocation(ptr);
+      tls->active_free_check = NULL;
+      if (is_tau) {
+        Tau_free(ptr, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      } else if (is_bootstrap(ptr)) {
+        bootstrap_free(ptr);
+      } else {
+        free_system(ptr);
+      }
     }
   }
 }

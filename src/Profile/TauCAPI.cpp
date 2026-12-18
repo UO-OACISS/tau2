@@ -246,13 +246,17 @@ static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
 
 #if defined (TAU_USE_TLS)
 __thread int _Tau_global_insideTAU = 0;
-__thread int lightsOut = 0;
 #elif defined (TAU_USE_DTLS)
 __declspec(thread) int _Tau_global_insideTAU = 0;
-__declspec(thread) int lightsOut = 0;
 #elif defined (TAU_USE_PGS)
 #include "TauPthreadGlobal.h"
 #endif
+/* Process-wide shutdown latch indicating TAU is finalizing.
+ * Uses a plain atomic rather than dynamic ELF TLS (__tls_get_addr) so
+ * free_wrapper() can query it safely when invoked re-entrantly from
+ * glibc's _dl_update_slotinfo() during TLS DTV updates, and so all
+ * threads observe shutdown immediately. */
+static std::atomic<int> lightsOut{0};
 /* This is the ONE flag that indicates whether thread 0 has exited. */
 static bool tauIsDestroyed = false;
 
@@ -264,42 +268,16 @@ static void Tau_stack_checkInit() {
   static bool init = false;
   if (init) return;
   init = true;
-
-#if defined (TAU_USE_TLS) || (TAU_USE_DTLS)
-  lightsOut = 0;
-#elif defined(TAU_USE_PGS)
-  TauGlobal::getInstance().getValue()->lightsOut = 0;
-#else
-  getTauThreadFlag(RtsLayer::unsafeLocalThreadId()).lightsOut = 0;
-#endif
 }
 
 extern "C" int Tau_global_getLightsOut() {
-#if !defined(TAU_USE_TLS) && !defined(TAU_USE_DTLS)
-  Tau_stack_checkInit();
-#endif
-#if defined (TAU_USE_TLS) || (TAU_USE_DTLS)
-  return lightsOut;
-#elif defined(TAU_USE_PGS)
-  return TauGlobal::getInstance().getValue()->lightsOut;
-#else
-  return getTauThreadFlag(RtsLayer::unsafeLocalThreadId()).lightsOut;
-#endif
+  return lightsOut.load(std::memory_order_acquire);
 }
 
 extern "C" void Tau_global_setLightsOut() {
-#if !defined(TAU_USE_TLS) && !defined(TAU_USE_DTLS)
-  Tau_stack_checkInit();
-#endif
   // Disable profiling from here on out
   Tau_global_incr_insideTAU();
-#if defined (TAU_USE_TLS) || (TAU_USE_DTLS)
-  lightsOut = 1;
-#elif defined(TAU_USE_PGS)
-  TauGlobal::getInstance().getValue()->lightsOut = 1;
-#else
-  getTauThreadFlag(RtsLayer::unsafeLocalThreadId()).lightsOut = 1;
-#endif
+  lightsOut.store(1, std::memory_order_release);
 }
 
 /* the task API does not have a real thread associated with the tid */
@@ -380,7 +358,7 @@ extern "C" int Tau_global_decr_insideTAU()
   retval = *insideTAU;
 #endif
   TAU_ASSERT(retval >= 0, "Thread has decremented the insideTAU counter past 0");
-  if (retval == 0 && tau_memory_wrapper_active) {
+  if (retval == 0 && tau_memory_wrapper_active && !lightsOut.load(std::memory_order_relaxed)) {
     Tau_memory_wrapper_enable();
   }
   return retval;
