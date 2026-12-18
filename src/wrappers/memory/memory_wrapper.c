@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -50,6 +51,60 @@
 pthread_once_t multithread_init_once = PTHREAD_ONCE_INIT;
 pthread_key_t flag_key;
 pthread_mutex_t flag_mutex;
+/* Serializes one-time dlsym() resolution and wrapper registration across
+ * threads, while resolve_owner allows same-thread recursive allocations from
+ * inside dlsym() to fall back to bootstrap_alloc() without deadlocking. */
+static pthread_mutex_t resolve_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t resolve_owner = 0;
+#else
+static int resolve_in_progress = 0;
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TAU_MEMWRAP_LOAD_ACQ(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define TAU_MEMWRAP_STORE_REL(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define TAU_MEMWRAP_CAS(p, exp, des) __atomic_compare_exchange_n((p), (exp), (des), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+#else
+#define TAU_MEMWRAP_LOAD_ACQ(p)      (*(p))
+#define TAU_MEMWRAP_STORE_REL(p, v)  (*(p) = (v))
+#define TAU_MEMWRAP_CAS(p, exp, des) ((*(p) == *(exp)) ? (*(p) = (des), 1) : (*(exp) = *(p), 0))
+#endif
+
+#ifdef TAU_MULTITHREAD
+static inline uintptr_t memory_wrapper_self_id(void)
+{
+  uintptr_t id = (uintptr_t)pthread_self();
+  return id ? id : (uintptr_t)1;
+}
+
+#define TAU_RESOLVE_SYSTEM_FN(fn_type, target_var, getter_fn)                 \
+  do {                                                                        \
+    if (!TAU_MEMWRAP_LOAD_ACQ(&(target_var))) {                               \
+      uintptr_t _self = memory_wrapper_self_id();                             \
+      if (TAU_MEMWRAP_LOAD_ACQ(&resolve_owner) != _self) {                    \
+        pthread_mutex_lock(&resolve_mutex);                                   \
+        if (!TAU_MEMWRAP_LOAD_ACQ(&(target_var))) {                           \
+          fn_type _resolved;                                                  \
+          TAU_MEMWRAP_STORE_REL(&resolve_owner, _self);                       \
+          _resolved = (getter_fn)();                                          \
+          TAU_MEMWRAP_STORE_REL(&resolve_owner, (uintptr_t)0);                \
+          TAU_MEMWRAP_STORE_REL(&(target_var), _resolved);                    \
+        }                                                                     \
+        pthread_mutex_unlock(&resolve_mutex);                                 \
+      }                                                                       \
+    }                                                                         \
+  } while (0)
+#else
+#define TAU_RESOLVE_SYSTEM_FN(fn_type, target_var, getter_fn)                 \
+  do {                                                                        \
+    if (!TAU_MEMWRAP_LOAD_ACQ(&(target_var)) && !resolve_in_progress) {       \
+      fn_type _resolved;                                                      \
+      resolve_in_progress = 1;                                                \
+      _resolved = (getter_fn)();                                              \
+      resolve_in_progress = 0;                                                \
+      TAU_MEMWRAP_STORE_REL(&(target_var), _resolved);                        \
+    }                                                                         \
+  } while (0)
 #endif
 
 // Handles to the system implementation of the function
@@ -72,13 +127,15 @@ static inline
 int is_bootstrap(void * ptr)
 {
   char const * const p = (char*)ptr;
-  return (p < bootstrap_heap + BOOTSTRAP_HEAP_SIZE) && (bootstrap_heap < p);
+  return (p >= bootstrap_heap) && (p < bootstrap_heap + BOOTSTRAP_HEAP_SIZE);
 }
 
 static
 void * bootstrap_alloc(size_t align, size_t size)
 {
+  char * old_base;
   char * ptr;
+  char * new_base;
 
   // Check alignment.  Default alignment is sizeof(long)
   if(!align) {
@@ -90,20 +147,27 @@ void * bootstrap_alloc(size_t align, size_t size)
       while (align & (align-1)) {
         align &= align-1;
       }
+      if (!align) {
+        align = 1;
+      }
     }
   }
 
-  // Calculate address
-  ptr = (char*)(((size_t)bootstrap_base + (align-1)) & ~(align-1));
-  bootstrap_base = ptr + size;
+  /* Lock-free bump allocation so concurrent or recursive bootstrap calls
+   * (including inside dlsym()) cannot corrupt bootstrap_base or deadlock. */
+  do {
+    old_base = TAU_MEMWRAP_LOAD_ACQ(&bootstrap_base);
+    ptr = (char*)(((size_t)old_base + (align-1)) & ~(align-1));
+    new_base = ptr + size;
 
-  // Check for overflow
-  if (bootstrap_base >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE)) {
-    // These calls are unsafe, but we're about to die anyway.
-    printf("TAU bootstreap heap exceeded.  Increase BOOTSTRAP_HEAP_SIZE in " __FILE__ " and try again.\n");
-    fflush(stdout);
-    exit(1);
-  }
+    // Check for overflow
+    if (new_base >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE)) {
+      // These calls are unsafe, but we're about to die anyway.
+      printf("TAU bootstrap heap exceeded.  Increase BOOTSTRAP_HEAP_SIZE in " __FILE__ " and try again.\n");
+      fflush(stdout);
+      exit(1);
+    }
+  } while (!TAU_MEMWRAP_CAS(&bootstrap_base, &old_base, new_base));
 
   return (void*)ptr;
 }
@@ -168,24 +232,30 @@ void memory_wrapper_disable(void)
 int memory_wrapper_init(void)
 {
   static int init = 0;
-  if (init) return 0;
+  if (TAU_MEMWRAP_LOAD_ACQ(&init)) return 0;
 
 #ifdef TAU_MULTITHREAD
   pthread_once(&multithread_init_once, multithread_init);
 #endif
 
 #ifdef TAU_MEMORY_WRAPPER_DYNAMIC
-  if (Tau_init_check_dl_initialized()) {
-    Tau_memory_wrapper_register(memory_wrapper_enable, memory_wrapper_disable);
-    init = 1;
-    return 0;
+  if (!Tau_init_check_dl_initialized()) {
+    return 1;
   }
-  return 1;
+#endif
+
+#ifdef TAU_MULTITHREAD
+  pthread_mutex_lock(&resolve_mutex);
+  if (!TAU_MEMWRAP_LOAD_ACQ(&init)) {
+    Tau_memory_wrapper_register(memory_wrapper_enable, memory_wrapper_disable);
+    TAU_MEMWRAP_STORE_REL(&init, 1);
+  }
+  pthread_mutex_unlock(&resolve_mutex);
 #else
   Tau_memory_wrapper_register(memory_wrapper_enable, memory_wrapper_disable);
-  init = 1;
-  return 0;
+  TAU_MEMWRAP_STORE_REL(&init, 1);
 #endif
+  return 0;
 }
 
 /*********************************************************************
@@ -194,16 +264,12 @@ int memory_wrapper_init(void)
 
 void * malloc_wrapper(size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      malloc_system = get_system_malloc();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(malloc_t, malloc_system, get_system_malloc);
 
-    if (!malloc_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&malloc_system)) {
       return bootstrap_alloc(0, size);
     }
 
@@ -211,7 +277,7 @@ void * malloc_wrapper(size_t size)
       return malloc_system(size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -228,16 +294,12 @@ void * malloc_wrapper(size_t size)
 
 void * calloc_wrapper(size_t count, size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      calloc_system = get_system_calloc();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(calloc_t, calloc_system, get_system_calloc);
 
-    if (!calloc_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&calloc_system)) {
       char * ptr = (char*)bootstrap_alloc(0, size*count);
       char const * const end = ptr + size*count;
       char * p = ptr;
@@ -252,7 +314,7 @@ void * calloc_wrapper(size_t count, size_t size)
       return calloc_system(count, size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -268,16 +330,12 @@ void * calloc_wrapper(size_t count, size_t size)
 
 void * realloc_wrapper(void * ptr, size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      realloc_system = get_system_realloc();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(realloc_t, realloc_system, get_system_realloc);
 
-    if (!realloc_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&realloc_system)) {
       return bootstrap_alloc(0, size);
     }
 
@@ -285,7 +343,7 @@ void * realloc_wrapper(void * ptr, size_t size)
       return realloc_system(ptr, size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -301,16 +359,12 @@ void * realloc_wrapper(void * ptr, size_t size)
 
 void free_wrapper(void * ptr)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-     initializing = 1;
-     free_system = get_system_free();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(free_t, free_system, get_system_free);
 
-    if (!free_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&free_system)) {
       bootstrap_free(ptr);
       return;
     }
@@ -324,7 +378,7 @@ void free_wrapper(void * ptr)
       return;
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -351,16 +405,12 @@ void free_wrapper(void * ptr)
 
 void * memalign_wrapper(size_t alignment, size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      memalign_system = get_system_memalign();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(memalign_t, memalign_system, get_system_memalign);
 
-    if (!memalign_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&memalign_system)) {
       return bootstrap_alloc(0, size);
     }
 
@@ -368,7 +418,7 @@ void * memalign_wrapper(size_t alignment, size_t size)
       return memalign_system(alignment, size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -384,16 +434,12 @@ void * memalign_wrapper(size_t alignment, size_t size)
 
 int posix_memalign_wrapper(void ** ptr, size_t alignment, size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      posix_memalign_system = get_system_posix_memalign();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(posix_memalign_t, posix_memalign_system, get_system_posix_memalign);
 
-    if (!posix_memalign_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&posix_memalign_system)) {
       *ptr = bootstrap_alloc(0, size);
       return 0;
     }
@@ -402,7 +448,7 @@ int posix_memalign_wrapper(void ** ptr, size_t alignment, size_t size)
       return posix_memalign_system(ptr, alignment, size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -418,16 +464,12 @@ int posix_memalign_wrapper(void ** ptr, size_t alignment, size_t size)
 
 void * valloc_wrapper(size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      valloc_system = get_system_valloc();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(valloc_t, valloc_system, get_system_valloc);
 
-    if (!valloc_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&valloc_system)) {
       return bootstrap_alloc(PAGE_SIZE, size);
     }
 
@@ -435,7 +477,7 @@ void * valloc_wrapper(size_t size)
       return valloc_system(size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -451,16 +493,12 @@ void * valloc_wrapper(size_t size)
 
 void * pvalloc_wrapper(size_t size)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      pvalloc_system = get_system_pvalloc();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(pvalloc_t, pvalloc_system, get_system_pvalloc);
 
-    if (!pvalloc_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&pvalloc_system)) {
       size = (size + PAGE_SIZE-1) & ~(PAGE_SIZE-1);
       return bootstrap_alloc(PAGE_SIZE, size);
     }
@@ -469,7 +507,7 @@ void * pvalloc_wrapper(size_t size)
       return pvalloc_system(size);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
@@ -488,16 +526,12 @@ void * pvalloc_wrapper(size_t size)
 
 int puts_wrapper(const char *s)
 {
-  static int initializing = 0;
   static int bootstrapped = 0;
 
-  if (!bootstrapped) {
-    if (!initializing) {
-      initializing = 1;
-      puts_system = get_system_puts();
-    }
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    TAU_RESOLVE_SYSTEM_FN(puts_t, puts_system, get_system_puts);
 
-    if (!puts_system) {
+    if (!TAU_MEMWRAP_LOAD_ACQ(&puts_system)) {
       return 0;
     }
 
@@ -505,15 +539,17 @@ int puts_wrapper(const char *s)
       return puts_system(s);
     }
 
-    bootstrapped = 1;
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
   if (*memory_wrapper_disabled_flag()) {
     return puts_system(s);
   } else {
+    int ret;
     memory_wrapper_disable();
-    return puts_system(s);
+    ret = puts_system(s);
     memory_wrapper_enable();
+    return ret;
   }
 }
 
