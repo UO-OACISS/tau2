@@ -547,12 +547,11 @@ int RtsLayer::LockDB(void) {
 #ifdef DEBUG_LOCK_PROBLEMS
   thread_local static void* old_callstack[stack_depth];
   thread_local static int old_frames;
-#endif
-  // use the init value so the compiler doesn't complain
 #ifndef TAU_WINDOWS
   int tid=gettid();
 #else
   int tid=localThreadId();
+#endif
 #endif
 /* This block of code is helpful in debugging deadlocks... see the top of this file */
 	TAU_ASSERT(Tau_global_get_insideTAU() > 0, "Thread is trying for DB lock but it is not in TAU");
@@ -623,10 +622,12 @@ int RtsLayer::LockDB(void) {
 }
 
 int RtsLayer::UnLockDB(void) {
+#ifdef DEBUG_LOCK_PROBLEMS
 #ifndef TAU_WINDOWS
   int tid=gettid();
 #else
   int tid=localThreadId();
+#endif
 #endif
   TAU_ASSERT(lockDBCount() > 0, "Thread is releasing DB lock it does not hold");
   lockDBCount()--;
@@ -735,7 +736,9 @@ int RtsLayer::LockEnv(void)
 #ifdef TAU_ENVLOCK_IS_DBLOCK
   return LockDB();
 #else
+#if defined(DEBUG_LOCK_PROBLEMS) || defined(DEBUG_LOCK_PROBLEMS_disabled)
   int tid=gettid();
+#endif
 	TAU_ASSERT(Tau_global_get_insideTAU() > 0, "Thread is trying for Env lock but it is not in TAU");
 /* This block of code is helpful in debugging deadlocks... see the top of this file */
 #ifdef DEBUG_LOCK_PROBLEMS
@@ -773,7 +776,9 @@ int RtsLayer::UnLockEnv(void)
 #ifdef TAU_ENVLOCK_IS_DBLOCK
   return UnLockDB();
 #else
+#ifdef DEBUG_LOCK_PROBLEMS_disabled
   int tid=gettid();
+#endif
   TAU_ASSERT(lockEnvCount() > 0, "Thread is releasing Env lock it does not hold");
   lockEnvCount()--;
   if (lockEnvCount() == 0) {

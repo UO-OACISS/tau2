@@ -536,20 +536,6 @@ void TauContextUserEvent::TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double 
 
         TauUserEvent * localContextEvent;
         RtsLayer::LockDB();
-#ifdef DEBUG_ASSERT
-        // Scan for NULL keys before the comparator-driven find() traversal.
-        // std::map forward iteration does NOT invoke ContextEventMapCompare,
-        // so this loop is safe even when a NULL key is already in the tree.
-        // It fires earlier and with a cleaner backtrace than the comparator
-        // assert that would fire during find() below.
-        for (auto const & kv : contextMap) {
-          TAU_ASSERT(kv.first != NULL,
-                     "NULL key in contextMap (pre-find scan); "
-                     "re-run with AddressSanitizer or Valgrind to find the "
-                     "corruption source (signal-handler race in "
-                     "TauSignalSafeAllocator or heap overflow suspected)");
-        }
-#endif
         ContextEventMap::const_iterator it = contextMap.find(comparison);
         if (it == contextMap.end()) {
           // Release the lock before constructing the new TauUserEvent.
