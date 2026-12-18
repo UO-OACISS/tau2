@@ -50,12 +50,11 @@ using namespace tau;
 #define TAU_BUFFER_SIZE sizeof(TAU_EV)*TAU_MAX_RECORDS
 
 extern "C" int Tau_get_usesMPI(void);
-static unsigned long long TauMaxTraceRecords = 0;
-static int TauBufferSize = 0;
 
 struct TraceThreadData
 {
 	TAU_EV *TraceBuffer=NULL;
+	unsigned long long maxRecords=0;
 	unsigned int TauCurrentEvent=0;
 	int TauTraceFd=0;
 	int TauTraceInitialized=0;
@@ -75,56 +74,49 @@ struct TraceThreadVector : vector<TraceThreadData *>{
 };
 
 
-struct TraceThreadVector_local : vector<TraceThreadData *>{
-    TraceThreadVector_local() {
-        // nothing
-    }
-
-    virtual ~TraceThreadVector_local(){
-        //destructed=true;
-        //Tau_destructor_trigger();
-    }
-};
-
 std::mutex TraceThreadListMutex;
 static TraceThreadVector ThreadList;
-static thread_local TraceThreadVector_local  ThreadListCache; 
+
+// Single-entry thread-local cache for the calling thread's own TraceThreadData*.
+// TraceThreadData objects are heap-allocated, never freed, and never moved, so
+// the cached pointer remains valid for the life of the process.  The struct is
+// zero-initialized (.tbss) and trivially destructible, so it needs no dynamic
+// TLS initializer and remains safe to read during thread teardown after
+// non-trivial thread_local destructors have run.
+struct TraceThreadCache {
+  int tid;
+  TraceThreadData* data;
+};
+static thread_local TraceThreadCache tl_trace_cache = { 0, NULL };
 
 static TraceThreadData* getTracerVector(int tid){
+  if (tid < 0) {
+    tid = 0;
+  }
+  TraceThreadCache &cache = tl_trace_cache;
+  if (cache.data != NULL && cache.tid == tid) {
+    return cache.data;
+  }
 
-  TraceThreadData* TVOut=NULL;
-  static thread_local const unsigned int local_tid = RtsLayer::myThread();
-  
-  if(tid!=0 && (tid == local_tid)){// use_metric_tls && !destructed && !destructed_local) {
-        if(ThreadListCache.size() > tid) {
-            TVOut = ThreadListCache.operator[](tid);
-            if(TVOut != NULL) {
-                return TVOut;
-            }
-        }
+  TraceThreadData* TVOut;
+  {
+    std::lock_guard<std::mutex> guard(TraceThreadListMutex);
+    while (ThreadList.size() <= (size_t)tid) {
+      ThreadList.push_back(new TraceThreadData());
     }
-   //if(destructed_local || destructed){return MOut;}
-  
-  
-      // Not in thread-local cache, or cache not searched.
-    // Create a new FunctionMetrics instance.
-  std::lock_guard<std::mutex> guard(TraceThreadListMutex);
-	while(ThreadList.size()<=tid){
-		ThreadList.push_back(new TraceThreadData());
-	}
-    
-    TVOut=ThreadList[tid];
+    TVOut = ThreadList[tid];
+  }
 
-    // Use thread-local optimization if the current thread is requesting its own metrics.
-    if(tid !=0 && (tid == local_tid)) { //use_metric_tls && 
-        // Ensure the FMetricList vector is long enough to accomodate the new cached item.
-        while(ThreadListCache.size() <= tid) {
-            ThreadListCache.push_back(NULL);
-        }    
-        // Store the FunctionMetrics pointer in the thread-local cache
-        ThreadListCache.operator[](tid) = TVOut;
-    } 
- return TVOut;
+  // Populate once for this thread's own tid.  Publishing data after tid (with
+  // a signal fence) ensures a signal handler on this thread never observes a
+  // mismatched (tid, data) pair, and write-once immutability eliminates both
+  // read-side and write-side races under nested signals.
+  if (cache.data == NULL && tid == RtsLayer::myThread()) {
+    cache.tid = tid;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    cache.data = TVOut;
+  }
+  return TVOut;
 }
 
 /* Trace buffer */
@@ -241,13 +233,14 @@ extern "C" x_uint64 TauTraceGetTimeStamp() {
 
 /* Write event to buffer only [without overflow check] */
 void TauTraceEventOnly(long int ev, x_int64 par, int tid) {
-  TAU_EV * tau_ev_ptr = &getTraceBuffer(tid)[getTauCurrentEvent(tid)] ;
+  TraceThreadData *td = getTracerVector(tid);
+  TAU_EV * tau_ev_ptr = &td->TraceBuffer[td->TauCurrentEvent];
   tau_ev_ptr->ev   = ev;
   tau_ev_ptr->ti   = TauTraceGetTimeStamp(tid);
   tau_ev_ptr->par  = par;
   tau_ev_ptr->nid  = RtsLayer::myNode();
   tau_ev_ptr->tid  = tid;
-  incrementTauCurrentEvent(tid);
+  td->TauCurrentEvent++;
 }
 
 /* Set the flag for flushing the EDF file, 1 means flush edf file. */
@@ -340,9 +333,9 @@ void TauTraceFlushBuffer(int tid)
 #endif /* _AIX */
 
   if (TauTraceGetFlushEvents()) {
-    /* Dump the EDF file before writing trace data */
+    /* Dump the EDF file before writing trace data. TauTraceDumpEDF clears
+       the flush flag while holding the DB lock. */
     TauTraceDumpEDF(tid);
-    TauTraceSetFlushEvents(0);
   }
 
   int numEventsToBeFlushed = getTauCurrentEvent(tid); /* starting from 0 */
@@ -409,34 +402,23 @@ static inline void setTauBufferAllocated(int tid, bool value){
 	getTracerVector(tid)->allocated=value;
 }
 
-/* Initialize tracing. TauTraceInit should be called in every trace routine to ensure that
-   the trace file is initialized */
-int TauTraceInit(int tid)
+/* TAU-format trace initialization for one thread. Returns the number of
+   trace records generated. */
+static int TauTraceInitThread(int tid)
 {
-  TauInternalFunctionGuard protects_this_function;
-
-#ifdef TAU_OTF2
-  if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_OTF2) {
-      return TauTraceOTF2Init(tid);
-  }
-#endif
-#ifdef TAU_PERFETTO
-  if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_PERFETTO) {
-      return TauTracePerfettoInit(tid);
-  }
-#endif
-
-   if (!getTauBufferAllocated(tid)) {
-     TauMaxTraceRecords = (unsigned long long) TauEnv_get_max_records(); 
-     TauBufferSize = sizeof(TAU_EV)*TauMaxTraceRecords; 
-     setTraceBuffer(tid,(TAU_EV*) malloc(TauBufferSize));
-     if (getTraceBuffer(tid) == (TAU_EV *) NULL) {
+   TraceThreadData *td = getTracerVector(tid);
+   if (!td->allocated) {
+     unsigned long long maxRecords = (unsigned long long) TauEnv_get_max_records();
+     size_t bufSize = sizeof(TAU_EV) * (size_t)maxRecords;
+     td->TraceBuffer = (TAU_EV*) malloc(bufSize);
+     if (td->TraceBuffer == (TAU_EV *) NULL) {
        fprintf(stderr, 
           "TAU: FATAL Error: Trace buffer malloc failed.\n"
           "TAU: Please rerun the application with the TAU_MAX_RECORDS environment variable set to a smaller value\n");
        exit(1);
      }
-     setTauBufferAllocated(tid, true);
+     td->maxRecords = maxRecords;
+     td->allocated = true;
    }
 
   /* For non-MPI apps running against an MPI-configured TAU library,
@@ -494,6 +476,26 @@ int TauTraceInit(int tid)
     retvalue ++;
   }
   return retvalue;
+}
+
+/* Initialize tracing. TauTraceInit should be called in every trace routine to ensure that
+   the trace file is initialized */
+int TauTraceInit(int tid)
+{
+  TauInternalFunctionGuard protects_this_function;
+
+#ifdef TAU_OTF2
+  if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_OTF2) {
+      return TauTraceOTF2Init(tid);
+  }
+#endif
+#ifdef TAU_PERFETTO
+  if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_PERFETTO) {
+      return TauTracePerfettoInit(tid);
+  }
+#endif
+
+  return TauTraceInitThread(tid);
 }
 
 /* This routine is typically invoked when multiple SET_NODE calls are
@@ -566,14 +568,21 @@ void TauTraceEventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts, int
 #endif
 
   int i;
-  int records_created = TauTraceInit(tid);
+  // TraceThreadData objects are never freed or moved, so this pointer stays
+  // valid across the nested TauTraceInitThread/TauTraceFlushBuffer calls
+  // below; its fields are re-read after each such call.
+  TraceThreadData *td = getTracerVector(tid);
+  int records_created = 0;
+  if (!td->allocated || !td->TauTraceInitialized) {
+    records_created = TauTraceInitThread(tid);
+  }
   /* If node was -1 when the caller read myNode() (before TauTraceInit
      auto-assigned node 0 for non-MPI apps), refresh node_id now. */
   if (node_id < 0) {
     node_id = RtsLayer::myNode();
   }
   x_uint64 timestamp;
-  TAU_EV *event = &getTraceBuffer(tid)[getTauCurrentEvent(tid)];
+  TAU_EV *event = &td->TraceBuffer[td->TauCurrentEvent];
 
   if (TauEnv_get_synchronize_clocks()) {
     ts = (x_uint64) TauSyncAdjustTimeStamp((double)ts);
@@ -587,12 +596,12 @@ void TauTraceEventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts, int
       /* Initialize only records just above the current record! */
       for (i = 0; i < records_created; i++) {
 	/* set the timestamp accordingly */
-        getTraceBuffer(tid)[getTauCurrentEvent(tid)-1-i].ti = ts; 
+        td->TraceBuffer[td->TauCurrentEvent-1-i].ti = ts;
       }
     }
   }
 
-  if (!(getTauTraceInitialized(tid)) && (getTauCurrentEvent(tid) == 0)) {
+  if (!td->TauTraceInitialized && (td->TauCurrentEvent == 0)) {
   /* not initialized  and its the first time */
     if (ev != TAU_EV_INIT) {
 	/* we need to ensure that INIT is the first event */
@@ -608,8 +617,8 @@ void TauTraceEventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts, int
       event->nid = RtsLayer::myNode();
       event->tid = tid;
  
-      incrementTauCurrentEvent(tid);
-      event = &getTraceBuffer(tid)[getTauCurrentEvent(tid)];
+      td->TauCurrentEvent++;
+      event = &td->TraceBuffer[td->TauCurrentEvent];
     }
   }
 
@@ -624,24 +633,24 @@ void TauTraceEventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts, int
   event->par = par;
   event->nid = node_id;
   event->tid = tid ;
-  incrementTauCurrentEvent(tid);
+  td->TauCurrentEvent++;
 
-  if (getTauCurrentEvent(tid) >= TauMaxTraceRecords-2) {
+  if (td->TauCurrentEvent >= td->maxRecords-2) {
     //TauTraceEventSimple (TAU_EV_FLUSH, 0, tid);
-    event = &getTraceBuffer(tid)[getTauCurrentEvent(tid)];
+    event = &td->TraceBuffer[td->TauCurrentEvent];
     event->ev = TAU_EV_FLUSH;  event->ti = timestamp; event->par = 1;
     event->nid = node_id; event->tid = tid;
-    incrementTauCurrentEvent(tid);
+    td->TauCurrentEvent++;
 
     // Flush the buffer!
     TauTraceFlushBuffer(tid);
 
     //TauTraceEventSimple (TAU_EV_FLUSH, 0, tid);
     timestamp = TauTraceGetTimeStamp(tid);
-    event = &getTraceBuffer(tid)[getTauCurrentEvent(tid)];
+    event = &td->TraceBuffer[td->TauCurrentEvent];
     event->ev = TAU_EV_FLUSH;  event->ti = timestamp; event->par = -1;
     event->nid = node_id; event->tid = tid;
-    incrementTauCurrentEvent(tid);
+    td->TauCurrentEvent++;
   }
 }
 
@@ -727,6 +736,7 @@ int TauTraceDumpEDF(int tid) {
   FILE* fp;
   int  numEvents, numExtra;
 
+  TauInternalFunctionGuard protects_this_function;
   RtsLayer::LockDB();
 
   if (tid != 0) {
@@ -821,6 +831,10 @@ int TauTraceDumpEDF(int tid) {
 #endif
 
   fclose(fp);
+  /* Clear the flush flag after the EDF write succeeds and while still holding
+     the DB lock, so new FunctionInfo registrations (which also hold LockDB)
+     cannot have their flush request lost. */
+  TauTraceSetFlushEvents(0);
   RtsLayer::UnLockDB();
   return 0;
 }
