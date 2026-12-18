@@ -157,6 +157,7 @@
 
 
 #ifdef __cplusplus
+#include <atomic>
 #include <mutex>
 //=============================================================================
 // Allocation record for heap allocation made by TAU or by the system.
@@ -199,17 +200,17 @@ public:
 
   // Total bytes allocated
   static size_t BytesAllocated() {
-    return __bytes_allocated();
+    return __bytes_allocated().load(std::memory_order_relaxed);
   }
 
   // Total bytes deallocated
   static size_t BytesDeallocated() {
-    return __bytes_deallocated();
+    return __bytes_deallocated().load(std::memory_order_relaxed);
   }
 
   // Bytes of memory protection overhead
   static size_t BytesOverhead() {
-    return __bytes_overhead();
+    return __bytes_overhead().load(std::memory_order_relaxed);
   }
 
   // Returns true if the given allocation size should be protected
@@ -221,7 +222,16 @@ public:
   // Search for an allocation record by address
   static TauAllocation * Find(allocation_map_t::key_type const & key);
   static TauAllocation * Find(void * ptr) { return Find((addr_t)ptr); }
+  // Atomically remove and return an allocation record by base address
+  static TauAllocation * Extract(allocation_map_t::key_type const & key);
+  static TauAllocation * Extract(void * ptr) { return Extract((addr_t)ptr); }
   static TauAllocation * FindContaining(void * ptr);
+
+  // Thread-safe helpers for untracked-memdbg free and realloc paths
+  static void FreePointer(void * ptr, char const * filename, int lineno);
+  static void * ReallocTracked(void * ptr, size_t size, bool free_on_fail, char const * filename, int lineno);
+  static void FinishTrackedReallocation(TauAllocation * oldAlloc, void * newPtr, void * ptr,
+      size_t size, bool free_on_fail, char const * filename, int lineno);
 
   // Records memory used at the current time
   static void TriggerHeapMemoryUsageEvent(const char * prefix = nullptr);
@@ -252,13 +262,13 @@ private:
   static leak_event_map_t & __leak_event_map();
 
   // Read/write bytes allocated
-  static size_t & __bytes_allocated();
+  static std::atomic<size_t> & __bytes_allocated();
 
   // Read/write bytes deallocated
-  static size_t & __bytes_deallocated();
+  static std::atomic<size_t> & __bytes_deallocated();
 
   // Bytes of memory protection overhead
-  static size_t & __bytes_overhead();
+  static std::atomic<size_t> & __bytes_overhead();
 
   // internal lock for memory management
   static std::mutex mtx;
@@ -353,6 +363,12 @@ private:
 
   // Triggers the memory error event associated with a filename and line number
   void TriggerErrorEvent(char const * descript, char const * filename, int lineno);
+
+  // Completes deallocation bookkeeping and deletes a record already extracted from the map
+  void FinishExtractedDeallocation(char const * filename, int lineno);
+
+  // Inserts or replaces this record in __allocation_map() under mtx
+  void PublishToMap();
 
 };
 // END class TauAllocation

@@ -206,27 +206,27 @@ TauAllocation::leak_event_map_t & TauAllocation::__leak_event_map()
 //////////////////////////////////////////////////////////////////////
 // Total bytes allocated
 //////////////////////////////////////////////////////////////////////
-size_t & TauAllocation::__bytes_allocated()
+std::atomic<size_t> & TauAllocation::__bytes_allocated()
 {
-  static size_t bytes = 0;
+  static std::atomic<size_t> bytes{0};
   return bytes;
 }
 
 //////////////////////////////////////////////////////////////////////
 // Total bytes deallocated
 //////////////////////////////////////////////////////////////////////
-size_t & TauAllocation::__bytes_deallocated()
+std::atomic<size_t> & TauAllocation::__bytes_deallocated()
 {
-  static size_t bytes = 0;
+  static std::atomic<size_t> bytes{0};
   return bytes;
 }
 
 //////////////////////////////////////////////////////////////////////
 // Bytes of memory protection overhead
 //////////////////////////////////////////////////////////////////////
-size_t & TauAllocation::__bytes_overhead()
+std::atomic<size_t> & TauAllocation::__bytes_overhead()
 {
-  static size_t bytes = 0;
+  static std::atomic<size_t> bytes{0};
   return bytes;
 }
 
@@ -245,6 +245,211 @@ TauAllocation * TauAllocation::Find(allocation_map_t::key_type const & key)
     }
   }
   return found;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Atomically remove and return an allocation record by base address.
+// Transfers exclusive ownership to the caller so no concurrent free or
+// realloc can access or delete the same TauAllocation record.
+//////////////////////////////////////////////////////////////////////
+TauAllocation * TauAllocation::Extract(allocation_map_t::key_type const & key)
+{
+  TauAllocation * found = NULL;
+  if (key) {
+    std::lock_guard<std::mutex> lck (mtx);
+    TauMemoryWrapperLocalDisable wd;
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find(key);
+    if (it != alloc_map.end()) {
+      found = it->second;
+      alloc_map.erase(it);
+    }
+  }
+  return found;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Insert or replace this record in __allocation_map() under mtx,
+// deleting any stale record that previously occupied the same address.
+//////////////////////////////////////////////////////////////////////
+void TauAllocation::PublishToMap()
+{
+  TauAllocation * stale = NULL;
+  {
+    std::lock_guard<std::mutex> lck (mtx);
+    TauMemoryWrapperLocalDisable wd;
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find(user_addr);
+    if (it != alloc_map.end()) {
+      if (it->second != this) {
+        stale = it->second;
+        it->second = this;
+      }
+    } else {
+      alloc_map[user_addr] = this;
+    }
+  }
+  delete stale;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Complete deallocation bookkeeping and delete an already-extracted
+// tracked TauAllocation record.
+//////////////////////////////////////////////////////////////////////
+void TauAllocation::FinishExtractedDeallocation(char const * filename, int lineno)
+{
+  tracked = true;
+  allocated = false;
+  size_t const sz = user_size;
+  __bytes_deallocated().fetch_add(sz, std::memory_order_relaxed);
+  TriggerDeallocationEvent(sz, filename, lineno);
+  TriggerHeapMemoryUsageEvent();
+  delete this;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Thread-safe deallocation for Tau_free(): atomically extracts tracked
+// records from __allocation_map() BEFORE calling system free(ptr) so
+// glibc cannot hand ptr to another thread while the old record is still
+// visible in the map.
+//////////////////////////////////////////////////////////////////////
+void TauAllocation::FreePointer(void * ptr, char const * filename, int lineno)
+{
+  TauAllocation * alloc = NULL;
+  bool is_tracked = false;
+  bool already_deallocated = false;
+  bool protect_free = TauEnv_get_memdbg_protect_free();
+
+  {
+    std::lock_guard<std::mutex> lck (mtx);
+    TauMemoryWrapperLocalDisable wd;
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
+    if (it != alloc_map.end()) {
+      alloc = it->second;
+      is_tracked = alloc->IsTracked();
+      if (is_tracked) {
+        alloc_map.erase(it);
+      } else if (!protect_free) {
+        alloc_map.erase(it);
+      } else if (!alloc->allocated) {
+        already_deallocated = true;
+      }
+    }
+  }
+
+  if (!alloc) {
+    TAU_VERBOSE("TAU: WARNING - Allocation record for %p not found.\n", ptr);
+    free(ptr);
+    return;
+  }
+
+  if (is_tracked) {
+    free(ptr);
+    alloc->FinishExtractedDeallocation(filename, lineno);
+  } else if (already_deallocated) {
+    alloc->TriggerErrorEvent("Deallocation of unallocated memory", filename, lineno);
+  } else {
+    alloc->Deallocate(filename, lineno);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Thread-safe tracked realloc/reallocf: extracts any existing record
+// for ptr BEFORE calling system realloc() so address reuse by another
+// thread after a moving realloc cannot collide with or UAF the old
+// TauAllocation record.
+//////////////////////////////////////////////////////////////////////
+void * TauAllocation::ReallocTracked(void * ptr, size_t size, bool free_on_fail,
+    char const * filename, int lineno)
+{
+  TauAllocation * oldAlloc = ptr ? Extract(ptr) : NULL;
+
+  /* If the original allocation was a guarded memdbg mmap allocation whose new
+   * size no longer qualifies for protection, migrate it to system memory rather
+   * than passing an mmap'd address to system realloc(). */
+  if (oldAlloc && !oldAlloc->IsTracked()) {
+    void * newPtr = NULL;
+    if (size > 0) {
+      newPtr = malloc(size);
+      if (newPtr) {
+        size_t copy_size = (size > oldAlloc->user_size) ? oldAlloc->user_size : size;
+        memcpy(newPtr, (void *)oldAlloc->user_addr, copy_size);
+        oldAlloc->Deallocate(filename, lineno);
+        Tau_track_memory_allocation(newPtr, size, filename, lineno);
+      } else if (free_on_fail) {
+        oldAlloc->Deallocate(filename, lineno);
+      } else {
+        oldAlloc->PublishToMap();
+      }
+    } else {
+      oldAlloc->Deallocate(filename, lineno);
+    }
+    return newPtr;
+  }
+
+#ifdef HAVE_REALLOCF
+  void * newPtr = free_on_fail ? reallocf(ptr, size) : realloc(ptr, size);
+#else
+  void * newPtr = realloc(ptr, size);
+#endif
+  FinishTrackedReallocation(oldAlloc, newPtr, ptr, size, free_on_fail, filename, lineno);
+  return newPtr;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Complete bookkeeping for a tracked reallocation given an extracted
+// oldAlloc (may be NULL) and the result of system realloc/reallocf.
+//////////////////////////////////////////////////////////////////////
+void TauAllocation::FinishTrackedReallocation(TauAllocation * oldAlloc, void * newPtr,
+    void * ptr, size_t size, bool free_on_fail, char const * filename, int lineno)
+{
+  if (!newPtr) {
+    if (oldAlloc) {
+      if (size == 0 || free_on_fail) {
+        oldAlloc->FinishExtractedDeallocation(filename, lineno);
+      } else {
+        // System realloc failed with size > 0; original ptr remains valid.
+        oldAlloc->PublishToMap();
+      }
+    }
+    return;
+  }
+
+  if (oldAlloc && (addr_t)newPtr == oldAlloc->user_addr) {
+    // In-place resize: ptr was not freed and no other thread could reuse it.
+    size_t const old_size = oldAlloc->user_size;
+    oldAlloc->tracked = true;
+    oldAlloc->allocated = true;
+    if (old_size != size) {
+      if (old_size > size) {
+        __bytes_deallocated().fetch_add(old_size - size, std::memory_order_relaxed);
+        oldAlloc->TriggerDeallocationEvent(old_size - size, filename, lineno);
+      } else {
+        __bytes_allocated().fetch_add(size - old_size, std::memory_order_relaxed);
+        oldAlloc->TriggerAllocationEvent(size - old_size, filename, lineno);
+      }
+      oldAlloc->user_size = size;
+      oldAlloc->alloc_size = size;
+    }
+    oldAlloc->PublishToMap();
+    TriggerHeapMemoryUsageEvent();
+    return;
+  }
+
+  // Moving realloc (or fresh allocation when ptr == NULL).
+  if (oldAlloc) {
+    size_t const old_size = oldAlloc->user_size;
+    __bytes_deallocated().fetch_add(old_size, std::memory_order_relaxed);
+    oldAlloc->TriggerDeallocationEvent(old_size, filename, lineno);
+    delete oldAlloc;
+  }
+
+  if (size > 0) {
+    Tau_track_memory_allocation(newPtr, size, filename, lineno);
+  } else {
+    TriggerHeapMemoryUsageEvent();
+  }
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -430,16 +635,15 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
     if(ugap_size) memset(ugap_addr, fill_pattern, ugap_size);
   }
 
-  {
-    std::lock_guard<std::mutex> lck (mtx);
-    TauMemoryWrapperLocalDisable wd;
-    __bytes_allocated() += user_size;
-    __bytes_overhead() += alloc_size - user_size;
-    __allocation_map()[user_addr] = this;
-  }
-
   allocated = true;
+  /* Populate alloc_event before publishing this record into __allocation_map()
+   * so no concurrent thread can delete this object while alloc_event is written. */
   TriggerAllocationEvent(user_size, filename, lineno);
+
+  __bytes_allocated().fetch_add(user_size, std::memory_order_relaxed);
+  __bytes_overhead().fetch_add(alloc_size - user_size, std::memory_order_relaxed);
+  PublishToMap();
+
   TriggerMemDbgOverheadEvent();
   TriggerHeapMemoryUsageEvent();
 
@@ -517,15 +721,17 @@ void TauAllocation::Deallocate(const char * filename, int lineno)
     Protect(alloc_addr, alloc_size);
   }
 
-  {
+  __bytes_deallocated().fetch_add(user_size, std::memory_order_relaxed);
+  if (protect_free) {
+    __bytes_overhead().fetch_add(user_size, std::memory_order_relaxed);
+  } else {
+    __bytes_overhead().fetch_sub(alloc_size - user_size, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lck (mtx);
     TauMemoryWrapperLocalDisable wd;
-    __bytes_deallocated() += user_size;
-    if (protect_free) {
-        __bytes_overhead() += user_size;
-    } else {
-        __bytes_overhead() -= alloc_size - user_size;
-        __allocation_map().erase(user_addr);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find(user_addr);
+    if (it != alloc_map.end() && it->second == this) {
+      alloc_map.erase(it);
     }
   }
 
@@ -570,24 +776,22 @@ void TauAllocation::TrackAllocation(void * ptr, size_t size, const char * filena
   tracked = true;
   allocated = true;
 
-  if (size) {
-    if (!alloc_addr) {
-      addr_t addr = (addr_t)ptr;
-      alloc_addr = addr;
-      alloc_size = size;
-      user_addr = addr;
-      user_size = size;
-    }
-    {
-        std::lock_guard<std::mutex> lck (mtx);
-        TauMemoryWrapperLocalDisable wd;
-        __bytes_allocated() += user_size;
-        __allocation_map()[user_addr] = this;
-    }
+  if (ptr && size) {
+    addr_t addr = (addr_t)ptr;
+    alloc_addr = addr;
+    alloc_size = size;
+    user_addr = addr;
+    user_size = size;
 
+    /* Populate alloc_event before publishing this record into __allocation_map()
+     * so no concurrent thread can delete this object while alloc_event is written. */
     TriggerAllocationEvent(user_size, filename, lineno);
+
+    __bytes_allocated().fetch_add(user_size, std::memory_order_relaxed);
+    PublishToMap();
+
     TriggerHeapMemoryUsageEvent();
-  } else if (!TauEnv_get_memdbg_zero_malloc()) {
+  } else if (!size && !TauEnv_get_memdbg_zero_malloc()) {
     TriggerErrorEvent("Allocation of zero bytes", filename, lineno);
   }
 }
@@ -601,14 +805,19 @@ void TauAllocation::TrackDeallocation(const char * filename, int lineno)
   tracked = true;
   allocated = false;
 
+  size_t const sz = user_size;
   {
     std::lock_guard<std::mutex> lck (mtx);
     TauMemoryWrapperLocalDisable wd;
-    __bytes_deallocated() += user_size;
-    __allocation_map().erase(user_addr);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find(user_addr);
+    if (it != alloc_map.end() && it->second == this) {
+      alloc_map.erase(it);
+    }
   }
 
-  TriggerDeallocationEvent(user_size, filename, lineno);
+  __bytes_deallocated().fetch_add(sz, std::memory_order_relaxed);
+  TriggerDeallocationEvent(sz, filename, lineno);
   TriggerHeapMemoryUsageEvent();
 
   // We don't need this record anymore
@@ -630,8 +839,10 @@ void TauAllocation::TrackReallocation(void * ptr, size_t size, const char * file
     if (size) {
       if (user_addr == addr) {
         if (user_size > size) {
+          __bytes_deallocated().fetch_add(user_size - size, std::memory_order_relaxed);
           TriggerDeallocationEvent(user_size - size, filename, lineno);
         } else {
+          __bytes_allocated().fetch_add(size - user_size, std::memory_order_relaxed);
           TriggerAllocationEvent(size - user_size, filename, lineno);
         }
         tracked = true;
@@ -641,21 +852,28 @@ void TauAllocation::TrackReallocation(void * ptr, size_t size, const char * file
       } else {
         // Track deallocation of old memory without destroying this object
         {
-            std::lock_guard<std::mutex> lck (mtx);
-            TauMemoryWrapperLocalDisable wd;
-            __bytes_deallocated() += user_size;
-            __allocation_map().erase(user_addr);
+          std::lock_guard<std::mutex> lck (mtx);
+          TauMemoryWrapperLocalDisable wd;
+          allocation_map_t & alloc_map = __allocation_map();
+          allocation_map_t::iterator it = alloc_map.find(user_addr);
+          if (it != alloc_map.end() && it->second == this) {
+            alloc_map.erase(it);
+          }
         }
+        __bytes_deallocated().fetch_add(user_size, std::memory_order_relaxed);
         TriggerDeallocationEvent(user_size, filename, lineno);
 
         // Reuse this object to track the new resized allocation
         TrackAllocation(ptr, size, filename, lineno);
+        return;
       }
     } else {
       TrackDeallocation(filename, lineno);
+      return;
     }
   } else {
     TrackAllocation(ptr, size, filename, lineno);
+    return;
   }
   TriggerHeapMemoryUsageEvent();
 }
@@ -1081,8 +1299,10 @@ size_t Tau_page_size(void)
 extern "C"
 double Tau_max_RSS(void)
 {
-  if (TauAllocation::BytesAllocated()) {
-    size_t bytes = TauAllocation::BytesAllocated() - TauAllocation::BytesDeallocated();
+  size_t const allocated = TauAllocation::BytesAllocated();
+  if (allocated) {
+    size_t const deallocated = TauAllocation::BytesDeallocated();
+    size_t const bytes = (allocated > deallocated) ? (allocated - deallocated) : 0;
     return (double)bytes / 1024.0;
   } else {
 #if defined(HAVE_MALLINFO_DISABLED)
@@ -1188,13 +1408,16 @@ void Tau_track_memory_allocation(void * ptr, size_t size, char const * filename,
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  TauAllocation * alloc = TauAllocation::Find(ptr);
-  if (!alloc) {
-    alloc = new TauAllocation;
-    alloc->TrackAllocation(ptr, size, filename, lineno);
-  } else {
-    //TAU_VERBOSE("TAU: WARNING - Allocation record for %p already exists\n", ptr);
+  if (!ptr || !size) {
+    if (!size && !TauEnv_get_memdbg_zero_malloc()) {
+      TauAllocation tmp;
+      tmp.TrackAllocation(ptr, size, filename, lineno);
+    }
+    return;
   }
+
+  TauAllocation * alloc = new TauAllocation;
+  alloc->TrackAllocation(ptr, size, filename, lineno);
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1206,7 +1429,7 @@ void Tau_track_memory_deallocation(void * ptr, char const * filename, int lineno
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  TauAllocation * alloc = TauAllocation::Find(ptr);
+  TauAllocation * alloc = TauAllocation::Extract(ptr);
   if (alloc) {
     alloc->TrackDeallocation(filename, lineno);
   } else {
@@ -1224,11 +1447,8 @@ void Tau_track_memory_reallocation(void * newPtr, void * ptr, size_t size,
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  TauAllocation * alloc = TauAllocation::Find(ptr);
-  if (!alloc) {
-    alloc = new TauAllocation;
-  }
-  alloc->TrackReallocation(newPtr, size, filename, lineno);
+  TauAllocation * oldAlloc = ptr ? TauAllocation::Extract(ptr) : NULL;
+  TauAllocation::FinishTrackedReallocation(oldAlloc, newPtr, ptr, size, false, filename, lineno);
 }
 
 
@@ -1375,11 +1595,7 @@ if(TauEnv_get_show_memory_functions()) {
       ptr = alloc->Allocate(size, 0, 0, filename, lineno);
     }
   } else {
-    void * newPtr = realloc(ptr, size);
-    if (newPtr) {
-      Tau_track_memory_reallocation(newPtr, ptr, size, filename, lineno);
-    }
-    ptr = newPtr;
+    ptr = TauAllocation::ReallocTracked(ptr, size, false, filename, lineno);
   }
   TAU_PROFILE_STOP(t);
 }
@@ -1424,11 +1640,7 @@ else{
       ptr = alloc->Allocate(size, 0, 0, filename, lineno);
     }
   } else {
-    void * newPtr = realloc(ptr, size);
-    if (newPtr) {
-      Tau_track_memory_reallocation(newPtr, ptr, size, filename, lineno);
-    }
-    ptr = newPtr;
+    ptr = TauAllocation::ReallocTracked(ptr, size, false, filename, lineno);
   }
 }
   return ptr;
@@ -1448,38 +1660,17 @@ void Tau_free(void * ptr, char const * filename, int lineno)
   if (ptr) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;
-    TauAllocation * alloc = TauAllocation::Find(ptr);
 
 if(TauEnv_get_show_memory_functions()) {
     char name[1024];
     BuildTimerName(name, "void free(void*) C", filename, lineno);
     TAU_PROFILE_TIMER(t, name, "", TAU_USER);
     TAU_PROFILE_START(t);
-    if (alloc) {
-      if (alloc->IsTracked()) {
-        alloc->TrackDeallocation(filename, lineno);
-        free(ptr);
-      } else {
-        alloc->Deallocate(filename, lineno);
-      }
-    } else {
-      TAU_VERBOSE("TAU: WARNING - Allocation record for %p not found.\n", ptr);
-      free(ptr);
-    }
+    TauAllocation::FreePointer(ptr, filename, lineno);
     TAU_PROFILE_STOP(t);
 }
 else{
-    if (alloc) {
-      if (alloc->IsTracked()) {
-        alloc->TrackDeallocation(filename, lineno);
-        free(ptr);
-      } else {
-        alloc->Deallocate(filename, lineno);
-      }
-    } else {
-      TAU_VERBOSE("TAU: WARNING - Allocation record for %p not found.\n", ptr);
-      free(ptr);
-    }
+    TauAllocation::FreePointer(ptr, filename, lineno);
 }
   }
 #endif
@@ -1730,11 +1921,7 @@ if(TauEnv_get_show_memory_functions()) {
       ptr = alloc->Allocate(size, 0, 0, filename, lineno);
     }
   } else {
-    void * newPtr = reallocf(ptr, size);
-    if (newPtr) {
-      Tau_track_memory_reallocation(newPtr, ptr, size, filename, lineno);
-    }
-    ptr = newPtr;
+    ptr = TauAllocation::ReallocTracked(ptr, size, true, filename, lineno);
   }
   TAU_PROFILE_STOP(t);
 }
@@ -1783,11 +1970,7 @@ else {
       ptr = alloc->Allocate(size, 0, 0, filename, lineno);
     }
   } else {
-    void * newPtr = reallocf(ptr, size);
-    if (newPtr) {
-      Tau_track_memory_reallocation(newPtr, ptr, size, filename, lineno);
-    }
-    ptr = newPtr;
+    ptr = TauAllocation::ReallocTracked(ptr, size, true, filename, lineno);
   }
 }
   return ptr;
