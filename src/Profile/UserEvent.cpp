@@ -351,14 +351,30 @@ void TauUserEvent::TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double timesta
 
 void TauUserEvent::ReportStatistics(bool ForEachThread)
 {
+  TauInternalFunctionGuard protects_this_function;
   TAU_EVENT_DATATYPE TotalNumEvents, TotalSumValue, Minima, Maxima;
-  AtomicEventDB::iterator it;
 
   Maxima = Minima = 0;
   cout << "TAU Runtime Statistics" << endl;
   cout << "*************************************************************" << endl;
 
-  for (it = TheEventDB().begin(); it != TheEventDB().end(); it++) {
+  // Snapshot event pointers under LockDB() into a plain vector (not AtomicEventDB,
+  // whose destructor invokes Tau_destructor_trigger()) so concurrent registrations
+  // cannot invalidate iterators and LockDB() is not held across DataVectorMutex or I/O.
+  AtomicEventDB &eventDB = TheEventDB();
+  std::vector<TauUserEvent*> events;
+  {
+    struct DBLockGuard {
+      DBLockGuard() { RtsLayer::LockDB(); }
+      ~DBLockGuard() { RtsLayer::UnLockDB(); }
+    } dbLock;
+    events.assign(eventDB.begin(), eventDB.end());
+  }
+
+  for (std::vector<TauUserEvent*>::iterator it = events.begin(); it != events.end(); it++) {
+    if (!(*it)) {
+      continue;
+    }
     DEBUGPROFMSG("TauUserEvent "<<
         (*it)->GetName() << "\n Min " << (*it)->GetMin() << "\n Max " <<
         (*it)->GetMax() << "\n Mean " << (*it)->GetMean() << "\n Sum Sqr " <<

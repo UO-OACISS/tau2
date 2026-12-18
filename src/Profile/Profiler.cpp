@@ -889,16 +889,33 @@ void TauProfiler_theFunctionList(const char ***inPtr, int *numFuncs, bool addNam
   if (addName) {
     numberOfFunctions++;
   } else {
-    //We do not want to pass back internal pointers.
-    *inPtr = (char const **)malloc(sizeof(char *) * numberOfFunctions);
+    // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+    // TAU initialization cannot run while holding the DB lock.
+    vector<FunctionInfo*> &funcDB = TheFunctionDB();
 
-  // don't iterate over the FunctionInfo vector without the lock!
-  RtsLayer::LockDB();
-    for (int i = 0; i < numberOfFunctions; i++) {
-      (*inPtr)[i] = TheFunctionDB()[i]->GetName();
+    // Read size, allocate, and copy under LockDB() so concurrent FunctionInfo
+    // registrations cannot outgrow the allocation or invalidate storage.
+    RtsLayer::LockDB();
+    const size_t count = funcDB.size();
+    // We do not want to pass back internal pointers.
+    const char **list = (const char **)malloc(sizeof(char *) * count);
+    if (list == NULL) {
+      *inPtr = NULL;
+      *numFuncs = 0;
+      RtsLayer::UnLockDB();
+      return;
     }
-  RtsLayer::UnLockDB();
-    *numFuncs = numberOfFunctions;
+
+    size_t idx = 0;
+    for (size_t i = 0; i < count; i++) {
+      if (funcDB[i] != NULL) {
+        list[idx++] = funcDB[i]->GetName();
+      }
+    }
+    RtsLayer::UnLockDB();
+
+    *inPtr = list;
+    *numFuncs = (int)idx;
   }
 }
 
@@ -946,19 +963,32 @@ void TauProfiler_getUserEventList(const char ***inPtr, int *numUserEvents)
 {
   TauInternalFunctionGuard protects_this_function;
 
-  *numUserEvents = 0;
+  // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+  // TAU initialization cannot run while holding the DB lock.
+  AtomicEventDB &eventDB = TheEventDB();
 
-  AtomicEventDB::iterator eit;
-
-  for (eit = TheEventDB().begin(); eit != TheEventDB().end(); eit++) {
-    (*numUserEvents)++;
+  // Hold LockDB() across size query, allocation, and copy so concurrent
+  // TauUserEvent registrations cannot reallocate TheEventDB() mid-scan.
+  RtsLayer::LockDB();
+  const size_t count = eventDB.size();
+  const char **list = (const char **)malloc(sizeof(char *) * count);
+  if (list == NULL) {
+    *inPtr = NULL;
+    *numUserEvents = 0;
+    RtsLayer::UnLockDB();
+    return;
   }
 
-  *inPtr = (char const **)malloc(sizeof(char*) * *numUserEvents);
-
-  for (int i = 0; i < *numUserEvents; i++) {
-    (*inPtr)[i] = TheEventDB()[i]->GetName().c_str();
+  size_t idx = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (eventDB[i] != NULL) {
+      list[idx++] = eventDB[i]->GetName().c_str();
+    }
   }
+  RtsLayer::UnLockDB();
+
+  *inPtr = list;
+  *numUserEvents = (int)idx;
 }
 
 void TauProfiler_getUserEventValues(const char **inUserEvents, int numUserEvents, int **numEvents, double **max,
@@ -1212,23 +1242,36 @@ bool startsWith(const char *pre, const char *str)
 // writes user events to the file
 static int writeUserEvents(FILE *fp, int tid)
 {
+  TauInternalFunctionGuard protects_this_function;
+  // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+  // TAU initialization cannot run while holding the DB lock.
+  AtomicEventDB &eventDB = TheEventDB();
   AtomicEventDB::iterator it;
 
   fprintf(fp, "0 aggregates\n");    // For now there are no aggregates
 
+  // Guard both passes over TheEventDB() under LockDB() so concurrent user-event
+  // registrations cannot reallocate the vector or make the header count and body disagree.
+  struct DBLockGuard {
+    DBLockGuard() { RtsLayer::LockDB(); }
+    ~DBLockGuard() { RtsLayer::UnLockDB(); }
+  } dbLock;
+
   // Print UserEvent Data if any
   int numEvents = 0;
-  for (it = TheEventDB().begin(); it != TheEventDB().end(); ++it) {
-    if ((*it) && (*it)->GetNumEvents(tid) == 0 && !startsWith("CUDA", (*it)->GetName().c_str())) {    // skip user events with no calls
+  for (it = eventDB.begin(); it != eventDB.end(); ++it) {
+    TauUserEvent *ue = *it;
+    if (!ue) {
       continue;
     }
-    if ((*it)->GetWriteAsMetric()) { //skip events that are written out as metrics.
-      printf("skipping: %s.\n", (*it)->GetName().c_str());
+    if (ue->GetNumEvents(tid) == 0 && !startsWith("CUDA", ue->GetName().c_str())) {    // skip user events with no calls
       continue;
     }
-    if ((*it)) {
-      numEvents++;
+    if (ue->GetWriteAsMetric()) { //skip events that are written out as metrics.
+      printf("skipping: %s.\n", ue->GetName().c_str());
+      continue;
     }
+    numEvents++;
   }
 
   if (numEvents > 0) {
@@ -1238,11 +1281,13 @@ static int writeUserEvents(FILE *fp, int tid)
     fprintf(fp, "%d userevents\n", numEvents);
     fprintf(fp, "# eventname numevents max min mean sumsqr\n");
 
-    for (it = TheEventDB().begin(); it != TheEventDB().end(); ++it) {
-      if ((*it) && (*it)->GetNumEvents(tid) == 0 && !startsWith("CUDA", (*it)->GetName().c_str())) continue;
-      if ((*it) && (*it)->GetWriteAsMetric()) continue;
-      fprintf(fp, "\"%s\" %ld %.16G %.16G %.16G %.16G\n", (*it)->GetName().c_str(), (*it)->GetNumEvents(tid),
-          (*it)->GetMax(tid), (*it)->GetMin(tid), (*it)->GetMean(tid), (*it)->GetSumSqr(tid));
+    for (it = eventDB.begin(); it != eventDB.end(); ++it) {
+      TauUserEvent *ue = *it;
+      if (!ue) continue;
+      if (ue->GetNumEvents(tid) == 0 && !startsWith("CUDA", ue->GetName().c_str())) continue;
+      if (ue->GetWriteAsMetric()) continue;
+      fprintf(fp, "\"%s\" %ld %.16G %.16G %.16G %.16G\n", ue->GetName().c_str(), ue->GetNumEvents(tid),
+          ue->GetMax(tid), ue->GetMin(tid), ue->GetMean(tid), ue->GetSumSqr(tid));
     }
   }
   return 0;
@@ -1618,20 +1663,26 @@ static int writeFunctionData(FILE *fp, int tid, int metric, const char **inFuncs
     return 0;
 }
 
-// Writes function event data
-static int getTrueFunctionCount(int count, int tid, const char **inFuncs, int numFuncs, int metric)
+// Counts function events to be written for a thread/metric
+static int getTrueFunctionCount(int tid, const char **inFuncs, int numFuncs, int metric)
 {
-  int trueCount = count;
-
+  TauInternalFunctionGuard protects_this_function;
+  vector<FunctionInfo*> &funcDB = TheFunctionDB();
+  AtomicEventDB &eventDB = TheEventDB();
   AtomicEventDB::iterator it2;
   const char *metricName = TauMetrics_getMetricAtomic(metric);
 
   // don't iterate over the FunctionInfo vector without the lock!
   RtsLayer::LockDB();
-  for (vector<FunctionInfo*>::iterator it = TheFunctionDB().begin(); it != TheFunctionDB().end(); it++) {
+  int trueCount = (int)funcDB.size();
+  for (vector<FunctionInfo*>::iterator it = funcDB.begin(); it != funcDB.end(); it++) {
     FunctionInfo *fi = *it;
+    if (!fi) {
+      trueCount--;
+      continue;
+    }
 
-    if (-1 == matchFunction(*it, inFuncs, numFuncs)) {    // skip this function
+    if (-1 == matchFunction(fi, inFuncs, numFuncs)) {    // skip this function
       trueCount--;
     } else if (fi->GetCalls(tid) == 0) {
       trueCount--;
@@ -1639,7 +1690,7 @@ static int getTrueFunctionCount(int count, int tid, const char **inFuncs, int nu
     if (metricName != NULL)
     {
         int tempCount = 0;
-        for (it2 = TheEventDB().begin(); it2 != TheEventDB().end(); ++it2) {
+        for (it2 = eventDB.begin(); it2 != eventDB.end(); ++it2) {
           TauUserEvent *ue = *it2;
 
           const char *str = ue->GetName().c_str();
@@ -1673,7 +1724,7 @@ static int getTrueFunctionCount(int count, int tid, const char **inFuncs, int nu
 // Writes a single profile file
 static int writeProfile(FILE *fp, char *metricName, int tid, int metric, const char **inFuncs, int numFuncs)
 {
-  int trueCount = getTrueFunctionCount(TheFunctionDB().size(), tid, inFuncs, numFuncs, metric);
+  int trueCount = getTrueFunctionCount(tid, inFuncs, numFuncs, metric);
   //writeHeader(fp, TheFunctionDB().size(), metricName);
   writeHeader(fp, trueCount, metricName);
   fprintf(fp, " # ");
@@ -1961,9 +2012,15 @@ void getMetricHeader(int i, char *header)
 // Stores profile data
 int TauProfiler_writeData(int tid, const char *prefix, bool increment, const char **inFuncs, int numFuncs)
 {
+  TauInternalFunctionGuard protects_this_function;
   if(!TheSafeToDumpData()) {
     return -1;
   }
+
+  // Ensure lazy-init DB singletons are initialized before acquiring LockDB()
+  // so first-call TAU initialization cannot run while holding the DB lock.
+  (void)TheFunctionDB();
+  (void)TheEventDB();
 
   TauProfiler_updateIntermediateStatistics(tid);
 
