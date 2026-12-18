@@ -6689,6 +6689,82 @@ case ${fortran_compiler##*/} in
         fi
         ;;
 
+    amdflang)
+        echo "Default Fortran compiler will be AMD amdflang"
+        amdflang_bin=""
+        if [ -x "$fortran_compiler" ] ; then
+            amdflang_bin="$fortran_compiler"
+        else
+            amdflang_bin=`which "$fortran_compiler" 2>/dev/null`
+        fi
+        amdflang_libdir=""
+        if [ -n "$amdflang_bin" -a -x "$amdflang_bin" ] ; then
+            # Probe runtime library location via -print-file-name first (handles
+            # both LLVM 20+/21+ flang-rt and ROCm 6/7 FortranRuntime layouts).
+            for _af_lib in libflang_rt.runtime.a libflang_rt.runtime.so libFortranRuntime.a libFortranRuntime.so ; do
+                _af_path=`"$amdflang_bin" -print-file-name="$_af_lib" 2>/dev/null`
+                case "$_af_path" in
+                    */*)
+                        if [ -f "$_af_path" ] ; then
+                            amdflang_libdir=`dirname "$_af_path"`
+                            break
+                        fi
+                        ;;
+                esac
+            done
+            # Fallback: inspect standard ROCm/LLVM relative library directories.
+            if [ -z "$amdflang_libdir" ] ; then
+                _af_real=`readlink -f "$amdflang_bin" 2>/dev/null || echo "$amdflang_bin"`
+                for _af_root in "`dirname "$amdflang_bin"`/.." "`dirname "$_af_real"`/.." ; do
+                    for _af_rel in lib/llvm/lib llvm/lib lib lib64 ; do
+                        _af_cand="$_af_root/$_af_rel"
+                        if [ -f "$_af_cand/libflang_rt.runtime.a" -o -f "$_af_cand/libflang_rt.runtime.so" \
+                             -o -f "$_af_cand/libFortranRuntime.a" -o -f "$_af_cand/libFortranRuntime.so" ] ; then
+                            amdflang_libdir=`cd "$_af_cand" 2>/dev/null && pwd -P`
+                            break 2
+                        fi
+                    done
+                done
+            fi
+        fi
+
+        amdflang_libs=""
+        if [ -n "$amdflang_libdir" -a -d "$amdflang_libdir" ] ; then
+            amdflang_libs="-L$amdflang_libdir -Wl,-rpath,$amdflang_libdir"
+            if [ -f "$amdflang_libdir/libFortran_main.a" ] ; then
+                amdflang_libs="$amdflang_libs -lFortran_main"
+            fi
+            if [ -f "$amdflang_libdir/libflang_rt.runtime.a" -o -f "$amdflang_libdir/libflang_rt.runtime.so" ] ; then
+                if [ -f "$amdflang_libdir/libflang_rt.quadmath.a" -o -f "$amdflang_libdir/libflang_rt.quadmath.so" ] ; then
+                    amdflang_libs="$amdflang_libs -lflang_rt.quadmath"
+                elif [ -f "$amdflang_libdir/libFortranFloat128Math.a" -o -f "$amdflang_libdir/libFortranFloat128Math.so" ] ; then
+                    amdflang_libs="$amdflang_libs -lFortranFloat128Math"
+                    if "$amdflang_bin" -v -### /dev/null 2>&1 | grep -q 'lquadmath' ; then
+                        amdflang_libs="$amdflang_libs -Wl,--as-needed -lquadmath -Wl,--no-as-needed"
+                    fi
+                fi
+                amdflang_libs="$amdflang_libs -lflang_rt.runtime"
+            else
+                if [ -f "$amdflang_libdir/libFortranFloat128Math.a" -o -f "$amdflang_libdir/libFortranFloat128Math.so" ] ; then
+                    amdflang_libs="$amdflang_libs -lFortranFloat128Math"
+                    if "$amdflang_bin" -v -### /dev/null 2>&1 | grep -q 'lquadmath' ; then
+                        amdflang_libs="$amdflang_libs -Wl,--as-needed -lquadmath -Wl,--no-as-needed"
+                    fi
+                fi
+                amdflang_libs="$amdflang_libs -lFortranRuntime"
+                if [ -f "$amdflang_libdir/libFortranDecimal.a" -o -f "$amdflang_libdir/libFortranDecimal.so" ] ; then
+                    amdflang_libs="$amdflang_libs -lFortranDecimal"
+                fi
+            fi
+            amdflang_libs="$amdflang_libs -lm"
+        else
+            amdflang_libs="-lFortranRuntime -lFortranDecimal -lm"
+        fi
+
+        amdflang_libs_encoded=`echo "$amdflang_libs" | sed -e 's/ /#/g'`
+        fixmakeargs="$fixmakeargs tauamdflanglibs=$amdflang_libs_encoded"
+        ;;
+
     caf)
         echo "Default Fortran compiler will be caf"
         fixmakeargs="$fixmakeargs CAF"

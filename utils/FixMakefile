@@ -188,6 +188,11 @@ case $1 in
         echo "s,^TAUGFORTRANLIBDIR=.*$,TAUGFORTRANLIBDIR=$taugfortranlibdir,g" >> $sedout
         ;;
 
+     tauamdflanglibs=*)
+        tauamdflanglibs=`echo $1 | sed -e 's/^tauamdflanglibs=//' -e 's/#/ /g'`
+        echo "s|^TAU_AMDFLANG_LIBS=.*$|TAU_AMDFLANG_LIBS=$tauamdflanglibs|g" >> $sedout
+        ;;
+
      taugcclibopts=*)
         taugcclibopts=`echo $1 | sed -e 's/^taugcclibopts=//'`
         echo "s,^TAUGCCLIBOPTS=.*$,TAUGCCLIBOPTS=$taugcclibopts,g" >> $sedout
