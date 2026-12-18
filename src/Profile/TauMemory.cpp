@@ -1507,29 +1507,43 @@ void * Tau_calloc(size_t count, size_t size, const char * filename, int lineno)
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
+  if (count != 0 && size > ((size_t)-1) / count) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  size_t const total_size = count * size;
+
 if(TauEnv_get_show_memory_functions()) {
   char name[1024];
   BuildTimerName(name, "void * calloc(size_t, size_t) C", filename, lineno);
   TAU_PROFILE_TIMER(t, name, "", TAU_USER);
   TAU_PROFILE_START(t);
-  if (AllocationShouldBeProtected(size)) {
+  if (AllocationShouldBeProtected(total_size)) {
     TauAllocation * alloc = new TauAllocation;
-    ptr = alloc->Allocate(count*size, 0, 0, filename, lineno);
-    if (ptr) memset(ptr, 0, size);
+    ptr = alloc->Allocate(total_size, 0, 0, filename, lineno);
+    if (ptr) {
+      memset(ptr, 0, total_size);
+    } else {
+      delete alloc;
+    }
   } else {
     ptr = calloc(count, size);
-    Tau_track_memory_allocation(ptr, count*size, filename, lineno);
+    Tau_track_memory_allocation(ptr, total_size, filename, lineno);
   }
   TAU_PROFILE_STOP(t);
 }
 else{
-  if (AllocationShouldBeProtected(size)) {
+  if (AllocationShouldBeProtected(total_size)) {
     TauAllocation * alloc = new TauAllocation;
-    ptr = alloc->Allocate(count*size, 0, 0, filename, lineno);
-    if (ptr) memset(ptr, 0, size);
+    ptr = alloc->Allocate(total_size, 0, 0, filename, lineno);
+    if (ptr) {
+      memset(ptr, 0, total_size);
+    } else {
+      delete alloc;
+    }
   } else {
     ptr = calloc(count, size);
-    Tau_track_memory_allocation(ptr, count*size, filename, lineno);
+    Tau_track_memory_allocation(ptr, total_size, filename, lineno);
   }
 }
 
@@ -1739,23 +1753,57 @@ if(TauEnv_get_show_memory_functions()) {
   TAU_PROFILE_TIMER(t, name, "", TAU_USER);
   TAU_PROFILE_START(t);
   if (AllocationShouldBeProtected(size)) {
-    TauAllocation * alloc = new TauAllocation;
-    *ptr = alloc->Allocate(size, alignment, sizeof(void*), filename, lineno);
-    retval = (ptr != NULL);
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0 || (alignment % sizeof(void*)) != 0) {
+      retval = EINVAL;
+    } else {
+      TauAllocation * alloc = new TauAllocation;
+      void * alloc_ptr = alloc->Allocate(size, alignment, sizeof(void*), filename, lineno);
+      if (alloc_ptr) {
+        *ptr = alloc_ptr;
+        retval = 0;
+      } else {
+        delete alloc;
+        if (size == 0) {
+          *ptr = NULL;
+          retval = 0;
+        } else {
+          retval = ENOMEM;
+        }
+      }
+    }
   } else {
     retval = posix_memalign(ptr, alignment, size);
-    Tau_track_memory_allocation(*ptr, size, filename, lineno);
+    if (retval == 0) {
+      Tau_track_memory_allocation(*ptr, size, filename, lineno);
+    }
   }
   TAU_PROFILE_STOP(t);
 }
 else{
   if (AllocationShouldBeProtected(size)) {
-    TauAllocation * alloc = new TauAllocation;
-    *ptr = alloc->Allocate(size, alignment, sizeof(void*), filename, lineno);
-    retval = (ptr != NULL);
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0 || (alignment % sizeof(void*)) != 0) {
+      retval = EINVAL;
+    } else {
+      TauAllocation * alloc = new TauAllocation;
+      void * alloc_ptr = alloc->Allocate(size, alignment, sizeof(void*), filename, lineno);
+      if (alloc_ptr) {
+        *ptr = alloc_ptr;
+        retval = 0;
+      } else {
+        delete alloc;
+        if (size == 0) {
+          *ptr = NULL;
+          retval = 0;
+        } else {
+          retval = ENOMEM;
+        }
+      }
+    }
   } else {
     retval = posix_memalign(ptr, alignment, size);
-    Tau_track_memory_allocation(*ptr, size, filename, lineno);
+    if (retval == 0) {
+      Tau_track_memory_allocation(*ptr, size, filename, lineno);
+    }
   }
 }
   return retval;
