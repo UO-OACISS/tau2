@@ -232,6 +232,10 @@ public:
   static void * ReallocTracked(void * ptr, size_t size, bool free_on_fail, char const * filename, int lineno);
   static void FinishTrackedReallocation(TauAllocation * oldAlloc, void * newPtr, void * ptr,
       size_t size, bool free_on_fail, char const * filename, int lineno);
+  // Safe guarded-allocation cleanup/migration/query for disabled-wrapper and libc interposition paths
+  static int FreeIfGuarded(void * ptr);
+  static int ReallocIfGuarded(void * ptr, size_t size, void ** out_ptr);
+  static int UsableSizeIfGuarded(void * ptr, size_t * out_size);
 
   // Records memory used at the current time
   static void TriggerHeapMemoryUsageEvent(const char * prefix = nullptr);
@@ -367,6 +371,9 @@ private:
   // Completes deallocation bookkeeping and deletes a record already extracted from the map
   void FinishExtractedDeallocation(char const * filename, int lineno);
 
+  // Releases or protects the underlying guarded mmap/VirtualAlloc region and updates counters
+  void ReleaseGuardedMemory(bool protect_free);
+
   // Inserts or replaces this record in __allocation_map() under mtx
   void PublishToMap();
 
@@ -385,6 +392,9 @@ typedef void (*wrapper_disable_handle_t)(void);
 
 void Tau_memory_initialize(void);
 int Tau_memory_is_tau_allocation(void * ptr);
+int Tau_memory_free_if_guarded(void * ptr);
+int Tau_memory_realloc_if_guarded(void * ptr, size_t size, void ** out_ptr);
+int Tau_memory_usable_size_if_guarded(void * ptr, size_t * out_size);
 
 void Tau_memory_wrapper_register(wrapper_enable_handle_t, wrapper_disable_handle_t);
 void Tau_memory_wrapper_enable(void);
@@ -430,8 +440,10 @@ void * Tau_memcpy(void *, void const *, size_t, char const *, int);
 /* Direct-access latch for memory-wrapper gating. Avoids a PLT call when tracking is off. */
 #ifdef __cplusplus
 extern "C" int tau_memory_wrapper_active;
+extern "C" int tau_memory_has_guarded_allocs;
 #else
 extern int tau_memory_wrapper_active;
+extern int tau_memory_has_guarded_allocs;
 #endif
 
 #endif /* _TAU_MEMORY_H_ */

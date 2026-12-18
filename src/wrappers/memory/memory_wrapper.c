@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include <memory.h>
 #if (defined(__APPLE_CC__) || defined(TAU_APPLE_XLC) || defined(TAU_APPLE_PGI))
@@ -363,11 +364,51 @@ void * realloc_wrapper(void * ptr, size_t size)
   }
 
   if (*memory_wrapper_disabled_flag()) {
+    if (ptr && TAU_MEMWRAP_LOAD_ACQ(&tau_memory_has_guarded_allocs) &&
+        !Tau_global_getLightsOut()) {
+      void * res = NULL;
+      if (Tau_memory_realloc_if_guarded(ptr, size, &res)) {
+        return res;
+      }
+    }
     return realloc_system(ptr, size);
   } else {
     return Tau_realloc(ptr, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
   }
 }
+
+void * reallocarray_wrapper(void * ptr, size_t nmemb, size_t size)
+{
+  if (nmemb != 0 && size > ((size_t)-1) / nmemb) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  return realloc_wrapper(ptr, nmemb * size);
+}
+
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+static malloc_usable_size_t malloc_usable_size_system = NULL;
+
+size_t malloc_usable_size_wrapper(void * ptr)
+{
+  if (!ptr || is_bootstrap(ptr)) {
+    return 0;
+  }
+
+  if (TAU_MEMWRAP_LOAD_ACQ(&tau_memory_has_guarded_allocs)) {
+    size_t usable = 0;
+    if (Tau_memory_usable_size_if_guarded(ptr, &usable)) {
+      return usable;
+    }
+  }
+
+  TAU_RESOLVE_SYSTEM_FN(malloc_usable_size_t, malloc_usable_size_system, get_system_malloc_usable_size);
+  if (!TAU_MEMWRAP_LOAD_ACQ(&malloc_usable_size_system)) {
+    return 0;
+  }
+  return malloc_usable_size_system(ptr);
+}
+#endif
 
 /*********************************************************************
  * free
@@ -412,7 +453,10 @@ void free_wrapper(void * ptr)
          * the outer frame still owns freeing ptr. */
         return;
       } else if (!Tau_global_getLightsOut()) {
-        free_system(ptr);
+        if (!TAU_MEMWRAP_LOAD_ACQ(&tau_memory_has_guarded_allocs) ||
+            !Tau_memory_free_if_guarded(ptr)) {
+          free_system(ptr);
+        }
       }
     } else {
       int is_tau;

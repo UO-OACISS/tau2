@@ -80,6 +80,20 @@ void * realloc(void * ptr, size_t size)
 {
   return realloc_wrapper(ptr, size);
 }
+
+#ifdef __GLIBC__
+void * reallocarray(void * ptr, size_t nmemb, size_t size)
+{
+  return reallocarray_wrapper(ptr, nmemb, size);
+}
+#endif
+#endif
+
+#ifdef __GLIBC__
+size_t malloc_usable_size(void * ptr)
+{
+  return malloc_usable_size_wrapper(ptr);
+}
 #endif
 
 #ifdef HAVE_FREE
@@ -196,6 +210,15 @@ puts_t get_system_puts()
 {
 #ifdef HAVE_PUTS
   return (puts_t)get_system_function_handle("puts");
+#else
+  return NULL;
+#endif
+}
+
+malloc_usable_size_t get_system_malloc_usable_size()
+{
+#ifdef __GLIBC__
+  return (malloc_usable_size_t)get_system_function_handle("malloc_usable_size");
 #else
   return NULL;
 #endif

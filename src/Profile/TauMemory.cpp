@@ -64,6 +64,7 @@ void *pvalloc(size_t size) {
 #if defined(TAU_WINDOWS)
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -72,6 +73,7 @@ void *pvalloc(size_t size) {
 #include <sys/stat.h>
 #include <fcntl.h>
 #endif
+#include <stdint.h>
 
 #if !defined(TAU_CATAMOUNT) && (defined(__QK_USER__) || defined(__LIBCATAMOUNT__ ))
 #define TAU_CATAMOUNT
@@ -100,6 +102,8 @@ wrapper_disable_handle_t wrapper_disable_handle = NULL;
 /* One-way latch: set to 1 the first time Tau_memory_wrapper_register() is called.
  * Avoids slower function call. */
 extern "C" int tau_memory_wrapper_active = 0;
+/* One-way latch: set to 1 the first time TAU_MEMDBG creates a guarded mmap allocation. */
+extern "C" int tau_memory_has_guarded_allocs = 0;
 
 extern "C" int Tau_trigger_memory_rss_hwm(bool use_context, const char * prefix = nullptr);
 
@@ -125,6 +129,35 @@ static inline void BuildTimerName(char * buff, char const * funcname, char const
 
 // Declare static member vars
 std::mutex TauAllocation::mtx;
+
+// Tracks the thread currently holding TauAllocation::mtx so disabled-wrapper
+// guarded-allocation checks can skip re-entering mtx when std::map frees or
+// allocates internal tree nodes while the lock is held.
+static std::atomic<uintptr_t> tau_alloc_mtx_owner{0};
+
+static inline uintptr_t tau_memory_self_id()
+{
+#if defined(TAU_WINDOWS)
+  uintptr_t id = (uintptr_t)GetCurrentThreadId();
+#else
+  uintptr_t id = (uintptr_t)pthread_self();
+#endif
+  return id ? id : (uintptr_t)1;
+}
+
+struct TauAllocMapLock {
+  std::mutex & m;
+  explicit TauAllocMapLock(std::mutex & mtx_ref) : m(mtx_ref) {
+    m.lock();
+    tau_alloc_mtx_owner.store(tau_memory_self_id(), std::memory_order_release);
+  }
+  ~TauAllocMapLock() {
+    tau_alloc_mtx_owner.store(0, std::memory_order_release);
+    m.unlock();
+  }
+  TauAllocMapLock(const TauAllocMapLock&) = delete;
+  TauAllocMapLock& operator=(const TauAllocMapLock&) = delete;
+};
 
 // RAII guard: disables the per-thread memory wrapper flag for the duration of
 // TAU-internal map/allocator operations.  std::map::erase() and operator[]
@@ -154,7 +187,7 @@ struct TauMemoryWrapperLocalDisable {
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::DetectLeaks(void)
 {
-  std::lock_guard<std::mutex> lck(mtx);
+  TauAllocMapLock lck(mtx);
   TauMemoryWrapperLocalDisable wd;
 
   allocation_map_t const & alloc_map = AllocationMap();
@@ -237,7 +270,7 @@ TauAllocation * TauAllocation::Find(allocation_map_t::key_type const & key)
 {
   TauAllocation * found = NULL;
   if (key) {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     allocation_map_t const & alloc_map = AllocationMap();
     allocation_map_t::const_iterator it = alloc_map.find(key);
     if (it != alloc_map.end()) {
@@ -256,7 +289,7 @@ TauAllocation * TauAllocation::Extract(allocation_map_t::key_type const & key)
 {
   TauAllocation * found = NULL;
   if (key) {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(key);
@@ -276,7 +309,7 @@ void TauAllocation::PublishToMap()
 {
   TauAllocation * stale = NULL;
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(user_addr);
@@ -321,7 +354,7 @@ void TauAllocation::FreePointer(void * ptr, char const * filename, int lineno)
   bool protect_free = TauEnv_get_memdbg_protect_free();
 
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
@@ -459,7 +492,7 @@ TauAllocation * TauAllocation::FindContaining(void * ptr)
 {
   TauAllocation * found = NULL;
   if (ptr) {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     allocation_map_t const & allocMap = AllocationMap();
     allocation_map_t::const_iterator it;
     for(it = allocMap.begin(); it != allocMap.end(); it++) {
@@ -642,6 +675,11 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
 
   __bytes_allocated().fetch_add(user_size, std::memory_order_relaxed);
   __bytes_overhead().fetch_add(alloc_size - user_size, std::memory_order_relaxed);
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&tau_memory_has_guarded_allocs, 1, __ATOMIC_RELEASE);
+#else
+  tau_memory_has_guarded_allocs = 1;
+#endif
   PublishToMap();
 
   TriggerMemDbgOverheadEvent();
@@ -656,6 +694,209 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
 
   // All done with bookkeeping, get back to the user
   return user_addr;
+}
+
+//////////////////////////////////////////////////////////////////////
+// TODO: Docs
+//////////////////////////////////////////////////////////////////////
+void TauAllocation::ReleaseGuardedMemory(bool protect_free)
+{
+  if (!protect_free) {
+#if defined(TAU_WINDOWS)
+
+    addr_t tmp_addr = alloc_addr;
+    size_t tmp_size = alloc_size;
+    SIZE_T retQuery;
+    MEMORY_BASIC_INFORMATION MemInfo;
+    BOOL ret;
+
+    // release physical memory committed to virtual address space
+    while (tmp_size > 0) {
+      retQuery = VirtualQuery((void*)tmp_addr, &MemInfo, sizeof(MemInfo));
+
+      if (retQuery < sizeof(MemInfo)) {
+        TAU_VERBOSE("TAU: ERROR - VirtualQuery() failed\n");
+      }
+
+      if (MemInfo.State == MEM_COMMIT) {
+        ret = VirtualFree((LPVOID)MemInfo.BaseAddress, (DWORD)MemInfo.RegionSize, (DWORD) MEM_DECOMMIT);
+        if (!ret) {
+          TAU_VERBOSE("TAU: ERROR - VirtualFree(%p,%ld,MEM_DECOMMIT) failed\n", tmp_addr, tmp_size);
+        }
+      }
+
+      tmp_addr += MemInfo.RegionSize;
+      tmp_size -= MemInfo.RegionSize;
+    }
+
+    // release virtual address space
+    ret = VirtualFree((LPVOID)alloc_addr, (DWORD)0, (DWORD)MEM_RELEASE);
+    if (!ret) {
+      TAU_VERBOSE("TAU: ERROR - VirtualFree(%p, %ld, MEM_RELEASE) failed\n", alloc_addr, alloc_size);
+    }
+#else
+    if (munmap(alloc_addr, alloc_size) < 0) {
+      char * errstr = strerror(errno);
+      TAU_VERBOSE("TAU: ERROR - munmap(%p, %ld) failed: %s\n", alloc_addr, alloc_size, errstr);
+    }
+#endif
+  } else {
+    // TAU_MEMDBG_PROTECT_FREE is set, so don't deallocate just protect
+    Protect(alloc_addr, alloc_size);
+  }
+
+  __bytes_deallocated().fetch_add(user_size, std::memory_order_relaxed);
+  if (protect_free) {
+    __bytes_overhead().fetch_add(user_size, std::memory_order_relaxed);
+  } else {
+    __bytes_overhead().fetch_sub(alloc_size - user_size, std::memory_order_relaxed);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Safe guarded-allocation deallocation for threads whose memory wrapper
+// is disabled (e.g. non-TAU runtime helper threads or TAU-internal paths).
+// Must not access dynamic ELF TLS, RtsLayer::myThread(), or emit TAU events.
+//////////////////////////////////////////////////////////////////////
+int TauAllocation::FreeIfGuarded(void * ptr)
+{
+  if (!ptr || !tau_memory_has_guarded_allocs) {
+    return 0;
+  }
+  if (tau_alloc_mtx_owner.load(std::memory_order_acquire) == tau_memory_self_id()) {
+    return 0;
+  }
+
+  bool const protect_free = TauEnv_get_memdbg_protect_free();
+  TauAllocation * alloc = NULL;
+  bool already_deallocated = false;
+
+  {
+    TauAllocMapLock lck(mtx);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
+    if (it == alloc_map.end() || it->second->IsTracked()) {
+      return 0;
+    }
+    alloc = it->second;
+    if (!alloc->allocated) {
+      already_deallocated = true;
+    } else {
+      alloc->allocated = false;
+      if (!protect_free) {
+        alloc_map.erase(it);
+      }
+    }
+  }
+
+  if (already_deallocated) {
+    return 1;
+  }
+
+  alloc->ReleaseGuardedMemory(protect_free);
+  if (!protect_free) {
+    delete alloc;
+  }
+  return 1;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Safe guarded-allocation migration for realloc() on threads whose memory
+// wrapper is disabled. Migrates guarded mmap memory to system heap rather
+// than passing an mmap pointer to system realloc().
+//////////////////////////////////////////////////////////////////////
+int TauAllocation::ReallocIfGuarded(void * ptr, size_t size, void ** out_ptr)
+{
+  if (!ptr || !tau_memory_has_guarded_allocs) {
+    return 0;
+  }
+  if (tau_alloc_mtx_owner.load(std::memory_order_acquire) == tau_memory_self_id()) {
+    return 0;
+  }
+
+  if (size == 0) {
+    if (FreeIfGuarded(ptr)) {
+      *out_ptr = NULL;
+      return 1;
+    }
+    return 0;
+  }
+
+  bool const protect_free = TauEnv_get_memdbg_protect_free();
+  TauAllocation * alloc = NULL;
+  size_t old_size = 0;
+
+  {
+    TauAllocMapLock lck(mtx);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
+    if (it == alloc_map.end() || it->second->IsTracked()) {
+      return 0;
+    }
+    alloc = it->second;
+    if (!alloc->allocated) {
+      *out_ptr = NULL;
+      return 1;
+    }
+    old_size = alloc->user_size;
+  }
+
+  /* Wrapper is disabled on this thread, so malloc() resolves to system malloc. */
+  void * new_ptr = malloc(size);
+  if (!new_ptr) {
+    *out_ptr = NULL;
+    return 1;
+  }
+
+  size_t const copy_size = (size > old_size) ? old_size : size;
+  memcpy(new_ptr, ptr, copy_size);
+
+  bool release_old = false;
+  {
+    TauAllocMapLock lck(mtx);
+    allocation_map_t & alloc_map = __allocation_map();
+    allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
+    if (it != alloc_map.end() && it->second == alloc && alloc->allocated) {
+      alloc->allocated = false;
+      if (!protect_free) {
+        alloc_map.erase(it);
+      }
+      release_old = true;
+    }
+  }
+
+  if (release_old) {
+    alloc->ReleaseGuardedMemory(protect_free);
+    if (!protect_free) {
+      delete alloc;
+    }
+  }
+
+  *out_ptr = new_ptr;
+  return 1;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Returns the exact usable byte size for a guarded mmap allocation so
+// malloc_usable_size() does not read a nonexistent glibc chunk header.
+//////////////////////////////////////////////////////////////////////
+int TauAllocation::UsableSizeIfGuarded(void * ptr, size_t * out_size)
+{
+  if (!ptr || !tau_memory_has_guarded_allocs) {
+    return 0;
+  }
+  if (tau_alloc_mtx_owner.load(std::memory_order_acquire) == tau_memory_self_id()) {
+    return 0;
+  }
+
+  TauAllocMapLock lck(mtx);
+  allocation_map_t const & alloc_map = AllocationMap();
+  allocation_map_t::const_iterator it = alloc_map.find((addr_t)ptr);
+  if (it == alloc_map.end() || it->second->IsTracked()) {
+    return 0;
+  }
+  *out_size = it->second->user_size;
+  return 1;
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -677,56 +918,10 @@ void TauAllocation::Deallocate(const char * filename, int lineno)
   // Mark record as deallocated
   allocated = false;
 
+  ReleaseGuardedMemory(protect_free);
+
   if (!protect_free) {
-#if defined(TAU_WINDOWS)
-
-  addr_t tmp_addr = alloc_addr;
-  size_t tmp_size = alloc_size;
-  SIZE_T retQuery;
-  MEMORY_BASIC_INFORMATION MemInfo;
-  BOOL ret;
-
-  // release physical memory committed to virtual address space
-  while (tmp_size > 0) {
-    retQuery = VirtualQuery((void*)tmp_addr, &MemInfo, sizeof(MemInfo));
-
-    if (retQuery < sizeof(MemInfo)) {
-      TAU_VERBOSE("TAU: ERROR - VirtualQuery() failed\n");
-    }
-
-    if (MemInfo.State == MEM_COMMIT) {
-      ret = VirtualFree((LPVOID)MemInfo.BaseAddress, (DWORD)MemInfo.RegionSize, (DWORD) MEM_DECOMMIT);
-      if (!ret) {
-        TAU_VERBOSE("TAU: ERROR - VirtualFree(%p,%ld,MEM_DECOMMIT) failed\n", tmp_addr, tmp_size);
-      }
-    }
-
-    tmp_addr += MemInfo.RegionSize;
-    tmp_size -= MemInfo.RegionSize;
-  }
-
-  // release virtual address space
-  ret = VirtualFree((LPVOID)alloc_addr, (DWORD)0, (DWORD)MEM_RELEASE);
-  if (!ret) {
-    TAU_VERBOSE("TAU: ERROR - VirtualFree(%p, %ld, MEM_RELEASE) failed\n", alloc_addr, alloc_size);
-  }
-#else
-    if (munmap(alloc_addr, alloc_size) < 0) {
-      char * errstr = strerror(errno);
-      TAU_VERBOSE("TAU: ERROR - munmap(%p, %ld) failed: %s\n", alloc_addr, alloc_size, errstr);
-    }
-#endif
-  } else {
-    // TAU_MEMDBG_PROTECT_FREE is set, so don't deallocate just protect
-    Protect(alloc_addr, alloc_size);
-  }
-
-  __bytes_deallocated().fetch_add(user_size, std::memory_order_relaxed);
-  if (protect_free) {
-    __bytes_overhead().fetch_add(user_size, std::memory_order_relaxed);
-  } else {
-    __bytes_overhead().fetch_sub(alloc_size - user_size, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(user_addr);
@@ -807,7 +1002,7 @@ void TauAllocation::TrackDeallocation(const char * filename, int lineno)
 
   size_t const sz = user_size;
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(user_addr);
@@ -852,7 +1047,7 @@ void TauAllocation::TrackReallocation(void * ptr, size_t size, const char * file
       } else {
         // Track deallocation of old memory without destroying this object
         {
-          std::lock_guard<std::mutex> lck (mtx);
+          TauAllocMapLock lck(mtx);
           TauMemoryWrapperLocalDisable wd;
           allocation_map_t & alloc_map = __allocation_map();
           allocation_map_t::iterator it = alloc_map.find(user_addr);
@@ -1008,7 +1203,7 @@ void TauAllocation::TriggerAllocationEvent(size_t size, char const * filename, i
   unsigned long file_hash = LocationHash(lineno, filename);
 
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     event_map_t::iterator it = event_map.find(file_hash);
     if (it == event_map.end()) {
@@ -1045,7 +1240,7 @@ void TauAllocation::TriggerDeallocationEvent(size_t size, char const * filename,
   TauContextUserEvent * e;
 
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     event_map_t::iterator it = event_map.find(file_hash);
     if (it == event_map.end()) {
@@ -1081,7 +1276,7 @@ void TauAllocation::TriggerErrorEvent(char const * descript, char const * filena
   TauContextUserEvent * e;
 
   {
-    std::lock_guard<std::mutex> lck (mtx);
+    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
     event_map_t::iterator it = event_map.find(file_hash);
     if (it == event_map.end()) {
@@ -1218,6 +1413,24 @@ int Tau_memory_is_tau_allocation(void * ptr)
   TauAllocation * alloc = TauAllocation::Find(ptr);
   Tau_global_decr_insideTAU();
   return alloc != NULL;
+}
+
+extern "C"
+int Tau_memory_free_if_guarded(void * ptr)
+{
+  return TauAllocation::FreeIfGuarded(ptr);
+}
+
+extern "C"
+int Tau_memory_realloc_if_guarded(void * ptr, size_t size, void ** out_ptr)
+{
+  return TauAllocation::ReallocIfGuarded(ptr, size, out_ptr);
+}
+
+extern "C"
+int Tau_memory_usable_size_if_guarded(void * ptr, size_t * out_size)
+{
+  return TauAllocation::UsableSizeIfGuarded(ptr, out_size);
 }
 
 //////////////////////////////////////////////////////////////////////

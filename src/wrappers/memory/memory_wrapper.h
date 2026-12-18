@@ -53,6 +53,7 @@ typedef void * (*valloc_t)(size_t);
 typedef void * (*pvalloc_t)(size_t);
 typedef int    (*puts_t)(const char *);
 typedef void   (*free_t)(void *);
+typedef size_t (*malloc_usable_size_t)(void *);
 
 
 // Returns a handle to the system's implementation of the routine
@@ -65,16 +66,19 @@ valloc_t get_system_valloc();
 pvalloc_t get_system_pvalloc();
 puts_t get_system_puts();
 free_t get_system_free();
+malloc_usable_size_t get_system_malloc_usable_size();
 
 void * malloc_wrapper(size_t size);
 void * calloc_wrapper(size_t count, size_t size);
 void * realloc_wrapper(void * ptr, size_t size);
+void * reallocarray_wrapper(void * ptr, size_t nmemb, size_t size);
 void free_wrapper(void * ptr);
 void * memalign_wrapper(size_t alignment, size_t size);
 int posix_memalign_wrapper(void ** ptr, size_t alignment, size_t size);
 void * valloc_wrapper(size_t size);
 void * pvalloc_wrapper(size_t size);
 int puts_wrapper(const char *s);
+size_t malloc_usable_size_wrapper(void * ptr);
 
 #ifdef __cplusplus
 } /* extern "C" */
