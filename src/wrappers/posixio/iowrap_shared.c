@@ -740,8 +740,13 @@ int TAU_IOWRAP_FN(fcntl)(int fd, int cmd, ...) {
   TAU_IOWRAP_RETURN_UNLESS_READY(ret);
   switch (cmd) {
     case F_DUPFD :
-      Tau_iowrap_checkInit();
-      Tau_iowrap_dupEvents(fd, ret);
+#ifdef F_DUPFD_CLOEXEC
+    case F_DUPFD_CLOEXEC :
+#endif
+      if (ret >= 0 && fd >= 0) {
+        Tau_iowrap_checkInit();
+        Tau_iowrap_dupEvents((unsigned int)fd, (unsigned int)ret);
+      }
       break;
   }
   TAU_VERBOSE ("* fcntl(fid=%d,cmd=%d...) called\n", fd, cmd);
@@ -835,7 +840,7 @@ int TAU_IOWRAP_FN(fseek)(FILE *stream, long offset, int whence) {
   if (TauEnv_get_current_timer_exit_params() == 1) {
     char event_name[4096];
     const char * tmp = Tau_get_pathname_from_fid(fileno(stream));
-    snprintf (event_name, sizeof(event_name),  "\"cat\": \"POSIX\", \"name\": \"fseek\", \"args\": {\"fd\": \"%p\", \"pathname\": \"%s\", \"offset\": %ld, \"whence\": %d, \"pathname\": \"%s\", \"return\": %d}", stream, tmp, offset, whence, tmp, ret);
+    snprintf (event_name, sizeof(event_name),  "\"cat\": \"POSIX\", \"name\": \"fseek\", \"args\": {\"fd\": \"%p\", \"pathname\": \"%s\", \"offset\": %ld, \"whence\": %d, \"return\": %d}", stream, tmp, offset, whence, ret);
     Tau_posix_plugin_trace_current_timer(event_name);
   }
   TAU_PROFILE_STOP(t);
@@ -867,7 +872,7 @@ void TAU_IOWRAP_FN(rewind)(FILE *stream) {
   if (TauEnv_get_current_timer_exit_params() == 1) {
     char event_name[4096];
     const char * tmp = Tau_get_pathname_from_fid(fileno(stream));
-    snprintf (event_name, sizeof(event_name),  "\"cat\": \"POSIX\", \"name\": \"rewind, \"args\": {\"fd\": \"%p\", \"pathname\": \"%s\"}", stream, tmp);
+    snprintf (event_name, sizeof(event_name),  "\"cat\": \"POSIX\", \"name\": \"rewind\", \"args\": {\"fd\": \"%p\", \"pathname\": \"%s\"}", stream, tmp);
     Tau_posix_plugin_trace_current_timer(event_name);
   }
   TAU_PROFILE_STOP(t);

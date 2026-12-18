@@ -27,13 +27,13 @@ libTauPosixWrap.a: iowrap_link.o
 libTauIOWrapper.a: iowrapper.o
 	$(TAU_AR) $(ARFLAGS) libTauIOWrapper.a iowrapper.o
 
-iowrapper.o: iowrapper.c
+iowrapper.o: iowrapper.c iowrap_metadata.h
 	$(CC) $(CFLAGS) -c iowrapper.c -I.
 
-iowrap_link.o: iowrap_link.c
+iowrap_link.o: iowrap_link.c iowrap_metadata.h
 	$(CC) $(CFLAGS) -c iowrap_link.c -I.
 
-iowrap_shared.o: iowrap_shared.c
+iowrap_shared.o: iowrap_shared.c iowrap_metadata.h
 	$(CC) $(CFLAGS) -c iowrap_shared.c -I.
 
 # On macOS, __DATA,__interpose entries are ignored unless

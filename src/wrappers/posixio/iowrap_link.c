@@ -688,8 +688,13 @@ int __wrap_fcntl(int fd, int cmd, ...)
   }
   switch (cmd) {
     case F_DUPFD :
-      Tau_iowrap_checkInit();
-      Tau_iowrap_dupEvents(fd, ret);
+#ifdef F_DUPFD_CLOEXEC
+    case F_DUPFD_CLOEXEC :
+#endif
+      if (ret >= 0 && fd >= 0) {
+        Tau_iowrap_checkInit();
+        Tau_iowrap_dupEvents((unsigned int)fd, (unsigned int)ret);
+      }
       break;
   }
   TAU_VERBOSE ("fcntl(fid=%d,cmd=%d...) called\n", fd, cmd);

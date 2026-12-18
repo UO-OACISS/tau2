@@ -17,9 +17,15 @@ void write_file_metadata(int tid, const char * parent_profiler, int flags,
 
   /* write a metadata event for linking workflow components! */
   static int index = 0;
+#if defined(__ATOMIC_RELAXED)
+  int current_index = __atomic_fetch_add(&index, 1, __ATOMIC_RELAXED);
+#elif defined(__GNUC__)
+  int current_index = __sync_fetch_and_add(&index, 1);
+#else
+  int current_index = index++;
+#endif
   char metadata_name[128] = {0};
-  snprintf(metadata_name, sizeof(metadata_name),  "posix open[%d]", index);
-  index = index + 1;
+  snprintf(metadata_name, sizeof(metadata_name),  "posix open[%d]", current_index);
   char event_type[128] = {0};
   if (flags & O_WRONLY) {
       snprintf(event_type, sizeof(event_type),  "output");
@@ -27,6 +33,9 @@ void write_file_metadata(int tid, const char * parent_profiler, int flags,
       snprintf(event_type, sizeof(event_type),  "input/output");
   } else { // O_RDONLY is 0, so it's our default.
       snprintf(event_type, sizeof(event_type),  "input");
+  }
+  if (parent_profiler == NULL) {
+    parent_profiler = "unknown";
   }
   if (pathname == NULL) {
     pathname = "unknown";
