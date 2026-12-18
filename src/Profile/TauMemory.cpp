@@ -133,6 +133,7 @@ static inline void BuildTimerName(char * buff, char const * funcname, char const
 
 // Declare static member vars
 std::mutex TauAllocation::mtx;
+std::mutex TauAllocation::event_mtx;
 std::mutex TauAllocation::leak_mtx;
 
 // Tracks the thread currently holding TauAllocation::mtx so disabled-wrapper
@@ -651,6 +652,9 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
         align &= align-1;
       }
     }
+    if (!align) {
+      align = 1;
+    }
   }
 
   // Alignment must be a power of two
@@ -676,6 +680,10 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
     alloc_size += PAGE_SIZE;
   if (align > PAGE_SIZE)
     alloc_size += align - PAGE_SIZE;
+  // Zero-byte allocations with TAU_MEMDBG_ZERO_MALLOC=1 and no guard pages
+  // (e.g. TAU_MEMDBG_PROTECT_FREE alone) still require at least one mapped page.
+  if (alloc_size == 0)
+    alloc_size = PAGE_SIZE;
 
 #if defined(TAU_WINDOWS)
 
@@ -772,6 +780,21 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
     Unprotect(alloc_addr, (size_t)(uguard_addr - alloc_addr));
     // Deny access to the upper guard page
     Protect(uguard_addr, uguard_size);
+  } else {
+    // No guard pages (e.g. TAU_MEMDBG_PROTECT_FREE alone): align within the
+    // mapped region and permit read/write access until Deallocate() protects it.
+    user_addr = (addr_t)(((size_t)alloc_addr + align - 1) & ~(align - 1));
+    user_size = size;
+    lguard_addr = NULL;
+    lguard_size = 0;
+    uguard_addr = NULL;
+    uguard_size = 0;
+    lgap_addr = alloc_addr;
+    lgap_size = (size_t)(user_addr - alloc_addr);
+    ugap_addr = user_addr + user_size;
+    ugap_size = (size_t)(alloc_addr + alloc_size - ugap_addr);
+
+    Unprotect(alloc_addr, alloc_size);
   }
 
   if (fill_gap) {
@@ -1018,32 +1041,41 @@ int TauAllocation::UsableSizeIfGuarded(void * ptr, size_t * out_size)
 void TauAllocation::Deallocate(const char * filename, int lineno)
 {
   bool const protect_free = TauEnv_get_memdbg_protect_free();
+  bool already_deallocated = false;
+  size_t sz = 0;
 
-  // Fail or not, this is a TAU allocation not a tracked system allocation
-  tracked = false;
+  // Atomically check and clear allocated (and remove from __allocation_map()
+  // when !protect_free) under mtx before releasing or protecting memory so
+  // concurrent double-free, DetectLeaks(), and OS address reuse cannot race.
+  {
+    TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
+    // Fail or not, this is a TAU allocation not a tracked system allocation
+    tracked = false;
+    if (!allocated) {
+      already_deallocated = true;
+    } else {
+      allocated = false;
+      sz = user_size;
+      if (!protect_free) {
+        allocation_map_t & alloc_map = __allocation_map();
+        allocation_map_t::iterator it = alloc_map.find(user_addr);
+        if (it != alloc_map.end() && it->second == this) {
+          alloc_map.erase(it);
+        }
+      }
+    }
+  }
 
   // Error if this allocation has already been deallocated
-  if (!allocated) {
+  if (already_deallocated) {
     TriggerErrorEvent("Deallocation of unallocated memory", filename, lineno);
     return;
   }
 
-  // Mark record as deallocated
-  allocated = false;
-
   ReleaseGuardedMemory(protect_free);
 
-  if (!protect_free) {
-    TauAllocMapLock lck(mtx);
-    TauMemoryWrapperLocalDisable wd;
-    allocation_map_t & alloc_map = __allocation_map();
-    allocation_map_t::iterator it = alloc_map.find(user_addr);
-    if (it != alloc_map.end() && it->second == this) {
-      alloc_map.erase(it);
-    }
-  }
-
-  TriggerDeallocationEvent(user_size, filename, lineno);
+  TriggerDeallocationEvent(sz, filename, lineno);
   TriggerMemDbgOverheadEvent();
   TriggerHeapMemoryUsageEvent();
 
@@ -1333,9 +1365,12 @@ void TauAllocation::TriggerAllocationEvent(size_t size, char const * filename, i
     static event_map_t event_map;
     unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
 
+    // Use event_mtx (ordered before LockDB()) rather than mtx so constructing
+    // TauContextUserEvent never holds mtx across LockDB() and cannot AB-BA
+    // deadlock with FreeIfGuarded()/ReallocIfGuarded().
     {
-      TauAllocMapLock lck(mtx);
       TauMemoryWrapperLocalDisable wd;
+      std::lock_guard<std::mutex> lck(event_mtx);
       event_map_t::iterator it = event_map.find(file_hash);
       if (it == event_map.end()) {
         if (is_unknown) {
@@ -1380,9 +1415,10 @@ void TauAllocation::TriggerDeallocationEvent(size_t size, char const * filename,
     static event_map_t event_map;
     unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
 
+    // Use event_mtx (ordered before LockDB()) rather than mtx; see TriggerAllocationEvent().
     {
-      TauAllocMapLock lck(mtx);
       TauMemoryWrapperLocalDisable wd;
+      std::lock_guard<std::mutex> lck(event_mtx);
       event_map_t::iterator it = event_map.find(file_hash);
       if (it == event_map.end()) {
         if (is_unknown) {
@@ -1418,9 +1454,10 @@ void TauAllocation::TriggerErrorEvent(char const * descript, char const * filena
   unsigned long file_hash = LocationHash(lineno, filename);
   TauContextUserEvent * e;
 
+  // Use event_mtx (ordered before LockDB()) rather than mtx; see TriggerAllocationEvent().
   {
-    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
+    std::lock_guard<std::mutex> lck(event_mtx);
     event_map_t::iterator it = event_map.find(file_hash);
     if (it == event_map.end()) {
         char * name;

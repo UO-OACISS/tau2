@@ -276,8 +276,11 @@ private:
   // Bytes of memory protection overhead
   static std::atomic<size_t> & __bytes_overhead();
 
-  // internal lock for memory management
+  // internal lock for memory management (leaf lock for __allocation_map())
   static std::mutex mtx;
+
+  // serializes per-location event_map updates outside mtx (ordered before LockDB())
+  static std::mutex event_mtx;
 
   // serializes leak_event_map updates in DetectLeaks() outside mtx
   static std::mutex leak_mtx;

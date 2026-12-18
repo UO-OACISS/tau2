@@ -1933,7 +1933,8 @@ int TauProfiler_StoreData(int tid)
   //TAU_VERBOSE("TAU<%d,%d>: TauProfiler_StoreData 4\n", RtsLayer::myNode(), tid);
 
 #if defined(TAU_SHMEM) && !defined(TAU_MPI)
-  if (TauEnv_get_profile_format() == TAU_FORMAT_MERGED) {
+  if (RtsLayer::myThread() == 0 && tid == 0 &&
+      TauEnv_get_profile_format() == TAU_FORMAT_MERGED) {
     Tau_global_setLightsOut();
     if(TauEnv_get_merge_metadata()) {
       Tau_metadataMerge_mergeMetaData_SHMEM();
