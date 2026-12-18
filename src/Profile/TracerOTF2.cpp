@@ -1379,23 +1379,52 @@ static void TauTraceOTF2WriteLocalDefinitions() {
 #endif
     TauInternalFunctionGuard protects_this_function;
 
+    // Resolve lazy-init DB singletons before acquiring LockDB() so first-call
+    // TAU initialization cannot run while holding the DB lock.
+    vector<FunctionInfo*> &funcDB = TheFunctionDB();
+    AtomicEventDB &eventDB = TheEventDB();
+
+    // Snapshot DB pointers under LockDB() into plain vectors (not AtomicEventDB,
+    // whose destructor invokes Tau_destructor_trigger()) and release before
+    // invoking OTF2 writers so concurrent registrations cannot reallocate the
+    // DB vectors and LockDB() is never held across OTF2's internal locks or I/O.
+    vector<FunctionInfo*> funcs;
+    vector<TauUserEvent*> events;
+    {
+        struct DBLockGuard {
+            DBLockGuard() { RtsLayer::LockDB(); }
+            ~DBLockGuard() { RtsLayer::UnLockDB(); }
+        } dbLock;
+        funcs.assign(funcDB.begin(), funcDB.end());
+        events.assign(eventDB.begin(), eventDB.end());
+    }
+
     // Write Region mapping table
-    if(TheFunctionDB().size() > 0) {
-        OTF2_IdMap * loc_region_map = OTF2_IdMap_Create(OTF2_ID_MAP_SPARSE, TheFunctionDB().size());
-        if(loc_region_map == NULL) {
-            fprintf(stderr, "Unable to create OTF2_IdMap for regions of size %zu\n", TheFunctionDB().size());
+    if (!funcs.empty()) {
+        OTF2_IdMap * loc_region_map = OTF2_IdMap_Create(OTF2_ID_MAP_SPARSE, funcs.size());
+        if (loc_region_map == NULL) {
+            fprintf(stderr, "Unable to create OTF2_IdMap for regions of size %zu\n", funcs.size());
             abort();
         }
         const region_map_t & global_region_map_ref = global_region_map;
-        for (vector<FunctionInfo*>::iterator it = TheFunctionDB().begin(); it != TheFunctionDB().end(); it++) {
+        for (vector<FunctionInfo*>::iterator it = funcs.begin(); it != funcs.end(); ++it) {
             FunctionInfo * fi = *it;
+            if (!fi) {
+                continue;
+            }
             const uint64_t local_id  = fi->GetFunctionId();
-            const uint64_t global_id = global_region_map_ref.find(string(fi->GetName()))->second;
+            region_map_t::const_iterator global_id_iter = global_region_map_ref.find(string(fi->GetName()));
+            if (global_id_iter == global_region_map_ref.end()) {
+                // Skip regions registered after comms shutdown that are absent
+                // from the unified global region map.
+                continue;
+            }
+            const uint64_t global_id = global_id_iter->second;
             OTF2_EC(OTF2_IdMap_AddIdPair(loc_region_map, local_id, global_id));
         }
         const int start_loc = 0;//my_location();
         const int end_loc = start_loc + RtsLayer::getTotalThreads();
-        for(int loc = start_loc; loc < end_loc; ++loc) {
+        for (int loc = start_loc; loc < end_loc; ++loc) {
             int gloc = my_real_location(my_node(),loc);
             OTF2_DefWriter* def_writer = OTF2_Archive_GetDefWriter(otf2_archive, gloc);
             OTF2_EC(OTF2_DefWriter_WriteMappingTable(def_writer, OTF2_MAPPING_REGION, loc_region_map));
@@ -1404,19 +1433,23 @@ static void TauTraceOTF2WriteLocalDefinitions() {
     }
 
     // Write Metric mapping table
-    if(TheEventDB().size() > 0) {
-        OTF2_IdMap * loc_metric_map = OTF2_IdMap_Create(OTF2_ID_MAP_SPARSE, TheEventDB().size());
-        if(loc_metric_map == NULL) {
-            fprintf(stderr, "Unable to create OTF2_IdMap for metrics of size %zu\n", TheEventDB().size());
+    if (!events.empty()) {
+        OTF2_IdMap * loc_metric_map = OTF2_IdMap_Create(OTF2_ID_MAP_SPARSE, events.size());
+        if (loc_metric_map == NULL) {
+            fprintf(stderr, "Unable to create OTF2_IdMap for metrics of size %zu\n", events.size());
             abort();
         }
         const otf_metric_map_t & global_metric_map_ref = global_metric_map;
-        for (AtomicEventDB::iterator it = TheEventDB().begin(); it != TheEventDB().end(); it++) {
-            const uint64_t local_id  = (*it)->GetId();
-            bool monotonic = (*it)->IsMonotonicallyIncreasing();
-            std::string name = string(((*it)->GetName() + (monotonic ? "M" : "N")).c_str());
+        for (vector<TauUserEvent*>::iterator it = events.begin(); it != events.end(); ++it) {
+            TauUserEvent * ue = *it;
+            if (!ue) {
+                continue;
+            }
+            const uint64_t local_id  = ue->GetId();
+            bool monotonic = ue->IsMonotonicallyIncreasing();
+            std::string name = string((ue->GetName() + (monotonic ? "M" : "N")).c_str());
             otf_metric_map_t::const_iterator global_id_iter = global_metric_map_ref.find(name);
-            if(global_id_iter == global_metric_map_ref.end()) {
+            if (global_id_iter == global_metric_map_ref.end()) {
                 // If this node has metrics that came into existence after comms shutdown,
                 // we have nothing to map them to.
                 continue;
@@ -1426,7 +1459,7 @@ static void TauTraceOTF2WriteLocalDefinitions() {
         }
         const int start_loc = 0;//my_location();
         const int end_loc = start_loc + RtsLayer::getTotalThreads();
-        for(int loc = start_loc; loc < end_loc; ++loc) {
+        for (int loc = start_loc; loc < end_loc; ++loc) {
             int gloc = my_real_location(my_node(),loc);
             OTF2_DefWriter* def_writer = OTF2_Archive_GetDefWriter(otf2_archive, gloc);
             OTF2_EC(OTF2_DefWriter_WriteMappingTable(def_writer, OTF2_MAPPING_METRIC, loc_metric_map));
@@ -1558,15 +1591,36 @@ static void TauTraceOTF2ExchangeMetrics() {
 #endif
     TauInternalFunctionGuard protects_this_function;
 
-    // Collect local function IDs and names
+    // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+    // TAU initialization cannot run while holding the DB lock.
+    AtomicEventDB &eventDB = TheEventDB();
+
+    // Snapshot TheEventDB() under LockDB() and release before serialization
+    // and MPI/SHMEM collectives so concurrent registrations cannot reallocate
+    // the vector and LockDB() is never held across blocking collectives.
+    vector<TauUserEvent*> events;
+    {
+        struct DBLockGuard {
+            DBLockGuard() { RtsLayer::LockDB(); }
+            ~DBLockGuard() { RtsLayer::UnLockDB(); }
+        } dbLock;
+        events.assign(eventDB.begin(), eventDB.end());
+    }
+
+    // Collect local metric IDs and names
     const int nodes = tau_totalnodes(0, 0);
     vector<uint64_t> metric_ids;
+    metric_ids.reserve(events.size());
     stringstream metrics_ss;
-    for (AtomicEventDB::iterator uit = TheEventDB().begin(); uit != TheEventDB().end(); uit++) {
-        metric_ids.push_back((*uit)->GetId());
-        metrics_seen.insert((*uit)->GetId());
-        metrics_ss << (*uit)->GetName();
-        if((*uit)->IsMonotonicallyIncreasing()) {
+    for (vector<TauUserEvent*>::iterator uit = events.begin(); uit != events.end(); ++uit) {
+        TauUserEvent * ue = *uit;
+        if (!ue) {
+            continue;
+        }
+        metric_ids.push_back(ue->GetId());
+        metrics_seen.insert(ue->GetId());
+        metrics_ss << ue->GetName();
+        if (ue->IsMonotonicallyIncreasing()) {
             metrics_ss.put('M');
         } else {
             metrics_ss.put('N');
@@ -1678,18 +1732,37 @@ static void TauTraceOTF2ExchangeRegions() {
 #endif
     TauInternalFunctionGuard protects_this_function;
 
+    // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+    // TAU initialization cannot run while holding the DB lock.
+    vector<FunctionInfo*> &funcDB = TheFunctionDB();
+
+    // Snapshot TheFunctionDB() under LockDB() and release before callsite
+    // resolution and MPI/SHMEM collectives so concurrent registrations cannot
+    // reallocate the vector and LockDB() is never held across BFD or collectives.
+    vector<FunctionInfo*> funcs;
+    {
+        struct DBLockGuard {
+            DBLockGuard() { RtsLayer::LockDB(); }
+            ~DBLockGuard() { RtsLayer::UnLockDB(); }
+        } dbLock;
+        funcs.assign(funcDB.begin(), funcDB.end());
+    }
+
     // Collect local function IDs and names
     const int nodes = tau_totalnodes(0, 0);
     vector<uint64_t> function_ids;
-    function_ids.reserve(TheFunctionDB().size());
+    function_ids.reserve(funcs.size());
     stringstream names_ss;
     stringstream groups_ss;
-    for (vector<FunctionInfo*>::iterator it = TheFunctionDB().begin(); it != TheFunctionDB().end(); it++) {
+    for (vector<FunctionInfo*>::iterator it = funcs.begin(); it != funcs.end(); ++it) {
         char resolved_address[1024] = "";
         FunctionInfo *fi = *it;
+        if (!fi) {
+            continue;
+        }
         function_ids.push_back(fi->GetFunctionId());
 
-        if(strcmp(fi->GetPrimaryGroup(), "TAU_OPENMP") == 0 && !TauEnv_get_ompt_resolve_address_eagerly()) {
+        if (strcmp(fi->GetPrimaryGroup(), "TAU_OPENMP") == 0 && !TauEnv_get_ompt_resolve_address_eagerly()) {
           Tau_ompt_resolve_callsite(*fi, resolved_address);
           string temp_ss(resolved_address);
           fi->SetName(temp_ss);
@@ -2022,7 +2095,17 @@ void TauTraceOTF2ShutdownComms(int tid) {
   // initialization, and end after MPI/OTF2 finalization.  We want to capture them.
   // The progress threads in Open MPI 4 are such threads.
   if(TauEnv_get_set_node()==-1){
-    int threadCount=Tau_otf2_getThreadData().size();
+    // Read thread count under LockDB() to match getOtf2ThreadData()'s
+    // locking invariant, then release before writing OTF2 buffers.
+    OTF2ThreadList& threadData = Tau_otf2_getThreadData();
+    int threadCount = 0;
+    {
+      struct DBLockGuard {
+        DBLockGuard() { RtsLayer::LockDB(); }
+        ~DBLockGuard() { RtsLayer::UnLockDB(); }
+      } dbLock;
+      threadCount = (int)threadData.size();
+    }
     for (int tid = 0; tid < threadCount; tid++) {//TODO: DYNATHREAD
       if(!getBuffersWritten(tid)) {
         TauTraceOTF2WriteTempBuffer(tid, my_node());
