@@ -47,6 +47,10 @@
 
 #ifdef TAU_MULTITHREAD
 #include <pthread.h>
+#include <sys/mman.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 // Thread-specific function handles
 pthread_once_t multithread_init_once = PTHREAD_ONCE_INIT;
@@ -186,13 +190,87 @@ void bootstrap_free(void * ptr)
 
 typedef struct {
   int disabled;
+  int in_use;
   void * active_free_check;
 } memory_wrapper_tls_t;
 
 #ifdef TAU_MULTITHREAD
+#define TAU_MEMWRAP_TLS_SLAB_SLOTS 256
+
+typedef struct {
+  memory_wrapper_tls_t state;
+  char _pad[64 - sizeof(memory_wrapper_tls_t)];
+} memory_wrapper_tls_slot_t;
+
+typedef struct memory_wrapper_tls_slab {
+  memory_wrapper_tls_slot_t slots[TAU_MEMWRAP_TLS_SLAB_SLOTS];
+  struct memory_wrapper_tls_slab * next;
+} memory_wrapper_tls_slab_t;
+
+#if defined(__GNUC__) || defined(__clang__)
+static memory_wrapper_tls_slab_t tls_initial_slab __attribute__((aligned(64)));
+#else
+static memory_wrapper_tls_slab_t tls_initial_slab;
+#endif
+
+static void memory_wrapper_tls_destroy(void * arg)
+{
+  memory_wrapper_tls_t * state = (memory_wrapper_tls_t*)arg;
+  if (state) {
+    state->disabled = 1;
+    state->active_free_check = NULL;
+    TAU_MEMWRAP_STORE_REL(&state->in_use, 0);
+  }
+}
+
+static memory_wrapper_tls_t * memory_wrapper_tls_alloc(void)
+{
+  memory_wrapper_tls_slab_t * slab = &tls_initial_slab;
+  memory_wrapper_tls_slab_t * last = slab;
+
+  while (slab) {
+    int i;
+    for (i = 0; i < TAU_MEMWRAP_TLS_SLAB_SLOTS; ++i) {
+      if (!TAU_MEMWRAP_LOAD_ACQ(&slab->slots[i].state.in_use)) {
+        int expected = 0;
+        if (TAU_MEMWRAP_CAS(&slab->slots[i].state.in_use, &expected, 1)) {
+          return &slab->slots[i].state;
+        }
+      }
+    }
+    last = slab;
+    slab = TAU_MEMWRAP_LOAD_ACQ(&slab->next);
+  }
+
+  /* All existing slabs are occupied by live threads; grow with an async-signal-safe
+   * anonymous mmap slab rather than calling malloc() or exhausting bootstrap_heap. */
+  {
+    void * mem = mmap(NULL, sizeof(memory_wrapper_tls_slab_t),
+                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+      return (memory_wrapper_tls_t*)bootstrap_alloc(64, sizeof(memory_wrapper_tls_t));
+    }
+    memory_wrapper_tls_slab_t * new_slab = (memory_wrapper_tls_slab_t*)mem;
+    new_slab->slots[0].state.in_use = 1;
+    new_slab->next = NULL;
+
+    for (;;) {
+      memory_wrapper_tls_slab_t * expected_next = NULL;
+      if (TAU_MEMWRAP_CAS(&last->next, &expected_next, new_slab)) {
+        break;
+      }
+      last = expected_next;
+      while (TAU_MEMWRAP_LOAD_ACQ(&last->next)) {
+        last = TAU_MEMWRAP_LOAD_ACQ(&last->next);
+      }
+    }
+    return &new_slab->slots[0].state;
+  }
+}
+
 void multithread_init(void)
 {
-  pthread_key_create(&flag_key, NULL);
+  pthread_key_create(&flag_key, memory_wrapper_tls_destroy);
 }
 
 static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
@@ -203,13 +281,18 @@ static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
 
   state = (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
   if (!state) {
-    /* bootstrap_alloc() is lock-free (CAS), so allocating the per-thread
-     * state without a mutex is both thread-safe and async-signal-safe when
-     * an EBS sample arrives during thread startup. */
-    state = (memory_wrapper_tls_t*)bootstrap_alloc(64, sizeof(memory_wrapper_tls_t));
+    memory_wrapper_tls_t * existing;
+    state = memory_wrapper_tls_alloc();
     // Start disabled. TauInit will enable the wrapper when TAU initializes
     state->disabled = 1;
     state->active_free_check = NULL;
+    /* If an async signal already installed flag_key on this thread while we
+     * were allocating, release our extra slot and reuse the installed one. */
+    existing = (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
+    if (existing) {
+      TAU_MEMWRAP_STORE_REL(&state->in_use, 0);
+      return existing;
+    }
     // Update thread specific data
     pthread_setspecific(flag_key, (void*)state);
   }
@@ -223,7 +306,7 @@ int * memory_wrapper_disabled_flag(void)
 }
 #else
 
-static memory_wrapper_tls_t memory_wrapper_process_state = { 1, NULL };
+static memory_wrapper_tls_t memory_wrapper_process_state = { 1, 1, NULL };
 static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
 {
   return &memory_wrapper_process_state;
