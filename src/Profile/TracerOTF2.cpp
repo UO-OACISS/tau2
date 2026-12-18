@@ -49,6 +49,7 @@
 #include <vector>
 #include <utility>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 #include <otf2/otf2.h>
@@ -99,11 +100,13 @@ static const int TAU_OTF2_GROUP_FIRST_AVAILABLE = 2;
 static const int TAU_OTF2_COMM_WIN = 0;
 static const int TAU_OTF2_WIN_FIRST_AVAILABLE=1;
 
-static bool otf2_initialized = false;
-static bool otf2_comms_shutdown = false;
-static bool otf2_flushing_at_exit = false;
-static bool otf2_finished = false;
-static bool otf2_disable = false;
+// Lifecycle flags are written on thread 0 during init/shutdown/close and read
+// concurrently by worker threads in event-recording paths.
+static std::atomic<bool> otf2_initialized(false);
+static std::atomic<bool> otf2_comms_shutdown(false);
+static std::atomic<bool> otf2_flushing_at_exit(false);
+static std::atomic<bool> otf2_finished(false);
+static std::atomic<bool> otf2_disable(false);
 static bool otf2_win_created = false;
 static bool otf2_shmem_init = false;
 static OTF2_Archive * otf2_archive = NULL;
@@ -576,7 +579,7 @@ int TauTraceOTF2InitTS(int tid, x_uint64 ts)
 #ifdef TAU_OTF2_DEBUG
   fprintf(stderr, "%u: TauTraceOTF2InitTS(%d, %llu)\n", my_node(), tid, ts);
 #endif
-  if(otf2_initialized || otf2_finished) {
+  if(otf2_initialized.load(std::memory_order_acquire) || otf2_finished.load(std::memory_order_acquire)) {
       return 0;
   }
 
@@ -641,7 +644,9 @@ int TauTraceOTF2InitTS(int tid, x_uint64 ts)
   OTF2_EC(OTF2_Archive_OpenEvtFiles(otf2_archive));
   OTF2_EC(OTF2_Archive_OpenDefFiles(otf2_archive));
 
-  otf2_initialized = true;
+  // Publish initialized with release semantics so worker threads observing
+  // true are guaranteed to see otf2_archive and its callbacks initialized.
+  otf2_initialized.store(true, std::memory_order_release);
   return 0;
 }
 
@@ -684,6 +689,7 @@ void TauTraceOTF2WriteTempBuffer(int tid, int node_id) {
     OTF2_EvtWriter_RmaWinCreate(evt_writer, NULL, last_ts+1, TAU_OTF2_COMM_WIN);
 #endif
     delete getTempBuffer(tid);
+    getTempBuffer(tid) = NULL;
 }
 
 extern "C" int Tau_is_thread_fake(int t);
@@ -691,7 +697,7 @@ extern "C" int Tau_is_thread_fake(int t);
 /* Write event to buffer */
 void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts, int use_ts, int node_id, int kind)
 {
-  if(otf2_disable) {
+  if(otf2_disable.load(std::memory_order_acquire)) {
     return;
   }
 #ifdef TAU_OTF2_DEBUG
@@ -720,12 +726,12 @@ void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts,
     //use_ts = false;
     //#endif
   }
-  if(otf2_finished) {
+  if(otf2_finished.load(std::memory_order_acquire)) {
     return;
   }
 
   //If we are using TAU_SET_NODE the first initialization call for otf2 is too early, so go back to do it again if the time was set to 0.
-  if(!otf2_initialized||(TauEnv_get_set_node()>(-1)&&start_time==0)) {
+  if(!otf2_initialized.load(std::memory_order_acquire)||(TauEnv_get_set_node()>(-1)&&start_time==0)) {
     if(start_time == 0) {
       start_time = TauTraceGetTimeStamp(tid) - 1000;
 	  //printf("Setting Start! %lu\n", start_time);
@@ -772,7 +778,7 @@ void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts,
 
 
   if(TauEnv_get_set_node()==-1){
-    if(!getBuffersWritten(tid) && !otf2_comms_shutdown) {
+    if(!getBuffersWritten(tid) && !otf2_comms_shutdown.load(std::memory_order_acquire)) {
       TauTraceOTF2WriteTempBuffer(tid, node_id);
     }
   }
@@ -810,7 +816,7 @@ void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts,
       setPreviousType(tid, 1);
     }
   } else if(kind == TAU_TRACE_EVENT_KIND_USEREVENT) {
-    if(otf2_comms_shutdown && metrics_seen.find(ev) == metrics_seen.end()) {
+    if(otf2_comms_shutdown.load(std::memory_order_acquire) && metrics_seen.find(ev) == metrics_seen.end()) {
         // If we've shutdown comms, skip any UserEvents we didn't see before unification
         // (e.g., the fake UserEvents representing metadata)
         return;
@@ -825,7 +831,7 @@ void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts,
   setPreviousTS(tid, my_ts);
   // fix the last timestamp, if necessary - might happen if the program has ended
   // but we are still flushing asynchronous GPU activity.
-  if (otf2_flushing_at_exit && end_time > 0 && my_ts > end_time) {
+  if (otf2_flushing_at_exit.load(std::memory_order_relaxed) && end_time > 0 && my_ts > end_time) {
     end_time = my_ts;
 	//printf("Setting End 3! %lu\n", end_time);
   }
@@ -833,7 +839,7 @@ void TauTraceOTF2EventWithNodeId(long int ev, x_int64 par, int tid, x_uint64 ts,
 
 
 extern "C" void TauTraceOTF2Msg(int send_or_recv, int type, int other_id, int length, x_uint64 ts, int use_ts, int node_id) {
-    if(otf2_disable) {
+    if(otf2_disable.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -841,7 +847,7 @@ extern "C" void TauTraceOTF2Msg(int send_or_recv, int type, int other_id, int le
   fprintf(stderr, "my_node=%d: TauTraceOTF2Msg(send_or_recv=%d, type=%d, other_id=%d, length=%d, ts=%llu, use_ts=%d, node_id=%d)\n", my_node(), send_or_recv, type, other_id, length, ts, use_ts, node_id);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(!otf2_initialized) {
+    if(!otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
     x_uint64 time = use_ts ? ts : TauTraceGetTimeStamp(0);
@@ -884,14 +890,14 @@ void TauTraceOTF2Event(long int ev, x_int64 par, int tid, x_uint64 ts, int use_t
 
 
 void TauTraceOTF2BarrierAllStart(int tag) {
-    if(otf2_disable) {
+    if(otf2_disable.load(std::memory_order_acquire)) {
         return;
     }
 #ifdef TAU_OTF2_DEBUG
   fprintf(stderr, "%d: TauTraceOTF2BarrierAllStart(%d)\n", my_node(), tag);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(!otf2_initialized) {
+    if(!otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
     x_uint64 time = TauTraceGetTimeStamp(0);
@@ -901,14 +907,14 @@ void TauTraceOTF2BarrierAllStart(int tag) {
 }
 
 void TauTraceOTF2BarrierAllEnd(int tag) {
-    if(otf2_disable) {
+    if(otf2_disable.load(std::memory_order_acquire)) {
         return;
     }
 #ifdef TAU_OTF2_DEBUG
   fprintf(stderr, "%d: TauTraceOTF2BarrierAllEnd(%d)\n", my_node(), tag);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(!otf2_initialized) {
+    if(!otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
     x_uint64 time = TauTraceGetTimeStamp(0);
@@ -939,14 +945,14 @@ static inline OTF2_CollectiveOp get_op_for_type(int type) {
 }
 
 void TauTraceOTF2RMACollectiveBegin(int tag, int type, int start, int stride, int size, int data_in, int data_out, int root) {
-    if(otf2_disable) {
+    if(otf2_disable.load(std::memory_order_acquire)) {
         return;
     }
 #ifdef TAU_OTF2_DEBUG
    fprintf(stderr, "%d: TauTraceOTF2RMACollectiveBegin(%d, %d, %d, %d, %d, %d, %d)\n", my_node(), tag, type, start, stride, size, data_in, data_out);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(!otf2_initialized) {
+    if(!otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
     x_uint64 time = TauTraceGetTimeStamp(0);
@@ -975,14 +981,14 @@ void TauTraceOTF2RMACollectiveBegin(int tag, int type, int start, int stride, in
 
 
 void TauTraceOTF2RMACollectiveEnd(int tag, int type, int start, int stride, int size, int data_in, int data_out, int root) {
-    if(otf2_disable) {
+    if(otf2_disable.load(std::memory_order_acquire)) {
         return;
     }
 #ifdef TAU_OTF2_DEBUG
    fprintf(stderr, "%d: TauTraceOTF2RMACollectiveEnd(%d, %d, %d, %d, %d, %d, %d, %d)\n", my_node(), tag, type, start, stride, size, data_in, data_out, root);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(!otf2_initialized) {
+    if(!otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
     x_uint64 time = TauTraceGetTimeStamp(0);
@@ -1049,6 +1055,7 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
     #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "Global max threads: %d\n", max_threads);
     #endif
+    size_t loc_idx = 0;
     for(int node = 0; node < nodes; ++node) {
         // System Tree Node
         char namebuf[256];
@@ -1218,9 +1225,11 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
             ++thread_num;
             int locName = nextString++;
             OTF2_EC(OTF2_GlobalDefWriter_WriteString(global_def_writer, locName, namebuf));
-            OTF2_EC(OTF2_GlobalDefWriter_WriteLocation(global_def_writer, loc, locName, thread_type, num_events_written[node], node));
+            // num_events_written is gathered flat across (node, thread) in location order.
+            const uint64_t loc_num_events = num_events_written[loc_idx++];
+            OTF2_EC(OTF2_GlobalDefWriter_WriteLocation(global_def_writer, loc, locName, thread_type, loc_num_events, node));
 #ifdef TAU_OTF2_DEBUG
-            fprintf(stderr, "%u (loop node %d): wrote loc %d \"%s\" num events=%ld\n", my_node(), node, loc, namebuf, num_events_written[node]);
+            fprintf(stderr, "%u (loop node %d): wrote loc %d \"%s\" num events=%" PRIu64 "\n", my_node(), node, loc, namebuf, loc_num_events);
 #endif
         }
 
@@ -1362,12 +1371,12 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
         int thisGroupName = nextString++;
         OTF2_EC(OTF2_GlobalDefWriter_WriteString(global_def_writer, thisGroupName, it->first.c_str()));
         uint32_t num_members = it->second.size();
-        uint64_t members[num_members];
-        uint32_t i = 0;
+        vector<uint64_t> members;
+        members.reserve(num_members);
         for(set<string>::const_iterator vit = it->second.begin(); vit != it->second.end(); vit++) {
-            members[i++] = global_region_map[*vit];
+            members.push_back(global_region_map[*vit]);
         }
-        OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, thisGroup, thisGroupName, OTF2_GROUP_TYPE_REGIONS, OTF2_PARADIGM_UNKNOWN, OTF2_GROUP_FLAG_NONE, num_members, members));
+        OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, thisGroup, thisGroupName, OTF2_GROUP_TYPE_REGIONS, OTF2_PARADIGM_UNKNOWN, OTF2_GROUP_FLAG_NONE, num_members, members.empty() ? NULL : members.data()));
     }
 
     OTF2_EC(OTF2_Archive_CloseGlobalDefWriter(otf2_archive, global_def_writer));
@@ -1497,6 +1506,7 @@ static void TauTraceOTF2WriteLocalDefinitions() {
             }
             OTF2_DefWriter* def_writer = OTF2_Archive_GetDefWriter(otf2_archive, gloc);
             OTF2_EC(OTF2_DefWriter_WriteMappingTable(def_writer, OTF2_MAPPING_RMA_WIN, loc_rma_map));
+            OTF2_IdMap_Free(loc_rma_map);
         }
     }
 
@@ -1559,24 +1569,25 @@ static void TauTraceOTF2ExchangeEventsWritten() {
         num_events_written = new uint64_t[total_locs];
     }
     const uint32_t my_num_threads = RtsLayer::getTotalThreads();
-    uint64_t my_num_events[my_num_threads];
+    vector<uint64_t> my_num_events(my_num_threads, 0);
     //const int offset = my_location_offset();
     for(OTF2_LocationRef i = 0; i < my_num_threads; ++i) {
         OTF2_EvtWriter * evt_writer = OTF2_Archive_GetEvtWriter(otf2_archive, my_real_location(my_node(),i));
         TAU_ASSERT(evt_writer != NULL, "Failed to get event writer");
-        OTF2_EC(OTF2_EvtWriter_GetNumberOfEvents(evt_writer, my_num_events + i));
+        OTF2_EC(OTF2_EvtWriter_GetNumberOfEvents(evt_writer, &my_num_events[i]));
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "%u: loc %ld has written %lu events.\n", my_node(), i, my_num_events[i]);
 #endif
     }
 
     if(nodes == 1) {
-        memcpy(num_events_written, my_num_events, my_num_threads);
+        const size_t copy_threads = std::min<size_t>(my_num_threads, total_locs);
+        memcpy(num_events_written, my_num_events.data(), copy_threads * sizeof(uint64_t));
     } else {
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "%u: Calling TauCollectives_Gatherv\n", my_node());
 #endif
-        TauCollectives_Gatherv(TauCollectives_Get_World(), &my_num_events, my_num_threads, num_events_written, num_locations, TAUCOLLECTIVES_UINT64_T, 0);
+        TauCollectives_Gatherv(TauCollectives_Get_World(), my_num_events.data(), my_num_threads, num_events_written, num_locations, TAUCOLLECTIVES_UINT64_T, 0);
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "%u: Back from TauCollectives_Gatherv\n", my_node());
 #endif
@@ -1754,8 +1765,8 @@ static void TauTraceOTF2ExchangeRegions() {
     function_ids.reserve(funcs.size());
     stringstream names_ss;
     stringstream groups_ss;
+    char resolved_address[10240];
     for (vector<FunctionInfo*>::iterator it = funcs.begin(); it != funcs.end(); ++it) {
-        char resolved_address[1024] = "";
         FunctionInfo *fi = *it;
         if (!fi) {
             continue;
@@ -1763,6 +1774,7 @@ static void TauTraceOTF2ExchangeRegions() {
         function_ids.push_back(fi->GetFunctionId());
 
         if (strcmp(fi->GetPrimaryGroup(), "TAU_OPENMP") == 0 && !TauEnv_get_ompt_resolve_address_eagerly()) {
+          resolved_address[0] = '\0';
           Tau_ompt_resolve_callsite(*fi, resolved_address);
           string temp_ss(resolved_address);
           fi->SetName(temp_ss);
@@ -1919,7 +1931,7 @@ static void TauTraceOTF2ExchangeRmaWins() {
     }
 
     const uint32_t my_num_threads = RtsLayer::getTotalThreads();
-    uint64_t my_num_rma_wins[my_num_threads];
+    vector<uint64_t> my_num_rma_wins(my_num_threads, 0);
     uint64_t my_total_rma_wins = 0;
     for(OTF2_LocationRef i = 0; i < my_num_threads; ++i) {
         if(getLocalRMAWinMaps(i) == NULL) {
@@ -1934,12 +1946,13 @@ static void TauTraceOTF2ExchangeRmaWins() {
     }
 
     if(nodes == 1) {
-        memcpy(num_rma_wins, my_num_rma_wins, my_num_threads);
+        const size_t copy_threads = std::min<size_t>(my_num_threads, total_locs);
+        memcpy(num_rma_wins, my_num_rma_wins.data(), copy_threads * sizeof(uint64_t));
     } else {
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "%u: Calling TauCollectives_Gatherv\n", my_node());
 #endif
-        TauCollectives_Gatherv(TauCollectives_Get_World(), &my_num_rma_wins, my_num_threads, num_rma_wins, num_locations, TAUCOLLECTIVES_UINT64_T, 0);
+        TauCollectives_Gatherv(TauCollectives_Get_World(), my_num_rma_wins.data(), my_num_threads, num_rma_wins, num_locations, TAUCOLLECTIVES_UINT64_T, 0);
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "%u: Back from TauCollectives_Gatherv\n", my_node());
 #endif
@@ -1986,16 +1999,17 @@ static void TauTraceOTF2ExchangeRmaWins() {
     // Gather tuples and IDs on rank 0
     rma_win_data = new int[total_rma_wins * 4];
     if(nodes == 1) {
-        memcpy(rma_win_data, my_rma_win_data, total_rma_wins*4);
+        memcpy(rma_win_data, my_rma_win_data, total_rma_wins * 4 * sizeof(int));
     } else {
-        int rma_win_data_sizes[nodes];
+        vector<int> rma_win_data_sizes(nodes, 0);
         if(my_node() == 0) {
             for(int i = 0; i < nodes; ++i) {
                 rma_win_data_sizes[i] = num_rma_wins[i] * 4;
             }
         }
-        TauCollectives_Gatherv(TauCollectives_Get_World(), my_rma_win_data, my_total_rma_wins*4, rma_win_data, rma_win_data_sizes, TAUCOLLECTIVES_INT, 0);
+        TauCollectives_Gatherv(TauCollectives_Get_World(), my_rma_win_data, my_total_rma_wins*4, rma_win_data, rma_win_data_sizes.data(), TAUCOLLECTIVES_INT, 0);
     }
+    delete[] my_rma_win_data;
 
     // Create master RMA map
     if(my_node() == 0) {
@@ -2080,10 +2094,14 @@ void TauTraceOTF2ShutdownComms(int tid) {
     TauInternalFunctionGuard protects_this_function;
 
 #ifdef TAU_OTF2_DEBUG
-    fprintf(stderr, "% d %d %d\n", otf2_initialized, otf2_finished, otf2_comms_shutdown);
+    fprintf(stderr, "% d %d %d\n", (int)otf2_initialized.load(std::memory_order_relaxed),
+            (int)otf2_finished.load(std::memory_order_relaxed),
+            (int)otf2_comms_shutdown.load(std::memory_order_relaxed));
 #endif
 
-    if(!otf2_initialized || otf2_finished || otf2_comms_shutdown) {
+    if(!otf2_initialized.load(std::memory_order_acquire) ||
+       otf2_finished.load(std::memory_order_acquire) ||
+       otf2_comms_shutdown.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -2117,7 +2135,7 @@ void TauTraceOTF2ShutdownComms(int tid) {
     if(TauEnv_get_set_node()==-1){
       TauCollectives_Barrier(TauCollectives_Get_World());
     }
-    otf2_disable = true;
+    otf2_disable.store(true, std::memory_order_release);
     // Now everyone is at the beginning of MPI_Finalize()
     finalizeCallSites_if_necessary();
 //#if defined(TAU_MPI) || defined(TAU_SHMEM)
@@ -2135,8 +2153,10 @@ void TauTraceOTF2ShutdownComms(int tid) {
     if(TauEnv_get_set_node()==-1){
       TauCollectives_Finalize();
     }
-    otf2_comms_shutdown = true;
-    otf2_disable = false;
+    // Publish comms shutdown with release semantics after metrics_seen is
+    // populated so worker threads observing true see the complete set.
+    otf2_comms_shutdown.store(true, std::memory_order_release);
+    otf2_disable.store(false, std::memory_order_release);
     if (end_time == 0) {
       end_time = TauTraceGetTimeStamp(0) ;
 	  //printf("Setting End 1! %lu\n", end_time);
@@ -2148,7 +2168,7 @@ void TauTraceOTF2ShutdownComms(int tid) {
 }
 
 void TauTraceOTF2ToggleFlushAtExit(bool value) {
-    otf2_flushing_at_exit = value;
+    otf2_flushing_at_exit.store(value, std::memory_order_relaxed);
 }
 
 /* Close the trace */
@@ -2157,7 +2177,7 @@ void TauTraceOTF2Close(int tid) {
   fprintf(stderr, "%u: TauTraceOTF2Close(%d)\n", my_node(), tid);
 #endif
     TauInternalFunctionGuard protects_this_function;
-    if(tid != 0 || otf2_finished || !otf2_initialized) {
+    if(tid != 0 || otf2_finished.load(std::memory_order_acquire) || !otf2_initialized.load(std::memory_order_acquire)) {
         return;
     }
 #if defined(TAU_CUPTI) || defined(TAU_ENABLE_ROCTRACER)
@@ -2167,12 +2187,12 @@ void TauTraceOTF2Close(int tid) {
     //printf("TAU: OTF2 Trace closing!\n");
 #endif
 
-    if(!otf2_comms_shutdown) {
+    if(!otf2_comms_shutdown.load(std::memory_order_acquire)) {
         TauTraceOTF2ShutdownComms(tid);
     }
 
-    otf2_finished = true;
-    otf2_initialized = false;
+    otf2_finished.store(true, std::memory_order_release);
+    otf2_initialized.store(false, std::memory_order_release);
     if (end_time == 0) {
         end_time = TauTraceGetTimeStamp(0);
 	    //printf("Setting End2! %lu\n", end_time);
