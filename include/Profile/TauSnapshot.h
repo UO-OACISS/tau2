@@ -30,6 +30,7 @@ int   TAUDECL Tau_snapshot_writeToBuffer(const char *name);
 void  TAUDECL Tau_snapshot_getBuffer(char *buf);
 int   TAUDECL Tau_snapshot_getBufferLength();
 int   TAUDECL Tau_snapshot_writeFinal(const char *name);
+int   TAUDECL Tau_snapshot_writeFinal_thread(const char *name, int tid);
 int   TAUDECL Tau_snapshot_writeIntermediate(const char *name);
 int   TAUDECL Tau_snapshot_writeMetaDataBlock();
 

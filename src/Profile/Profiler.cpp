@@ -1895,7 +1895,7 @@ int TauProfiler_StoreData(int tid)
 #endif
   if (TauEnv_get_profiling()) {
     if (TauEnv_get_profile_format() == TAU_FORMAT_SNAPSHOT) {
-      Tau_snapshot_writeFinal("final");
+      Tau_snapshot_writeFinal_thread("final", tid);
 	}
     if (TauEnv_get_profile_format() == TAU_FORMAT_PROFILE) {
       TauProfiler_DumpData(false, tid, "profile");
