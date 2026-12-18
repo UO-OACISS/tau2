@@ -790,12 +790,6 @@ void Profiler::Stop(int tid, bool useLastTimeStamp)
     // this never happened.
     if (do_compensate && !TauCompensateInitialized()) return;
 
-    /* Should we detect memory leaks here? */
-    if (TheSafeToDumpData() && !RtsLayer::isCtorDtor(ThisFunction->GetName())) {
-      Tau_detect_memory_leaks();
-      /* the last event should be before final exit */
-    }
-
     /* On Crays with -iowrapper, rank 0 is spawned by the clone syscall. This
      creates a parent thread (rank = -1) that tries to write data at the end
      of execution and crashes. This fixes it and disables profile output from
@@ -818,6 +812,12 @@ void Profiler::Stop(int tid, bool useLastTimeStamp)
     if (TheSafeToDumpData()) {
       if (!RtsLayer::isCtorDtor(ThisFunction->GetName())) {
         // Not a destructor of a static object - its a function like main
+
+        // Heap ownership is process-wide across threads, so scan for leaks only
+        // when thread 0 finishes its top-level timer at process teardown.
+        if (tid == 0) {
+          Tau_detect_memory_leaks();
+        }
 
         // Write profile data
 #ifndef TAU_SCOREP

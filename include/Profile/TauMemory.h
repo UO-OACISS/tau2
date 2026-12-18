@@ -279,6 +279,9 @@ private:
   // internal lock for memory management
   static std::mutex mtx;
 
+  // serializes leak_event_map updates in DetectLeaks() outside mtx
+  static std::mutex leak_mtx;
+
 // ----------------------------------------------------------------------------
 // Public instance members
 //
@@ -292,7 +295,7 @@ public:
     uguard_addr(NULL), uguard_size(0),
     lgap_addr(NULL), lgap_size(0),
     ugap_addr(NULL), ugap_size(0),
-    tracked(false), allocated(false)
+    tracked(false), allocated(false), leak_reported(false)
   {
     // Initialize leak event map early on since Intel 12.x compilers
     // can't construct tr1::hash_map from exit()
@@ -357,6 +360,7 @@ private:
 
   bool tracked;         ///< True if this is not a TAU allocation but a tracked allocation
   bool allocated;       ///< True if this allocation has not been deallocated
+  bool leak_reported;   ///< True once DetectLeaks() has reported this allocation
 
   // Quickly translates a filename and line number to a unique hash
   unsigned long LocationHash(unsigned long hash, char const * data);

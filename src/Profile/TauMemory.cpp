@@ -51,10 +51,14 @@ void *pvalloc(size_t size) {
 #include <iostream>
 #include <map>
 #include <deque>
+#include <utility>
+#include <vector>
 #else /* TAU_DOT_H_LESS_HEADERS */
 #include <iostream.h>
 #include <map.h>
 #include <deque.h>
+#include <utility>
+#include <vector>
 #endif /* TAU_DOT_H_LESS_HEADERS */
 
 #ifdef TAU_BGP
@@ -129,6 +133,7 @@ static inline void BuildTimerName(char * buff, char const * funcname, char const
 
 // Declare static member vars
 std::mutex TauAllocation::mtx;
+std::mutex TauAllocation::leak_mtx;
 
 // Tracks the thread currently holding TauAllocation::mtx so disabled-wrapper
 // guarded-allocation checks can skip re-entering mtx when std::map frees or
@@ -187,34 +192,68 @@ struct TauMemoryWrapperLocalDisable {
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::DetectLeaks(void)
 {
-  TauAllocMapLock lck(mtx);
-  TauMemoryWrapperLocalDisable wd;
+  // Guard internal container and event allocations from re-entering the memory
+  // wrapper even when DetectLeaks() is called directly.
+  TauInternalFunctionGuard protects_this_function;
 
+  // Resolve the lazy-init singleton before acquiring mtx so its constructor
+  // (which calls Tau_init_initializeTAU()) never executes while holding mtx.
   allocation_map_t const & alloc_map = AllocationMap();
-  if (alloc_map.empty()) {
-    TAU_VERBOSE("TAU: No memory leaks detected");
+
+  // Snapshot live, not-yet-reported allocations under mtx and release mtx
+  // before constructing or triggering TauUserEvents (which acquire LockDB()).
+  // Holding mtx across LockDB() can AB-BA deadlock with another thread that
+  // holds LockDB() and enters FreeIfGuarded()/ReallocIfGuarded() under TAU_MEMDBG.
+  std::vector<std::pair<TauUserEvent *, size_t>> leaks;
+  bool had_reported_leaks = false;
+  {
+    TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
+    for (allocation_map_t::const_iterator it = alloc_map.begin(); it != alloc_map.end(); ++it) {
+      TauAllocation * alloc = it->second;
+      // Entries retained for TAU_MEMDBG_PROTECT_FREE have allocated == false;
+      // entries already emitted on an earlier teardown pass have leak_reported == true.
+      if (!alloc->IsAllocated()) continue;
+      if (alloc->leak_reported) {
+        had_reported_leaks = true;
+        continue;
+      }
+      TauUserEvent * event = alloc->alloc_event;
+      if (event == nullptr) continue;
+
+      alloc->leak_reported = true;
+      leaks.push_back(std::make_pair(event, alloc->user_size));
+    }
+  }
+
+  if (leaks.empty()) {
+    if (!had_reported_leaks) {
+      TAU_VERBOSE("TAU: No memory leaks detected\n");
+    }
     return;
   }
 
+  // Heap ownership is process-wide across threads, so report leaks on thread 0
+  // (which is always present in profile, merged, and snapshot teardown dumps).
+  std::lock_guard<std::mutex> leak_lck(leak_mtx);
+  TauMemoryWrapperLocalDisable wd;
   leak_event_map_t & leak_map = __leak_event_map();
-  TAU_VERBOSE("TAU: There are %d memory leaks", leak_map.size());
+  TAU_VERBOSE("TAU: There are %zu memory leaks\n", leaks.size());
 
-  for(allocation_map_t::const_iterator it=alloc_map.begin(); it != alloc_map.end(); it++) {
-    TauAllocation * alloc = it->second;
-    size_t size = alloc->user_size;
-    TauUserEvent * event = alloc->alloc_event;
+  for (size_t i = 0; i < leaks.size(); ++i) {
+    TauUserEvent * event = leaks[i].first;
+    size_t size = leaks[i].second;
 
-    if (event == nullptr) continue;
-
+    TauUserEvent * leak_event = nullptr;
     leak_event_map_t::iterator jt = leak_map.find(event);
     if (jt == leak_map.end()) {
       std::string tmp("MEMORY LEAK! " + event->GetName());
-      TauUserEvent * leak_event = new TauUserEvent(tmp.c_str());
+      leak_event = new TauUserEvent(tmp.c_str());
       leak_map[event] = leak_event;
-      leak_event->TriggerEvent(size);
     } else {
-      jt->second->TriggerEvent(size);
+      leak_event = jt->second;
     }
+    leak_event->TriggerEvent(size, 0);
   }
 }
 
@@ -742,6 +781,7 @@ void * TauAllocation::Allocate(size_t size, size_t align, size_t min_align,
   }
 
   allocated = true;
+  leak_reported = false;
   /* Populate alloc_event before publishing this record into __allocation_map()
    * so no concurrent thread can delete this object while alloc_event is written. */
   TriggerAllocationEvent(user_size, filename, lineno);
@@ -1043,6 +1083,7 @@ void TauAllocation::TrackAllocation(void * ptr, size_t size, const char * filena
 {
   tracked = true;
   allocated = true;
+  leak_reported = false;
 
   if (ptr && size) {
     addr_t addr = (addr_t)ptr;
