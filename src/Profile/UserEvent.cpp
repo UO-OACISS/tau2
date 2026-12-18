@@ -381,6 +381,9 @@ void TauUserEvent::ReportStatistics(bool ForEachThread)
         (*it)->GetSumSqr() << "\n NumEvents " << (*it)->GetNumEvents()<< endl;);
 
     TotalNumEvents = TotalSumValue = 0;
+    Minima = Maxima = 0;
+    bool hasMin = false;
+    bool hasMax = false;
     int maxThreads=(*it)->ThreadDataSize();
     for (int tid = 0; tid < maxThreads; tid++) { //TODO: DYNATHREAD
       if ((*it)->GetNumEvents(tid) > 0) {
@@ -389,26 +392,22 @@ void TauUserEvent::ReportStatistics(bool ForEachThread)
         TotalSumValue += (*it)->GetSum(tid);
 
         if ((*it)->IsMinEnabled()) {
-          // Min is not disabled
-          // take the lesser of Minima and the min on that thread
-          if (tid > 0) {
-            // more than one thread
-            Minima = (*it)->GetMin(tid) < Minima ? (*it)->GetMin(tid) : Minima;
-          } else {
-            // this is the first thread. Initialize Minima to the min on it.
-            Minima = (*it)->GetMin(tid);
+          // Min is not disabled; seed from the first thread that recorded
+          // samples (which may have tid > 0) rather than assuming tid == 0.
+          TAU_EVENT_DATATYPE tmin = (*it)->GetMin(tid);
+          if (!hasMin || tmin < Minima) {
+            Minima = tmin;
+            hasMin = true;
           }
         }
 
         if ((*it)->IsMaxEnabled()) {
-          // Max is not disabled
-          // take the maximum of Maxima and max on that thread
-          if (tid > 0) {
-            // more than one thread
-            Maxima = (*it)->GetMax(tid) > Maxima ? (*it)->GetMax(tid) : Maxima;
-          } else {
-            // this is the first thread. Initialize Maxima to the max on it.
-            Maxima = (*it)->GetMax(tid);
+          // Max is not disabled; seed from the first thread that recorded
+          // samples (which may have tid > 0) rather than assuming tid == 0.
+          TAU_EVENT_DATATYPE tmax = (*it)->GetMax(tid);
+          if (!hasMax || tmax > Maxima) {
+            Maxima = tmax;
+            hasMax = true;
           }
         }
 

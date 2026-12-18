@@ -926,8 +926,8 @@ void TauProfiler_dumpFunctionNames()
     return;
   }
 
-  int numFuncs;
-  const char ** functionList;
+  int numFuncs = 0;
+  const char ** functionList = NULL;
 
   TauProfiler_theFunctionList(&functionList, &numFuncs);
 
@@ -942,6 +942,7 @@ void TauProfiler_dumpFunctionNames()
     char errormsg[1048];
     snprintf(errormsg, sizeof(errormsg),  "Error: Could not create %s", filename);
     perror(errormsg);
+    free(functionList);
     return;
   }
 
@@ -951,6 +952,7 @@ void TauProfiler_dumpFunctionNames()
     fprintf(fp, "%s\n", functionList[i]);
   }
   fclose(fp);
+  free(functionList);
 
   //Rename from the temp filename.
   char dumpfile[1024];
@@ -1306,7 +1308,11 @@ static int writeHeader(FILE *fp, int numFunc, char *metricName)
 
 extern "C" int TauProfiler_updateAllIntermediateStatistics()
 {
+  TauInternalFunctionGuard protects_this_function;
   TAU_VERBOSE("Updating Intermediate Stats for All %d Threads\n", RtsLayer::getTotalThreads());
+  // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+  // TAU initialization cannot run while holding the DB lock.
+  (void)TheFunctionDB();
   RtsLayer::LockDB();
   for (int tid = 0; tid < RtsLayer::getTotalThreads(); tid++) {
     TauProfiler_updateIntermediateStatistics(tid);
@@ -1323,6 +1329,7 @@ static int negativeProfileWarningPrinted = 0;
 // It performs the calculations for timers that are still on the stack.
 int TauProfiler_updateIntermediateStatistics(int tid)
 {
+  TauInternalFunctionGuard protects_this_function;
 
   // get current values for all counters
   double currentTime[TAU_MAX_COUNTERS];
@@ -1331,10 +1338,14 @@ int TauProfiler_updateIntermediateStatistics(int tid)
   // an index for iterating over counters
   int c;
 
+  // Resolve the lazy-init singleton before acquiring LockDB() so first-call
+  // TAU initialization cannot run while holding the DB lock.
+  vector<FunctionInfo*> &funcDB = TheFunctionDB();
+
   // don't iterate over the FunctionInfo vector without the lock!
   RtsLayer::LockDB();
   // iterate over all functions in the database.
-  for (vector<FunctionInfo*>::iterator it = TheFunctionDB().begin(); it != TheFunctionDB().end(); it++) {
+  for (vector<FunctionInfo*>::iterator it = funcDB.begin(); it != funcDB.end(); it++) {
     FunctionInfo *fi = *it;
     if(fi==NULL){
 	    TAU_VERBOSE("WARNING: NULL FunctionInfoPointer!");

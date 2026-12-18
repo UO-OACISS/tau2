@@ -155,22 +155,31 @@ void ps_tool_get_timer_data(ps_tool_timer_data_t *timer_data)
     memset(timer_data, 0, sizeof(ps_tool_timer_data_t));
     // get the most up-to-date profile information
     TauProfiler_updateAllIntermediateStatistics();
-    RtsLayer::LockDB();
 
-    const char **counterNames;
-    int numCounters;
+    // Resolve the lazy-init singleton before acquiring LockDB().
+    std::vector<FunctionInfo*> &funcDB = TheFunctionDB();
+
+    struct DBLockGuard {
+        DBLockGuard() { RtsLayer::LockDB(); }
+        ~DBLockGuard() { RtsLayer::UnLockDB(); }
+    } dbLock;
+
+    const char **counterNames = NULL;
+    int numCounters = 0;
     TauMetrics_getCounterList(&counterNames, &numCounters);
     int trueMetrics = (numCounters * 2) + 1;
 
-    timer_data->num_timers = TheFunctionDB().size();
-    timer_data->num_threads = RtsLayer::getTotalThreads();
+    const size_t num_timers = funcDB.size();
+    const int num_threads = RtsLayer::getTotalThreads();
+    timer_data->num_timers = num_timers;
+    timer_data->num_threads = num_threads;
     timer_data->num_metrics = trueMetrics;
-    timer_data->timer_names = (char **)(calloc(TheFunctionDB().size(),
+    timer_data->timer_names = (char **)(calloc(num_timers,
         sizeof(char *)));
     timer_data->metric_names = (char **)(calloc(trueMetrics,
         sizeof(char *)));
-    timer_data->values = (double *)(calloc(TheFunctionDB().size() *
-        RtsLayer::getTotalThreads() * trueMetrics, sizeof(double)));
+    timer_data->values = (double *)(calloc(num_timers *
+        num_threads * trueMetrics, sizeof(double)));
     timer_data->metric_names[0] = strdup("Calls");
     for (int m = 0; m < numCounters; m++) {
         std::stringstream ss;
@@ -179,17 +188,24 @@ void ps_tool_get_timer_data(ps_tool_timer_data_t *timer_data)
         std::stringstream ss2;
         ss2 << "Exclusive_" << counterNames[m];
         timer_data->metric_names[(m*2)+2] = strdup(ss2.str().c_str());
+        free((void *)counterNames[m]);
     }
+    free(counterNames);
 
     // get the FunctionInfo database, and iterate over it
     std::vector<FunctionInfo*>::const_iterator it;
     //foreach: TIMER
     int t_index = 0;
     int v_index = 0;
-    for (it = TheFunctionDB().begin(); it != TheFunctionDB().end(); it++) {
+    for (it = funcDB.begin(); it != funcDB.end(); it++) {
         FunctionInfo *fi = *it;
+        if (fi == NULL) {
+            t_index++;
+            v_index += num_threads * trueMetrics;
+            continue;
+        }
         timer_data->timer_names[t_index++] = strdup(fi->GetName());
-        for (int tid = 0; tid < RtsLayer::getTotalThreads(); tid++) {
+        for (int tid = 0; tid < num_threads; tid++) {
             timer_data->values[v_index++] = fi->GetCalls(tid);
             for (int m = 0; m < numCounters; m++) {
                 timer_data->values[v_index++] =
@@ -199,23 +215,29 @@ void ps_tool_get_timer_data(ps_tool_timer_data_t *timer_data)
             }
         }
     }
-    RtsLayer::UnLockDB();
     return;
 }
 
     void ps_tool_free_timer_data(ps_tool_timer_data_t *timer_data)
     {
+        TauInternalFunctionGuard tau_internal_guard;
         if (timer_data == NULL)
         {
             return;
         }
         if (timer_data->timer_names != NULL)
         {
+            for (unsigned int i = 0; i < timer_data->num_timers; i++) {
+                free(timer_data->timer_names[i]);
+            }
             free(timer_data->timer_names);
             timer_data->timer_names = NULL;
         }
         if (timer_data->metric_names != NULL)
         {
+            for (unsigned int i = 0; i < timer_data->num_metrics; i++) {
+                free(timer_data->metric_names[i]);
+            }
             free(timer_data->metric_names);
             timer_data->metric_names = NULL;
         }
@@ -230,24 +252,36 @@ void ps_tool_get_counter_data(ps_tool_counter_data_t *counter_data)
 {
     TauInternalFunctionGuard tau_internal_guard;
     memset(counter_data, 0, sizeof(ps_tool_counter_data_t));
-    RtsLayer::LockDB();
-    tau::AtomicEventDB tmpCounters(tau::TheEventDB());
-    RtsLayer::UnLockDB();
-    tau::AtomicEventDB::const_iterator counterIterator;
+
+    // Resolve the lazy-init singleton before acquiring LockDB(), and snapshot
+    // into a plain std::vector (not AtomicEventDB, whose destructor invokes
+    // Tau_destructor_trigger() and shuts down TAU mid-run).
+    tau::AtomicEventDB &eventDB = tau::TheEventDB();
+    std::vector<tau::TauUserEvent*> tmpCounters;
+    {
+        struct DBLockGuard {
+            DBLockGuard() { RtsLayer::LockDB(); }
+            ~DBLockGuard() { RtsLayer::UnLockDB(); }
+        } dbLock;
+        tmpCounters.assign(eventDB.begin(), eventDB.end());
+    }
+
+    const int num_threads = RtsLayer::getTotalThreads();
+    std::vector<tau::TauUserEvent*>::const_iterator counterIterator;
     counter_data->num_counters = tmpCounters.size();
-    counter_data->num_threads = RtsLayer::getTotalThreads();
+    counter_data->num_threads = num_threads;
     counter_data->counter_names = (char **)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(char *)));
+        tmpCounters.size() * num_threads, sizeof(char *)));
     counter_data->num_samples = (double *)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(double)));
+        tmpCounters.size() * num_threads, sizeof(double)));
     counter_data->value_total = (double *)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(double)));
+        tmpCounters.size() * num_threads, sizeof(double)));
     counter_data->value_min = (double *)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(double)));
+        tmpCounters.size() * num_threads, sizeof(double)));
     counter_data->value_max = (double *)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(double)));
+        tmpCounters.size() * num_threads, sizeof(double)));
     counter_data->value_sumsqr = (double *)(calloc(
-        tmpCounters.size() * RtsLayer::getTotalThreads(), sizeof(double)));
+        tmpCounters.size() * num_threads, sizeof(double)));
     int c_index = 0;
     int v_index = 0;
     for (counterIterator = tmpCounters.begin();
@@ -255,7 +289,7 @@ void ps_tool_get_counter_data(ps_tool_counter_data_t *counter_data)
         tau::TauUserEvent *ue = (*counterIterator);
         if (ue == NULL) continue;
         counter_data->counter_names[c_index++] = strdup(ue->GetName().c_str());
-        for (int tid = 0; tid < RtsLayer::getTotalThreads(); tid++) {
+        for (int tid = 0; tid < num_threads; tid++) {
             counter_data->num_samples[v_index] = ue->GetNumEvents(tid);
             counter_data->value_total[v_index] = ue->GetSum(tid);
             counter_data->value_max[v_index] = ue->GetMax(tid);
@@ -269,12 +303,16 @@ void ps_tool_get_counter_data(ps_tool_counter_data_t *counter_data)
 
     void ps_tool_free_counter_data(ps_tool_counter_data_t *counter_data)
     {
+        TauInternalFunctionGuard tau_internal_guard;
         if (counter_data == NULL)
         {
             return;
         }
         if (counter_data->counter_names != NULL)
         {
+            for (unsigned int i = 0; i < counter_data->num_counters; i++) {
+                free(counter_data->counter_names[i]);
+            }
             free(counter_data->counter_names);
             counter_data->counter_names = NULL;
         }
