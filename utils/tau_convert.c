@@ -1592,11 +1592,25 @@ int main (int argc, char *argv[])
       if (threads)
       {
         /* -- check node id -------------------------------------------- */
-        if ( event_GetNid(&intrc,erec,0) > totalnodes ) totalnodes = event_GetNid(&intrc,erec,0);
+        int eventNode = event_GetNid(&intrc,erec,0);
+        int eventTid = event_GetTid(&intrc,erec,0);
+        if (eventNode < 0 || eventNode >= TAU_MAX_NODES)
+        {
+          fprintf (stderr, "%s:%ld: node id %d exceeds tau_convert thread limit\n",
+                   intrc.name, intrc.numrec, eventNode);
+          exit (1);
+        }
+        if (eventTid < 0 || eventTid >= TAU_MAX_NODES)
+        {
+          fprintf (stderr, "%s:%ld: thread id %d exceeds tau_convert thread limit\n",
+                   intrc.name, intrc.numrec, eventTid);
+          exit (1);
+        }
+        if (eventNode > totalnodes) totalnodes = eventNode;
 
         /* totalnodes has node id in the range 0..N-1 */
 
-        if ( maxtid[event_GetNid(&intrc,erec,0)] < event_GetTi(&intrc,erec,0) ) maxtid[event_GetNid(&intrc,erec,0)] = event_GetTi(&intrc,erec,0);
+        if (maxtid[eventNode] < eventTid) maxtid[eventNode] = eventTid;
         /* Update the max thread id vector for this node for each record */
          /* printf("maxtid[%d] = %d\n", totalnodes, maxtid[totalnodes]); */
       }
@@ -1626,6 +1640,12 @@ int main (int argc, char *argv[])
          offset[0] = 0, offset[1] = 2, offset[2] = 5 */
     }
     intrc.numproc = offset[totalnodes] + maxtid[totalnodes];
+  }
+  if ((threads || outFormat == paraver) && intrc.numproc >= TAU_MAX_NODES)
+  {
+    fprintf (stderr, "%s: trace exceeds tau_convert's %d task/thread slot limit\n",
+             intrc.name, TAU_MAX_NODES);
+    exit (1);
   }
   /* printf("Done with offset! numproc = %d\n", intrc.numproc); */
 
@@ -1755,9 +1775,9 @@ int main (int argc, char *argv[])
 #endif      
       int i;
       int j;
-      int size;
+      size_t taskListSize;
       char *taskList;
-      char *tempList;
+      size_t taskListLength = 0;
       int myNodeNum = 0;
 
       /* The code from libseqparaver.c is used here */
@@ -1781,37 +1801,28 @@ int main (int argc, char *argv[])
         myNodeNum = intrc.numproc + 1;
       }
       
-      size = ((myNodeNum) * 5);
-    
-      taskList = (char*)malloc(size * sizeof (char));
-      tempList = (char*)malloc(size * sizeof (char));
-      if(taskList == (char*)NULL){
-        perror("Malloc error\n");
-      }
-      if(tempList == (char*)NULL){
-        perror("Malloc error\n");
+      taskListSize = (size_t)myNodeNum * (sizeof(int) * 6 + 3) + 1;
+      taskList = (char*)malloc(taskListSize);
+      if (taskList == NULL)
+      {
+        perror("Malloc error for Paraver task list");
+        exit(1);
       }
       taskList[0] = '\0';
       
       /*Write the taskList portion of the header in the form
         / "numThreads:onCpuId n,numThreads:onCpuId n+1"*/
       for(i = 0; i < myNodeNum; i++){
-        if(myNodeNum - i != 1){
-          if(tempList == (char*)NULL){
-            perror("Malloc error-Paraver Header Var. tempList");
-          }
-          snprintf(tempList, size * sizeof (char), "%d:%d,",maxtid[i]+1,i+1);
-          if(taskList == (char*)NULL){
-            perror("Malloc error-Paraver Header Var. taskList");
-          }          
-          taskList = strcat(taskList,tempList);
+        int written = snprintf(taskList + taskListLength,
+                               taskListSize - taskListLength,
+                               "%s%d:%d", i == 0 ? "" : ",",
+                               maxtid[i] + 1, i + 1);
+        if (written < 0 || (size_t)written >= taskListSize - taskListLength)
+        {
+          fprintf(stderr, "Unable to format Paraver task list\n");
+          exit(1);
         }
-        
-        else{
-          snprintf(tempList, size * sizeof (char), "%d:%d",maxtid[i]+1,i+1);
-          taskList = strcat(taskList,tempList);
-        }
-        
+        taskListLength += (size_t)written;
       }
      
 
@@ -1839,7 +1850,7 @@ int main (int argc, char *argv[])
         pcfFile = (strcat(pcfFile,"pcf"));
       }
       if ( pcfFile ){
-        if ( access ("pcfFile", F_EXISTS) == 0  && isatty(2) ){
+        if ( access (pcfFile, F_EXISTS) == 0  && isatty(2) ){
           fprintf (stderr, "%s exists; override [y]? ", pcfFile);
           if ( getchar() == 'n' ) exit (1);
         }
@@ -1859,7 +1870,7 @@ int main (int argc, char *argv[])
       fprintf(pcffp,"SPEED               1\n");
       fprintf(pcffp,"FLAG_ICONS          ENABLED\n");
       fprintf(pcffp,"NUM_OF_STATE_COLORS 1000\n");
-      fprintf(pcffp,"YMAX_SCALE          %d\n\n\n",intrc.numrec);
+      fprintf(pcffp,"YMAX_SCALE          %ld\n\n\n",intrc.numrec);
       fprintf(pcffp,"DEFAULT_SEMANTIC\n\n");
       //fprintf(pcffp,"COMPOSE1_FUNC       As Is\n");
       //fprintf(pcffp,"THREAD_FUNC         Last Evt Val\n\n\n");
@@ -2108,6 +2119,7 @@ int main (int argc, char *argv[])
 
     else if( outFormat == paraver ){
       x_int64 phRecv = 0;
+      x_uint64 relativeTime = event_GetTi(&intrc,erec,0) - intrc.firsttime;
       ev = GetEventStruct (event_GetEv(&intrc,erec,0));
 	  int eventType = PARAVER_USER_FUNCTION_TYPE; // User Function by default - if MPI, change later
 	  int eventValue = 0;
@@ -2117,7 +2129,7 @@ int main (int argc, char *argv[])
         {
           if( (ev->tag == SEND_EVENT) && pvComm )
             {
-              myid         = GetNodeId(&intrc,erec) + 1;
+              myid         = event_GetNid(&intrc,erec,0) + 1;
 
               decodeParameter(event_GetPar(&intrc,erec,0), &otherid, &msglen, &msgtag, &comm);
               otherid = otherid+1;
@@ -2129,7 +2141,7 @@ int main (int argc, char *argv[])
               
 #ifdef DEBUG
               printf ("\n\n%llu SENDMSG %d FROM %d TO %d LEN %d\n\n\n",
-                      event_GetTi(&intrc,erec,0) - intrc.firsttime,
+                      relativeTime,
                       msgtag, myid , otherid , msglen);
 #endif /* DEBUG */
               
@@ -2147,8 +2159,8 @@ int main (int argc, char *argv[])
                       myid,
                       myid,
                       event_GetTid(&intrc,erec,0)+1,
-                      (x_uint64)(event_GetTi(&intrc,erec,0) - intrc.firsttime),
-                      (x_uint64)(event_GetTi(&intrc,erec,0) - intrc.firsttime),
+                      relativeTime,
+                      relativeTime,
                       otherid,
                       otherid,
                       other_tid+1,
@@ -2188,7 +2200,7 @@ int main (int argc, char *argv[])
               
 #ifdef DEBUG
               printf ("%llu RECVMSG %d BY %d FROM %d LEN %d\n",
-                      event_GetTi(&intrc,erec,0) - intrc.firsttime,
+                      relativeTime,
                       msgtag, myid , otherid , msglen);
 #endif /* DEBUG */
               
@@ -2213,7 +2225,7 @@ int main (int argc, char *argv[])
 				eventValue = 0;  // we are exiting, remember?
 			    isMPIEvent = TRUE;
 
-			    if (event_GetTi(&intrc,erec,0) > 0LL) {
+			    if (relativeTime > 0) {
 			      isMPIEvent = TRUE;
 			      int index = 0;
 			      if (threads) {
@@ -2227,10 +2239,9 @@ int main (int argc, char *argv[])
 			          (event_GetNid(&intrc,erec,0))+1, // cpu_id
 				      (event_GetNid(&intrc,erec,0))+1, // task_id
 				      (event_GetTid(&intrc,erec,0))+1, // thread_id
-					  // FIX ME!  This code assmes all nodes have the same number of threads
 				      currentTime[index], // begin_time
-				      event_GetTi(&intrc,erec,0), eventState); // end_time
-				  currentTime[index] = event_GetTi(&intrc,erec,0);
+				      relativeTime, eventState); // end_time
+				  currentTime[index] = relativeTime;
 				}
 			  }
 
@@ -2245,7 +2256,7 @@ int main (int argc, char *argv[])
 			    (event_GetNid(&intrc,erec,0))+1,
 				(event_GetNid(&intrc,erec,0))+1,
 				event_GetTid(&intrc,erec,0)+1,
-				event_GetTi(&intrc,erec,0)-intrc.firsttime,
+				relativeTime,
 				eventType);
               
               /*Upon exit of a method, write another record indicating
@@ -2287,7 +2298,7 @@ int main (int argc, char *argv[])
 				mapMPINameToTypeValue(ev->name, &eventType, &eventValue, &eventState);
 			    isMPIEvent = TRUE;
 
-                if (event_GetTi(&intrc,erec,0) > 0LL) {
+                if (relativeTime > 0) {
 			      isMPIEvent = TRUE;
 			      int index = 0;
 			      if (threads) {
@@ -2302,8 +2313,8 @@ int main (int argc, char *argv[])
 				      (event_GetNid(&intrc,erec,0))+1, // task_id
 				      (event_GetTid(&intrc,erec,0))+1, // thread_id
 				      currentTime[index], // begin_time
-				      event_GetTi(&intrc,erec,0), ev->name); // end_time
-				  currentTime[index] = event_GetTi(&intrc,erec,0);
+				      relativeTime); // end_time
+				  currentTime[index] = relativeTime;
 				}
               } else {
 				eventValue = event_GetEv(&intrc,erec,0);
@@ -2320,7 +2331,7 @@ int main (int argc, char *argv[])
 			    (event_GetNid(&intrc,erec,0))+1,
 				(event_GetNid(&intrc,erec,0))+1,
 				event_GetTid(&intrc,erec,0)+1,
-				event_GetTi(&intrc,erec,0)-intrc.firsttime,
+				relativeTime,
 				eventType,
 				eventValue);
               if(prvPCF[event_GetEv(&intrc,erec,0)-1] == 0 && isMPIEvent==0){//!isMPIEvent
