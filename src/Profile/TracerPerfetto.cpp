@@ -162,6 +162,7 @@ struct PerfettoGlobal {
 
     std::mutex global_state_mutex;
     std::shared_mutex function_cache_mutex;  // shared_mutex: concurrent reads, exclusive writes
+    std::shared_mutex counter_map_mutex;     // shared_mutex: concurrent reads, exclusive writes
     std::vector<PerfettoThreadData*> thread_data;
     std::unordered_map<uint64_t, PerfettoCounterInfo> counter_map;
     std::unordered_map<long, CachedFuncInfo> function_cache;
@@ -255,11 +256,48 @@ static inline uint64_t current_ts_ns_for_thread(int tid) {
     return us_to_ns(TauTraceGetTimeStamp(tid));
 }
 
-static bool is_monotonic_user_event(uint64_t id) {
-    TauInternalFunctionGuard guard;
-    for (auto it = TheEventDB().begin(); it != TheEventDB().end(); ++it)
-        if ((*it)->GetId() == id) return (*it)->IsMonotonicallyIncreasing();
-    return false;
+static const PerfettoCounterInfo* get_cached_counter_info(uint64_t event_id) {
+    // Fast path: shared (read) lock — multiple threads proceed concurrently.
+    {
+        std::shared_lock<std::shared_mutex> rl(g_perfetto.counter_map_mutex);
+        auto it = g_perfetto.counter_map.find(event_id);
+        if (it != g_perfetto.counter_map.end()) {
+            return &it->second;  // pointer into unordered_map node — stable
+        }
+    }
+
+    // Slow path: scan TheEventDB() once under RtsLayer::LockDB() WITHOUT holding
+    // any Perfetto lock to avoid iterator invalidation on concurrent push_back()
+    // and to prevent AB-BA lock inversion with DB-lock holders.
+    PerfettoCounterInfo ci;
+    ci.name = "UserEvent";
+    ci.monotonic = false;
+    ci.defined = true;
+    {
+        TauInternalFunctionGuard guard;
+        RtsLayer::LockDB();
+        for (auto uit = TheEventDB().begin(); uit != TheEventDB().end(); ++uit) {
+            if ((*uit)->GetId() == event_id) {
+                ci.monotonic = (*uit)->IsMonotonicallyIncreasing();
+                ci.name = (*uit)->GetName();
+                break;
+            }
+        }
+        RtsLayer::UnLockDB();
+    }
+    // The point-to-point message-size user events are redundant with the
+    // Perfetto flow events emitted by emit_mpi_message, which already carry
+    // bytes, peer rank, and flow arrows.
+    ci.skip = (ci.name == "Message size sent to all nodes" ||
+               ci.name == "Message size received from all nodes");
+
+    std::unique_lock<std::shared_mutex> wl(g_perfetto.counter_map_mutex);
+    auto it = g_perfetto.counter_map.find(event_id);
+    if (it != g_perfetto.counter_map.end()) {
+        return &it->second;
+    }
+    auto result = g_perfetto.counter_map.emplace(event_id, std::move(ci));
+    return &result.first->second;
 }
 
 // Compute unique flow ID from MPI message parameters
@@ -535,13 +573,16 @@ static void perfetto_do_init() {
                     rank, buffer_kb, flush_ms, path_buf, (int)getpid());
     }
 
-    g_perfetto.initialized = true;
-    g_perfetto.finished = false;
-    g_perfetto.disabled = false;
+    g_perfetto.finished.store(false, std::memory_order_relaxed);
+    g_perfetto.disabled.store(false, std::memory_order_relaxed);
+    g_perfetto.initialized.store(true, std::memory_order_release);
 }
 
 static void perfetto_finalize_locked() {
     if (!g_perfetto.initialized || g_perfetto.finished) return;
+    // Mark finished before stopping/resetting the session so concurrent
+    // worker threads cannot start new events or flushes during teardown.
+    g_perfetto.finished.store(true, std::memory_order_release);
 
     int rank = (int)get_rank();
     int debug = TauEnv_get_perfetto_debug();
@@ -891,45 +932,16 @@ static void emit_user_event(uint64_t event_id, x_int64 raw_value,
                             int rank, int tid, uint64_t ts_ns) {
     ensure_thread_metadata(rank, tid);
 
-    PerfettoCounterInfo ci;
-    {
-        // Thread-safe counter map access
-        std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
-        auto it = g_perfetto.counter_map.find(event_id);
-        if (it == g_perfetto.counter_map.end()) {
-            std::string ev_name("UserEvent");
-            bool mono = is_monotonic_user_event(event_id);
-
-            for (auto uit = TheEventDB().begin(); uit != TheEventDB().end(); ++uit) {
-                if ((*uit)->GetId() == event_id) {
-                    ev_name = (*uit)->GetName();
-                    break;
-                }
-            }
-            ci.monotonic = mono;
-            ci.defined = true;
-            ci.name = ev_name;
-            // The point-to-point message-size user events are redundant
-            // with the Perfetto flow events emitted by emit_mpi_message,
-            // which already carry bytes, peer rank, and flow arrows.
-            // Suppress them to avoid overlapping instant markers.
-            ci.skip = (ev_name == "Message size sent to all nodes" ||
-                       ev_name == "Message size received from all nodes");
-            g_perfetto.counter_map[event_id] = ci;
-        } else {
-            ci = it->second;
-        }
-    }
-
-    if (ci.skip) return;
+    const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+    if (ci->skip) return;
 
     // Emit monotonic counters as global tracks, others as instant events
-    if (ci.monotonic) {
-        TRACE_COUNTER("tau_counter", perfetto::DynamicString{ci.name.c_str()}, ts_ns, (int64_t)raw_value);
+    if (ci->monotonic) {
+        TRACE_COUNTER("tau_counter", perfetto::DynamicString{ci->name.c_str()}, ts_ns, (int64_t)raw_value);
     } else {
         PerfettoThreadData* td = get_thread_data(tid);
         auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
-        TRACE_EVENT_INSTANT("tau", perfetto::DynamicString{ci.name.c_str()}, track, ts_ns,
+        TRACE_EVENT_INSTANT("tau", perfetto::DynamicString{ci->name.c_str()}, track, ts_ns,
                             "value", (int64_t)raw_value);
     }
 }
@@ -1148,6 +1160,7 @@ void TauTracePerfettoRMACollectiveEnd(int tag, int type, int start, int stride,
  * ------------------------------------------------------------------------- */
 void TauTracePerfettoFlushBuffer(int tid){
     TauInternalFunctionGuard guard;
+    std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
     if (g_perfetto.session && g_perfetto.initialized && !g_perfetto.finished) {
         g_perfetto.session->FlushBlocking();
     }
