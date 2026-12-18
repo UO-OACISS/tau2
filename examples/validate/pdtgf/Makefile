@@ -9,7 +9,9 @@ include $(TAU_TEST_MAKEFILE)
 OPTS = -optVerbose -optCompile=$(TAU_F90_SUFFIX) -optKeepFiles  -optNoRevert -optPdtGnuFortranParser
 #-optLinkReset="$(TAU_LIBS) $(TAU_CXXLIBS)" -optNoRevert -optPdtGnuFortranParser
 F90=$(TAU_COMPILER) $(OPTS) $(TAU_F90) 
-LIBS= $(shell $(TAU_BIN_DIR)/tau_cc.sh -tau:showsharedlibs) $(TAU_FORTRANLIBS)
+# Do not append $(TAU_FORTRANLIBS) when linking with $(TAU_F90); the Fortran
+# driver already supplies its own runtime/entry object (e.g., Intel for_main.o).
+LIBS= $(shell $(TAU_BIN_DIR)/tau_cc.sh -tau:showsharedlibs)
 INCLUDE=
 OBJS= simple.o
 
