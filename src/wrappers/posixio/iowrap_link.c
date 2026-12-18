@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <aio.h>
@@ -1782,6 +1783,351 @@ int __wrap_select(int nfds, fd_set *readfds, fd_set *writefds,
 
   return ret;
 }
+
+#if defined(__GLIBC__)
+/*
+ * Link-time (--wrap) counterparts for glibc _FORTIFY_SOURCE entry points so
+ * fortified binaries instrumented via link_options.tau keep glibc runtime
+ * checks while recording TAU timers, file-descriptor mappings, and counters.
+ */
+
+static void tau_iowrap_link_record_read_metrics(void *bw_event,
+                                                void *bytes_event,
+                                                size_t bytes,
+                                                const struct timeval *t1,
+                                                const struct timeval *t2) {
+  double elapsed_us = (double)(t2->tv_sec - t1->tv_sec) * 1.0e6 +
+                      (double)(t2->tv_usec - t1->tv_usec);
+  if ((elapsed_us > 1e-12) && (bytes > 0)) {
+    double bw = (double)bytes / elapsed_us;
+    TAU_CONTEXT_EVENT(bw_event, bw);
+    TAU_CONTEXT_EVENT(global_read_bandwidth, bw);
+  } else {
+    TAU_VERBOSE("TauWrapperRead: currentRead = %g\n", elapsed_us);
+  }
+  if (bytes > 0) {
+    TAU_CONTEXT_EVENT(bytes_event, bytes);
+    TAU_CONTEXT_EVENT(global_bytes_read, bytes);
+  }
+}
+
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
+
+/*********************************************************************
+ * __read_chk
+ ********************************************************************/
+ssize_t __real___read_chk(int fd, void *buf, size_t nbytes, size_t buflen);
+ssize_t __wrap___read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
+{
+  ssize_t ret;
+  int saved_errno;
+  struct timeval t1, t2;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___read_chk(fd, buf, nbytes, buflen);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  TAU_PROFILE_TIMER(t, "read()", " ", TAU_READ|TAU_IO);
+  TAU_GET_IOWRAP_EVENT(re, READ_BW, fd);
+  TAU_GET_IOWRAP_EVENT(bytesread, READ_BYTES, fd);
+  TAU_PROFILE_START(t);
+
+  gettimeofday(&t1, 0);
+  ret = __real___read_chk(fd, buf, nbytes, buflen);
+  saved_errno = errno;
+  gettimeofday(&t2, 0);
+
+  if (ret > 0) {
+    tau_iowrap_link_record_read_metrics(re, bytesread, (size_t)ret, &t1, &t2);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(read_fd, "READ fd");
+    TAU_REGISTER_EVENT(read_ret, "READ ret");
+    TAU_EVENT(read_fd, fd);
+    TAU_EVENT(read_ret, ret);
+  }
+
+  TAU_PROFILE_STOP(t);
+  TAU_VERBOSE("__read_chk fd %d nbytes %zu buf %p ret %zd\n", fd, nbytes, buf, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+/*********************************************************************
+ * __pread_chk
+ ********************************************************************/
+ssize_t __real___pread_chk(int fd, void *buf, size_t nbytes, __off_t offset, size_t bufsize);
+ssize_t __wrap___pread_chk(int fd, void *buf, size_t nbytes, __off_t offset, size_t bufsize)
+{
+  ssize_t ret;
+  int saved_errno;
+  struct timeval t1, t2;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___pread_chk(fd, buf, nbytes, offset, bufsize);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  TAU_PROFILE_TIMER(t, "pread()", " ", TAU_READ|TAU_IO);
+  TAU_GET_IOWRAP_EVENT(re, READ_BW, fd);
+  TAU_GET_IOWRAP_EVENT(bytesread, READ_BYTES, fd);
+  TAU_PROFILE_START(t);
+
+  gettimeofday(&t1, 0);
+  ret = __real___pread_chk(fd, buf, nbytes, offset, bufsize);
+  saved_errno = errno;
+  gettimeofday(&t2, 0);
+
+  if (ret > 0) {
+    tau_iowrap_link_record_read_metrics(re, bytesread, (size_t)ret, &t1, &t2);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(pread_fd, "PREAD fd");
+    TAU_REGISTER_EVENT(pread_ret, "PREAD ret");
+    TAU_REGISTER_EVENT(pread_offset, "PREAD offset");
+    TAU_EVENT(pread_fd, fd);
+    TAU_EVENT(pread_ret, ret);
+    TAU_EVENT(pread_offset, offset);
+  }
+
+  TAU_PROFILE_STOP(t);
+  TAU_VERBOSE("__pread_chk fd %d nbytes %zu buf %p ret %zd\n", fd, nbytes, buf, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+/*********************************************************************
+ * __pread64_chk
+ ********************************************************************/
+ssize_t __real___pread64_chk(int fd, void *buf, size_t nbytes, __off64_t offset, size_t bufsize);
+ssize_t __wrap___pread64_chk(int fd, void *buf, size_t nbytes, __off64_t offset, size_t bufsize)
+{
+  ssize_t ret;
+  int saved_errno;
+  struct timeval t1, t2;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___pread64_chk(fd, buf, nbytes, offset, bufsize);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  TAU_PROFILE_TIMER(t, "pread64()", " ", TAU_READ|TAU_IO);
+  TAU_GET_IOWRAP_EVENT(re, READ_BW, fd);
+  TAU_GET_IOWRAP_EVENT(bytesread, READ_BYTES, fd);
+  TAU_PROFILE_START(t);
+
+  gettimeofday(&t1, 0);
+  ret = __real___pread64_chk(fd, buf, nbytes, offset, bufsize);
+  saved_errno = errno;
+  gettimeofday(&t2, 0);
+
+  if (ret > 0) {
+    tau_iowrap_link_record_read_metrics(re, bytesread, (size_t)ret, &t1, &t2);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(read_fd, "PREAD64 fd");
+    TAU_REGISTER_EVENT(read_ret, "PREAD64 ret");
+    TAU_EVENT(read_fd, fd);
+    TAU_EVENT(read_ret, ret);
+  }
+
+  TAU_PROFILE_STOP(t);
+  TAU_VERBOSE("__pread64_chk fd %d nbytes %zu buf %p ret %zd\n", fd, nbytes, buf, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+#endif /* GLIBC >= 2.4 */
+
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
+
+/*********************************************************************
+ * __fread_chk
+ ********************************************************************/
+size_t __real___fread_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream);
+size_t __wrap___fread_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream)
+{
+  size_t ret;
+  size_t count;
+  int saved_errno;
+  int fd;
+  struct timeval t1, t2;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___fread_chk(ptr, ptrlen, size, nmemb, stream);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  fd = (stream != NULL) ? fileno(stream) : -1;
+  TAU_PROFILE_TIMER(t, "fread()", " ", TAU_READ|TAU_IO);
+  TAU_GET_IOWRAP_EVENT(re, READ_BW, fd);
+  TAU_GET_IOWRAP_EVENT(bytesread, READ_BYTES, fd);
+  TAU_PROFILE_START(t);
+
+  gettimeofday(&t1, 0);
+  ret = __real___fread_chk(ptr, ptrlen, size, nmemb, stream);
+  saved_errno = errno;
+  gettimeofday(&t2, 0);
+
+  count = ret * size;
+  if (count > 0) {
+    tau_iowrap_link_record_read_metrics(re, bytesread, count, &t1, &t2);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(fread_fd, "FREAD fd");
+    TAU_REGISTER_EVENT(fread_ret, "FREAD ret");
+    TAU_EVENT(fread_fd, fd);
+    TAU_EVENT(fread_ret, ret);
+  }
+
+  TAU_PROFILE_STOP(t);
+  TAU_VERBOSE("__fread_chk fd=%d size=%zu nmemb=%zu ret=%zu\n", fd, size, nmemb, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+/*********************************************************************
+ * __fread_unlocked_chk
+ ********************************************************************/
+size_t __real___fread_unlocked_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream);
+size_t __wrap___fread_unlocked_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream)
+{
+  size_t ret;
+  size_t count;
+  int saved_errno;
+  int fd;
+  struct timeval t1, t2;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___fread_unlocked_chk(ptr, ptrlen, size, nmemb, stream);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  fd = (stream != NULL) ? fileno(stream) : -1;
+  TAU_PROFILE_TIMER(t, "fread_unlocked()", " ", TAU_READ|TAU_IO);
+  TAU_GET_IOWRAP_EVENT(re, READ_BW, fd);
+  TAU_GET_IOWRAP_EVENT(bytesread, READ_BYTES, fd);
+  TAU_PROFILE_START(t);
+
+  gettimeofday(&t1, 0);
+  ret = __real___fread_unlocked_chk(ptr, ptrlen, size, nmemb, stream);
+  saved_errno = errno;
+  gettimeofday(&t2, 0);
+
+  count = ret * size;
+  if (count > 0) {
+    tau_iowrap_link_record_read_metrics(re, bytesread, count, &t1, &t2);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(fread_fd, "FREAD fd");
+    TAU_REGISTER_EVENT(fread_ret, "FREAD ret");
+    TAU_EVENT(fread_fd, fd);
+    TAU_EVENT(fread_ret, ret);
+  }
+
+  TAU_PROFILE_STOP(t);
+  TAU_VERBOSE("__fread_unlocked_chk fd=%d size=%zu nmemb=%zu ret=%zu\n", fd, size, nmemb, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+/*********************************************************************
+ * __open_2
+ ********************************************************************/
+int __real___open_2(const char *pathname, int flags);
+int __wrap___open_2(const char *pathname, int flags)
+{
+  int ret;
+  int saved_errno;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___open_2(pathname, flags);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  TAU_IOWRAPPER_METADATA_SETUP
+
+  TAU_PROFILE_TIMER(t, "open()", " ", TAU_IO);
+  TAU_PROFILE_START(t);
+
+  ret = __real___open_2(pathname, flags);
+  saved_errno = errno;
+
+  if (ret != -1 && pathname != NULL) {
+    Tau_iowrap_registerEvents(ret, pathname);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(open_fd, "OPEN flags");
+    TAU_REGISTER_EVENT(open_ret, "OPEN ret");
+    TAU_EVENT(open_fd, flags);
+    TAU_EVENT(open_ret, ret);
+  }
+  TAU_PROFILE_STOP(t);
+  TAU_IOWRAPPER_WRITE_FILE_METADATA(flags, pathname)
+
+  TAU_VERBOSE("__open_2 call with pathname %s and flags %d: ret %d\n",
+              pathname ? pathname : "(null)", flags, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+/*********************************************************************
+ * __open64_2
+ ********************************************************************/
+int __real___open64_2(const char *pathname, int flags);
+int __wrap___open64_2(const char *pathname, int flags)
+{
+  int ret;
+  int saved_errno;
+
+  if (Tau_iowrap_checkPassThrough()) {
+    return __real___open64_2(pathname, flags);
+  }
+  Tau_global_incr_insideTAU();
+  Tau_iowrap_checkInit();
+  TAU_IOWRAPPER_METADATA_SETUP
+
+  TAU_PROFILE_TIMER(t, "open()", " ", TAU_IO);
+  TAU_PROFILE_START(t);
+
+  ret = __real___open64_2(pathname, flags);
+  saved_errno = errno;
+
+  if (ret != -1 && pathname != NULL) {
+    Tau_iowrap_registerEvents(ret, pathname);
+  }
+
+  if (TauEnv_get_track_io_params()) {
+    TAU_REGISTER_EVENT(open64_fd, "OPEN flags");
+    TAU_REGISTER_EVENT(open64_ret, "OPEN ret");
+    TAU_EVENT(open64_fd, flags);
+    TAU_EVENT(open64_ret, ret);
+  }
+  TAU_PROFILE_STOP(t);
+  TAU_IOWRAPPER_WRITE_FILE_METADATA(flags, pathname)
+
+  TAU_VERBOSE("__open64_2 call with pathname %s and flags %d: ret %d\n",
+              pathname ? pathname : "(null)", flags, ret);
+  Tau_global_decr_insideTAU();
+  errno = saved_errno;
+  return ret;
+}
+
+#endif /* GLIBC >= 2.7 */
+#endif /* __GLIBC__ */
 
 /*********************************************************************
  * EOF
