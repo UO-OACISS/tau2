@@ -3447,7 +3447,7 @@ for arg in "$@"; do
            mdisc_dir=`echo $arg | sed -e 's/-level_metrics=//' -e 's/ /#/g'`
            if [  -r ${mdisc_dir}/include/metrics_discovery_api.h ]; then
               fixmakeargs="$fixmakeargs mdisc_dir=$mdisc_dir LEVEL_ZERO_METRICS"
-              tauoptions="${tauoptions}-L0Metrics"
+              tauoptions="${tauoptions}-l0metrics"
            else
              echo "TAU: metrics_discovery_api.h not found. Install metrics discovery or disable flag."
              exit 1

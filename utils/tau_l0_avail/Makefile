@@ -14,10 +14,10 @@ all: $(TAU_L0_AVAIL)
 install: $(INSTALLTAU_L0_AVAIL)
 
 $(TAU_L0_AVAIL): tau_l0_avail.o $(TAU_PREFIX_INSTALL_DIR)/$(CONFIG_ARCH)/lib/libTAUsh$(TAU_CONFIG).so
-		$(CXX) -o $@ $< $(TAU_LEVEL_ZERO_LINKER_OPTS) $(CXXFLAGS) -I$(TAUROOT)/include
+		$(CXX) -o $@ $< $(TAU_LEVEL_ZERO_LINKER_OPTS) $(CXXFLAGS) -I$(TAUROOT)/include -I$(TAU_MDISC_DIR)/include
 
 tau_l0_avail.o: tau_l0_avail.cpp
-		$(CXX) $(CFLAGS)-c $< -I$(TAUROOT)/include $(CXXFLAGS)
+		$(CXX) $(CFLAGS)-c $< -I$(TAUROOT)/include -I$(TAU_MDISC_DIR)/include $(CXXFLAGS)
 
 $(INSTALLTAU_L0_AVAIL): $(TAU_L0_AVAIL)
 		@echo Installing $? in $(INSTALLDEST)
