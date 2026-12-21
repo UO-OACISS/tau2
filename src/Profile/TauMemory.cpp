@@ -109,11 +109,13 @@ wrapper_suppress_pop_handle_t wrapper_suppress_pop_handle = NULL;
  * library registered its handles (e.g., before dl_auditor released dynamic
  * wrapper initialization) so registration can arm the main thread immediately. */
 static std::atomic<bool> wrapper_enable_pending{false};
+extern "C" {
 /* One-way latch: set to 1 the first time Tau_memory_wrapper_register() is called.
  * Avoids slower function call. */
-extern "C" int tau_memory_wrapper_active = 0;
+int tau_memory_wrapper_active = 0;
 /* One-way latch: set to 1 the first time TAU_MEMDBG creates a guarded mmap allocation. */
-extern "C" int tau_memory_has_guarded_allocs = 0;
+int tau_memory_has_guarded_allocs = 0;
+}
 
 extern "C" int Tau_trigger_memory_rss_hwm(bool use_context, const char * prefix = nullptr);
 
