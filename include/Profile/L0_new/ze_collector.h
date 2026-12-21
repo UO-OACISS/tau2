@@ -4813,14 +4813,16 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         return;
       }
 
-      /*
+      /*std::cout <<"!! Printing kernels: " << std::endl;
       for (const char* name : kernel_names) {
           if (name)
-              std::cout << name << std::endl;
+              std::cout << "!! "  << name << std::endl;
           else
-              std::cout << "null" << std::endl;
+              std::cout << "!! null" << std::endl;
       }
+      std::cout << "!! end" << std::endl;
       */
+      
 
       //Intel_Symbol_Table_Void_Program cannot be found, happens with OpenMP, ignore
       if(desc.name_.rfind("Intel_Symbol_Table", 0) != 0)
@@ -4907,6 +4909,22 @@ typedef struct _zex_kernel_register_file_size_exp_t {
           uint64_t last_instruction_address = instruction_list.back().offset;
           const std::vector<SourceMapping>& line_info = line_info_list;
 
+	  //Ned to obtain the ip_mask for the addresses
+	  // check ip version that will provide the correct ip_mask
+	  ze_device_ip_version_ext_t ip_version{ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, nullptr};
+	  ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, &ip_version};
+	  ze_result_t status = ZE_FUNC(zeDeviceGetProperties)(device, &props);
+
+	  uint64_t ip_mask = UINT32_MAX;
+	  if (status == ZE_RESULT_SUCCESS) {
+	     if (ip_version.ipVersion >= 0x8c2c000) {
+		    ip_mask = UINT64_MAX;
+	     } else if (ip_version.ipVersion >= 0x8c28000) {
+		    ip_mask = (uint64_t(1) << 48) - 1;
+	     } else {
+		    ip_mask = UINT32_MAX;
+             }
+          }
 
           //std::cerr << "++++ Kernel: " << desc.name_ << " ++++" << std::endl;
           for (auto& source_info : source_info_list) 
@@ -4953,9 +4971,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
                                 << " File id " << line_info[l].file_id
                                 << " F_path " << tau_map_l0_source_info[line_info[l].file_id];
                       std::cout << std::endl;*/
-                      //Need to remove the first 0x8 to work, unitrace adds it to the IP, but we will remove it from the
-                      // address to have it similar to the address provided by the counters used for stall sampling
-                      tau_map_l0_inst_info[(instruction.offset - 0x800000000000)] = {instruction.text, line.number, instruction.offset, line_info[l].file_id};
+                      tau_map_l0_inst_info[(instruction.offset & ip_mask)] = {instruction.text, line.number, instruction.offset, line_info[l].file_id};
 
                     }
                   }

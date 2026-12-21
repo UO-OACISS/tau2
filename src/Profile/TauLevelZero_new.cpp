@@ -835,6 +835,11 @@ std::string GetStallKernelName(uint64_t addr)
         inst_line = it2->second.line_number;
         inst_text = it2->second.text;
     }
+    else
+    {
+	kernel_command_properties_mutex_.unlock();
+	return "[L0] GPU: Unknown";
+    }
     /*
     for (const auto& [key, value] : tau_map_l0_source_info) {
         std::cout << "!! file_id: " << key

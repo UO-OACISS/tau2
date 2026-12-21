@@ -84,6 +84,13 @@ class GenBinaryDecoder {
         return IGA_XE_HPG;
       case 0x0c08:  // GFXCORE_FAMILY::IGFX_XE_HPC_CORE:
         return IGA_XE_HPC;
+      case 0x0c09:
+	return IGA_XE2;
+      case 0x1e00:
+        return IGA_XE3;
+      case 0x2300:
+        return IGA_XE3P_XPC;
+
       default:
         return IGA_GEN_INVALID;
     }
