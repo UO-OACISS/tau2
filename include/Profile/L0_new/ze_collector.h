@@ -4871,6 +4871,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
           if (res != PTI_SUCCESS) {
             TAU_L0_SRCMAP_MSG("No source line mapping in module debug info for kernel ID "
                               << kernel_idx << ": " << desc.name_);
+            printf("[TAU] Failed to decode kernel binary. Did you enable debug compiler options? ");
+            printf("Try with -g -gline-tables-only\n");
             continue;
           }
 
