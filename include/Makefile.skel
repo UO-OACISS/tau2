@@ -1181,6 +1181,9 @@ TAU_LINKER_OPT4 = $(LEXTRA1)
 #EPILOGMPI#TAU_MPI_WRAPPER_LIB= #ENDIF#
 #EPILOGOMPI#TAU_MPI_WRAPPER_LIB= #ENDIF#
 
+# Reset so including a non-Python stub after a Python-enabled Makefile cannot
+# inherit stale -L/-l/-rpath flags when PYTHON_LIBDIR/PYTHON_LIB_SO are empty.
+TAU_PYTHON_LINKER_OPTS=
 #PYTHON#TAU_PYTHON_LINKER_OPTS= -L$(PYTHON_LIBDIR) -l$(PYTHON_LIB_SO) -Wl,-rpath,$(PYTHON_LIBDIR)#ENDIF#
 
 
