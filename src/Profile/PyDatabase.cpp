@@ -108,7 +108,7 @@ char pytau_dbMergeDump__name__[] = "dbMergeDump";
 char pytau_dbMergeDump__doc__[] = "dump the Tau Profiler statistics using MPI to merge";
 PyObject * pytau_dbMergeDump(PyObject *self, PyObject *args)
 { 
-    char *prefix = "dump";
+    const char *prefix = "dump";
     int len = 4;
 
     
@@ -134,7 +134,7 @@ char pytau_dbDump__name__[] = "dbDump";
 char pytau_dbDump__doc__[] = "dump the Tau Profiler statistics";
 PyObject * pytau_dbDump(PyObject *self, PyObject *args)
 { 
-    char *prefix = "dump";
+    const char *prefix = "dump";
     int len;
 
     // Check to see if a prefix is specified
@@ -180,7 +180,7 @@ char pytau_exit__name__[] = "exit";
 char pytau_exit__doc__[] = "close the callstack and flush the Tau statistics";
 PyObject * pytau_exit(PyObject *self, PyObject *args)
 {
-    char *message = "pythonexit";
+    const char *message = "pythonexit";
     int len = 10;
 
     // Check to see if a prefix is specified

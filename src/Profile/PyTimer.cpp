@@ -144,12 +144,15 @@ static PyObject * createTimer(PyObject * self, PyObject * args, PyObject * kwarg
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  static char * argnames[] = { "name", "type", "group", NULL };
+  static char arg_name[] = "name";
+  static char arg_type[] = "type";
+  static char arg_group[] = "group";
+  static char * argnames[] = { arg_name, arg_type, arg_group, NULL };
 
   int tauid = 0;
-  char * name = "None";
-  char * type = "";
-  char * group = "TAU_PYTHON";
+  const char * name = "None";
+  const char * type = "";
+  const char * group = "TAU_PYTHON";
 
   // Get Python arguments 
   if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|sss", argnames, &name, &type, &group)) {
@@ -187,7 +190,7 @@ static PyObject * createTimer(PyObject * self, PyObject * args, PyObject * kwarg
 static PyObject * createUserEvent(PyObject * self, PyObject * args) {
   TauInternalFunctionGuard protects_this_function;
 
-  char * name = "None";
+  const char * name = "None";
   int tauid = 0;
   if (!PyArg_ParseTuple(args, "s", &name)) {
     printf("createUserEvent: Couldn't Parse the tuple!\n");

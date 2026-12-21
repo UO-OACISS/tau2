@@ -18,7 +18,7 @@
     #else
         #warning "Found _OPENMP version less than 5.0"
         #if defined (__GNUC__) && defined (__GNUC_MINOR__)
-            #warning "Building OMPT support for GCC with LLVM library at runtime
+            #warning "Building OMPT support for GCC with LLVM library at runtime"
 	    #define USING_COMP_LLVM
         #else
             #if defined (TAU_USE_OMPT_5_0)

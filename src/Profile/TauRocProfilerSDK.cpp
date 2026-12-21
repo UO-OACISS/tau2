@@ -1319,6 +1319,7 @@ int tool_init(rocprofiler_client_finalize_t fini_func, void* tool_data)
   }
 
   static bool once = run_once();
+  (void)once;
 
   c_client_name_info = get_callback_tracing_names();
 
@@ -1426,7 +1427,7 @@ rocprofiler_configure_(uint32_t                 version,
   }
   rocsdk_version_check(version, runtime_version);
   
-  char* client_tool_data = "";
+  static char client_tool_data[] = "";
   // create configure data
   static auto cfg =
       rocprofiler_tool_configure_result_t{sizeof(rocprofiler_tool_configure_result_t),

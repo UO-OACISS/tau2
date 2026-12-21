@@ -783,7 +783,7 @@ void Tau_cupti_onunload() {
     }
 }
 
-extern "C" void Tau_metadata_task(char *name, const char* value, int tid);
+extern "C" void Tau_metadata_task(const char *name, const char* value, int tid);
 
 
 /* TAU will create a unique virutal thread ID for each unique combination of:
