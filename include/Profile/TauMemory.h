@@ -398,6 +398,8 @@ extern "C" {
 
 typedef void (*wrapper_enable_handle_t)(void);
 typedef void (*wrapper_disable_handle_t)(void);
+typedef void (*wrapper_suppress_push_handle_t)(void);
+typedef void (*wrapper_suppress_pop_handle_t)(void);
 
 void Tau_memory_initialize(void);
 int Tau_memory_is_tau_allocation(void * ptr);
@@ -406,9 +408,19 @@ int Tau_memory_free_if_guarded(void * ptr);
 int Tau_memory_realloc_if_guarded(void * ptr, size_t size, void ** out_ptr);
 int Tau_memory_usable_size_if_guarded(void * ptr, size_t * out_size);
 
+/* Memory-wrapper control has two orthogonal layers:
+ *  - Lifecycle (enable/disable): arms the calling thread once TAU initializes
+ *    or registers it, and permanently disarms it on shutdown/exit.
+ *  - Nested suppression (push_suppress/pop_suppress): paired, async-signal-safe
+ *    counter used by insideTAU guards, wrappers, and signal handlers so nested
+ *    scopes or async signals can never clobber an outer suppression or
+ *    re-enable a disarmed/unarmed thread. */
 void Tau_memory_wrapper_register(wrapper_enable_handle_t, wrapper_disable_handle_t);
+void Tau_memory_wrapper_register_suppression(wrapper_suppress_push_handle_t, wrapper_suppress_pop_handle_t);
 void Tau_memory_wrapper_enable(void);
 void Tau_memory_wrapper_disable(void);
+void Tau_memory_wrapper_push_suppress(void);
+void Tau_memory_wrapper_pop_suppress(void);
 int Tau_memory_wrapper_is_registered(void);
 
 size_t Tau_page_size(void);

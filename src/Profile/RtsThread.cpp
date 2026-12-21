@@ -46,6 +46,8 @@ pid_t tid = syscall(SYS_gettid);
 #include <Profile/OpenMPLayer.h>
 #include <Profile/TauTrace.h>
 #include <Profile/TauSampling.h>
+#include <Profile/TauInit.h>
+#include <Profile/TauMemory.h>
 
 #ifdef TAUKTAU
 #include <Profile/KtauProfiler.h>
@@ -387,6 +389,13 @@ int RtsLayer::RegisterThread()
   }
 #endif /* _AIX */
 #endif
+
+  /* Arm the memory wrapper on newly registered worker threads once TAU
+   * initialization has completed (thread 0 is armed at the end of
+   * Tau_init_initializeTAU()). */
+  if (tau_memory_wrapper_active && Tau_init_check_initialized() && !Tau_get_inside_initialize()) {
+    Tau_memory_wrapper_enable();
+  }
 
   return numThreads;
 }

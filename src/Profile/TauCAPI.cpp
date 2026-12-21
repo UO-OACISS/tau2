@@ -326,10 +326,16 @@ extern "C" int Tau_global_get_insideTAU() {
 
 extern "C" int Tau_global_incr_insideTAU()
 {
+  /* Push memory-wrapper suppression before touching dynamic TLS so glibc's
+   * __tls_get_addr() / _dl_update_slotinfo() cannot re-enter wrapped
+   * malloc/free. Because suppression is a per-thread nesting counter, any
+   * interrupting signal handler that also enters insideTAU leaves this frame's
+   * suppression intact on return. */
+  if (tau_memory_wrapper_active) Tau_memory_wrapper_push_suppress();
+  std::atomic_signal_fence(std::memory_order_seq_cst);
 #if !defined(TAU_USE_TLS) && !defined(TAU_USE_DTLS)
   Tau_stack_checkInit();
 #endif
-  if (tau_memory_wrapper_active) Tau_memory_wrapper_disable();
 #if defined (TAU_USE_TLS) || (TAU_USE_DTLS)
   //printf("enter TAU: %d -> %d\n", _Tau_global_insideTAU, _Tau_global_insideTAU+1); fflush(stdout);
   return ++_Tau_global_insideTAU;
@@ -365,9 +371,8 @@ extern "C" int Tau_global_decr_insideTAU()
   retval = *insideTAU;
 #endif
   TAU_ASSERT(retval >= 0, "Thread has decremented the insideTAU counter past 0");
-  if (retval == 0 && tau_memory_wrapper_active && !lightsOut.load(std::memory_order_relaxed)) {
-    Tau_memory_wrapper_enable();
-  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (tau_memory_wrapper_active) Tau_memory_wrapper_pop_suppress();
   return retval;
 }
 
