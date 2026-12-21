@@ -17,4 +17,5 @@ so paraprof can show the messages sent between ranks (Windows >
 Communication Matrix).
 
 f90_mpif uses include "mpif.h", which works with any Fortran compiler. For
-f90_mpi_module, which uses the mpi module, see f90_mpi_module/README.
+f90_mpi_module, which uses the mpi module, see f90_mpi_module/README. It
+needs SALT-FM 0.7.0 or later.

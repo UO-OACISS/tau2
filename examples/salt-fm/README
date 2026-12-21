@@ -14,6 +14,16 @@ install_salt.sh runs "spack install saltfm". If Spack already has an LLVM
 with Clang and Flang (see "spack compiler find" and "spack external find
 llvm"), SALT-FM uses it and Spack does not build LLVM.
 
+Spack installs the newest SALT-FM release in its package repository, with
+Fortran support. If an example needs a newer SALT-FM, update the repository
+and name the version (otherwise Spack will reuse the installed saltfm
+version):
+$ spack repo update
+$ spack install saltfm@<version>
+If Spack does not have that version, use saltfm@main for the main branch,
+or build SALT-FM as its README shows:
+https://github.com/ParaToolsInc/SALT-FM
+
 Each example is a matrix multiply program with a Makefile and a run.sh script
 that builds the program, runs it, and calls pprof. run.sh sets TAU_CALLPATH=1
 and TAU_CALLPATH_DEPTH=100, so paraprof can show a call graph (Windows >
@@ -38,7 +48,7 @@ openmp          - C, C++, and Fortran with OpenMP. TAU must be configured with
 mpi             - C, C++, and Fortran with MPI. TAU must be configured with
                   the -mpi option. There are two Fortran examples:
                   f90_mpif uses include "mpif.h", and f90_mpi_module uses the
-                  mpi module.
+                  mpi module (SALT-FM 0.7.0 or later).
 
 direct          - Runs saltfm by hand and compiles its output with the flags
                   from the TAU Makefile, without the TAU compiler scripts.
