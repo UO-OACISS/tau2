@@ -9904,6 +9904,10 @@ if [ "x$mpiinc" != "x" -o "x$mpilib" != "x" -o $mpi = yes ] ; then
                         else
                             mpiflibargs="-L$mpilib $wrapperlib"
                         fi
+                    elif [ -f $mpilib/libmpifort.a -o -f $mpilib/libmpifort.so -o -f $mpilib/libmpifort.dylib ] ; then
+                        # MPICH 3+ / Cray MPICH libfmpich aliases libmpifort and calls PMPI_*
+                        # directly; wrapperlib must precede it so static links interpose Fortran MPI.
+                        mpiflibargs="$wrapperlib -L$mpilib -lfmpich"
                     else
                         #mpich1, must use -lfmpich
                         mpiflibargs="-L$mpilib -lfmpich $wrapperlib"
