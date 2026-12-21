@@ -4968,7 +4968,17 @@ case $machine in
         elif [ "x$PE_ENV" = xNVIDIA ] ; then
             tauoptions="${tauoptions}-nvidia"
             cray_nvhpc=yes
+            pgi=yes
             default_fortran=nvfortran
+            nvc_path=`which nvc 2>/dev/null`
+            if [ "x$nvc_path" != "x" ] ; then
+                extradir=`echo "$nvc_path" | sed 's|/bin/nvc$||'`
+            else
+                nvf_path=`which nvfortran 2>/dev/null`
+                if [ "x$nvf_path" != "x" ] ; then
+                    extradir=`echo "$nvf_path" | sed 's|/bin/nvfortran$||'`
+                fi
+            fi
             fixmakeargs="$fixmakeargs NV_FORTRAN COMPINST_PGI PGI"
         elif [ "x$PE_ENV" = xAOCC ] ; then
             tauoptions="${tauoptions}-aocc"
@@ -6813,12 +6823,27 @@ case ${fortran_compiler##*/} in
         ;;
 
     cray|ftn)
-        echo "Default Fortran compiler will be Cray f90"
-        if [ $machine = crayx1 -o $machine = craysv1 ]
-        then
-            fixmakeargs="$fixmakeargs CRAY_X1_FORTRAN"
+        if [ $machine = craycnl -a "x$PE_ENV" = xNVIDIA ] ; then
+            echo "Default Fortran compiler will be NVIDIA nvfortran (via Cray ftn)"
+            pgi=yes
+            nvc_path=`which nvc 2>/dev/null`
+            if [ "x$nvc_path" != "x" ] ; then
+                extradir=`echo "$nvc_path" | sed 's|/bin/nvc$||'`
+            else
+                nvf_path=`which nvfortran 2>/dev/null`
+                if [ "x$nvf_path" != "x" ] ; then
+                    extradir=`echo "$nvf_path" | sed 's|/bin/nvfortran$||'`
+                fi
+            fi
+            fixmakeargs="$fixmakeargs PGI_FORTRAN NV_FORTRAN"
         else
-            fixmakeargs="$fixmakeargs CRAY_FORTRAN"
+            echo "Default Fortran compiler will be Cray f90"
+            if [ $machine = crayx1 -o $machine = craysv1 ]
+            then
+                fixmakeargs="$fixmakeargs CRAY_X1_FORTRAN"
+            else
+                fixmakeargs="$fixmakeargs CRAY_FORTRAN"
+            fi
         fi
         ;;
 
@@ -6832,7 +6857,15 @@ case ${fortran_compiler##*/} in
     nvfortran)
         echo "Default Fortran compiler will be NVIDIA nvfortran"
         pgi=yes
-        extradir=`which nvc | sed s/nvc/../`
+        nvc_path=`which nvc 2>/dev/null`
+        if [ "x$nvc_path" != "x" ] ; then
+            extradir=`echo "$nvc_path" | sed 's|/bin/nvc$||'`
+        else
+            nvf_path=`which nvfortran 2>/dev/null`
+            if [ "x$nvf_path" != "x" ] ; then
+                extradir=`echo "$nvf_path" | sed 's|/bin/nvfortran$||'`
+            fi
+        fi
         fixmakeargs="$fixmakeargs PGI_FORTRAN NV_FORTRAN"
         ;;
 
