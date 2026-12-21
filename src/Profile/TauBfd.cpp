@@ -11,9 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 #include <vector>
 #include <set>
 #include <mutex>
+#include <utility>
 
 #include <TAU.h>
 #include <Profile/TauBfd.h>
@@ -95,11 +97,17 @@
 
 using namespace std;
 
-// Protects ThebfdUnits() from concurrent modification (push_back in
-// Tau_bfd_registerUnit) while it is being read by Tau_bfd_resolveBfdInfo and
-// helpers.  Both functions must hold this mutex, so they are fully serialised
-// with respect to each other and the vector is never reallocated under a reader.
+// Lock ordering invariant:
+//   dynamic loader lock < memory/IO wrappers < LockDB / LockEnv < tau_bfd_unit_mutex
+//
+// tau_bfd_unit_mutex is a leaf mutex protecting ThebfdUnits(), default-unit
+// initialization, per-unit address maps/modules, and non-thread-safe libbfd
+// calls. Code holding this mutex must NOT acquire LockDB/LockEnv, invoke
+// dynamic-loader APIs (such as dl_iterate_phdr on Linux), invoke external
+// callbacks, or re-enter TAU's memory/IO wrappers (public entry points guard
+// with TauInternalFunctionGuard before locking).
 static std::mutex tau_bfd_unit_mutex;
+static std::atomic<tau_bfd_handle_t> defaultBfdHandle(TAU_BFD_NULL_HANDLE);
 
 static char const * Tau_bfd_internal_getExecutablePath();
 
@@ -284,11 +292,17 @@ struct TauBfdUnit
 
   void ClearMaps() {
     for (size_t i = 0; i < addressMaps.size(); ++i) {
-	  if (addressMaps[i]) {
-      delete addressMaps[i];
-	  }
+      if (addressMaps[i]) {
+        delete addressMaps[i];
+      }
     }
     addressMaps.clear();
+    for (size_t i = 0; i < retiredAddressMaps.size(); ++i) {
+      if (retiredAddressMaps[i]) {
+        delete retiredAddressMaps[i];
+      }
+    }
+    retiredAddressMaps.clear();
   }
 
   void ClearModules() {
@@ -296,6 +310,10 @@ struct TauBfdUnit
       delete modules[i];
     }
     modules.clear();
+    for (size_t i = 0; i < retiredModules.size(); ++i) {
+      delete retiredModules[i];
+    }
+    retiredModules.clear();
   }
 
   int objopen_counter;
@@ -309,6 +327,10 @@ struct TauBfdUnit
 
   vector<TauBfdAddrMap*> addressMaps;
   vector<TauBfdModule*> modules;
+  // Replaced maps/modules are retained until teardown so TauBfdInfo and
+  // TauBfdAddrMap pointers returned to callers remain valid across refreshes.
+  vector<TauBfdAddrMap*> retiredAddressMaps;
+  vector<TauBfdModule*> retiredModules;
 };
 
 struct LocateAddressData
@@ -323,15 +345,18 @@ struct LocateAddressData
 };
 
 // Internal function prototypes
+static bool Tau_bfd_checkHandleLocked(tau_bfd_handle_t handle);
+static tau_bfd_handle_t Tau_bfd_registerUnitLocked();
+static void Tau_bfd_updateAddressMapsLocked(TauBfdUnit *unit);
 static bool Tau_bfd_internal_loadSymTab(TauBfdUnit *unit, int moduleIndex);
 static bool Tau_bfd_internal_loadExecSymTab(TauBfdUnit *unit);
 static int Tau_bfd_internal_getModuleIndex(TauBfdUnit *unit, unsigned long probe_addr);
 static TauBfdModule * Tau_bfd_internal_getModuleFromIdx(TauBfdUnit *unit, int moduleIndex);
 static void Tau_bfd_internal_locateAddress(bfd *bfdptr, asection *section, void *data ATTRIBUTE_UNUSED);
-static void Tau_bfd_internal_updateProcSelfMaps(TauBfdUnit *unit);
+static void Tau_bfd_internal_updateProcSelfMaps(vector<TauBfdAddrMap*> & maps);
 
 #if (defined(TAU_BGP) || defined(TAU_BGQ))
-static void Tau_bfd_internal_updateBGPMaps(TauBfdUnit *unit);
+static void Tau_bfd_internal_updateBGPMaps(vector<TauBfdAddrMap*> & maps);
 #endif /* TAU_BGP || TAU_BGQ */
 
 //////////////////////////////////////////////////////////////////////
@@ -359,72 +384,58 @@ static bfd_unit_vector_t & ThebfdUnits(void)
 extern "C" void Tau_profile_exit_all_threads(void);
 
 void Tau_delete_bfd_units() {
-  // make sure all users of BFD are done with it!
+  // Finalize all threads before acquiring tau_bfd_unit_mutex; thread exit
+  // may acquire LockDB and resolve symbols.
   Tau_profile_exit_all_threads();
+
+  TauInternalFunctionGuard protects_this_function;
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
   static bool deleted = false;
   if (!deleted) {
     deleted = true;
-    bfd_unit_vector_t units = ThebfdUnits();
+    defaultBfdHandle.store(TAU_BFD_NULL_HANDLE, std::memory_order_release);
+    bfd_unit_vector_t & units = ThebfdUnits();
     for (std::vector<TauBfdUnit*>::iterator it = units.begin();
          it != units.end(); ++it) {
       TauBfdUnit * unit = *it;
-      unit->ClearMaps();
-      unit->ClearModules();
-	  delete unit->executableModule;
-      delete unit;
+      if (unit) {
+        unit->ClearMaps();
+        unit->ClearModules();
+        delete unit->executableModule;
+        delete unit;
+      }
     }
     units.clear();
   }
 }
 
 typedef int * (*objopen_counter_t)(void);
-objopen_counter_t objopen_counter = NULL;
-
-#if defined(__linux__) && !defined(TAU_BGP) && !defined(TAU_BGQ)
-// Hash to check whether phdrs have changed (for example, if
-// a new library has been loaded since we last checked).
-static int Tau_bfd_internal_phdr_hash_cb(struct dl_phdr_info * info, size_t, void * data)
-{
-  unsigned int * h = (unsigned int *)data;
-  *h = *h * 31u + (unsigned int)(info->dlpi_addr >> 12) + 1u;
-  return 0;
-}
-#endif
+static std::atomic<objopen_counter_t> objopen_counter(NULL);
 
 int get_objopen_counter(void)
 {
-  if (objopen_counter) {
-    return *(objopen_counter());
+  objopen_counter_t counter_fn = objopen_counter.load(std::memory_order_acquire);
+  if (counter_fn) {
+    return *(counter_fn());
   }
-#if defined(__linux__) && !defined(TAU_BGP) && !defined(TAU_BGQ)
-  unsigned int h = 0;
-  dl_iterate_phdr(Tau_bfd_internal_phdr_hash_cb, &h);
-  return (int)(h & 0x7fffffff);
-#else
   return 0;
-#endif
 }
 
 void set_objopen_counter(int value)
 {
-  if (objopen_counter) {
-    *(objopen_counter()) = value;
+  objopen_counter_t counter_fn = objopen_counter.load(std::memory_order_acquire);
+  if (counter_fn) {
+    *(counter_fn()) = value;
   }
 }
 
 extern "C"
 void Tau_bfd_register_objopen_counter(objopen_counter_t handle)
 {
-  objopen_counter = handle;
+  objopen_counter.store(handle, std::memory_order_release);
 }
 
 #if defined(__linux__) && !defined(TAU_BGP) && !defined(TAU_BGQ)
-static int Tau_bfd_internal_exec_bias_cb(struct dl_phdr_info * info, size_t, void * data)
-{
-  *(unsigned long *)data = (unsigned long)info->dlpi_addr;
-  return 1;  // stop after the first entry (executable)
-}
-
 static bool Tau_bfd_internal_exec_bias_from_auxv(unsigned long & bias)
 {
   const ElfW(Phdr) * phdr = (const ElfW(Phdr) *)getauxval(AT_PHDR);
@@ -443,6 +454,8 @@ static bool Tau_bfd_internal_exec_bias_from_auxv(unsigned long & bias)
 #endif
 
 // Returns the executable's load bias, computing it on the first call.
+// Uses the auxiliary vector rather than dl_iterate_phdr so callers holding
+// LockDB/tau_bfd_unit_mutex never acquire glibc's dynamic loader lock.
 static unsigned long Tau_bfd_internal_getExecutableLoadBias(TauBfdUnit * unit)
 {
   if (unit->executableLoadBiasKnown) {
@@ -450,12 +463,9 @@ static unsigned long Tau_bfd_internal_getExecutableLoadBias(TauBfdUnit * unit)
   }
   unsigned long bias = 0;
 #if defined(__linux__) && !defined(TAU_BGP) && !defined(TAU_BGQ)
-  if (dl_iterate_phdr(Tau_bfd_internal_exec_bias_cb, &bias) == 0) {
-    // fall back to the aux vector.
-    if (!Tau_bfd_internal_exec_bias_from_auxv(bias)) {
-      bias = 0;
-      TAU_VERBOSE("TAU_BFD: could not determine executable load bias; assuming 0\n");
-    }
+  if (!Tau_bfd_internal_exec_bias_from_auxv(bias)) {
+    bias = 0;
+    TAU_VERBOSE("TAU_BFD: could not determine executable load bias; assuming 0\n");
   }
   TAU_VERBOSE("TAU_BFD: executable load bias is 0x%lx\n", bias);
 #endif
@@ -471,70 +481,81 @@ static unsigned long Tau_bfd_internal_getExecutableLoadBias(TauBfdUnit * unit)
 
 void Tau_bfd_initializeBfd()
 {
-  static bool bfdInitialized = false;
-  if (!bfdInitialized) {
+  static std::once_flag bfdInitOnce;
+  std::call_once(bfdInitOnce, []() {
     bfd_init();
-    bfdInitialized = true;
-  }
+  });
 }
 
-tau_bfd_handle_t Tau_bfd_registerUnit()
+static tau_bfd_handle_t Tau_bfd_registerUnitLocked()
 {
-  // Serialise with Tau_bfd_resolveBfdInfo: push_back may reallocate the vector
-  // buffer, which races with concurrent reads of ThebfdUnits()[handle] there.
-  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
   tau_bfd_handle_t ret = ThebfdUnits().size();
-  ThebfdUnits().push_back(new TauBfdUnit);
+  TauBfdUnit * unit = new TauBfdUnit;
+  ThebfdUnits().push_back(unit);
 
   TAU_VERBOSE("Tau_bfd_registerUnit: Unit %d registered and initialized\n", ret);
 
   // Initialize the first address maps for the unit.
-  Tau_bfd_updateAddressMaps(ret);
+  Tau_bfd_updateAddressMapsLocked(unit);
 
   return ret;
+}
+
+tau_bfd_handle_t Tau_bfd_registerUnit()
+{
+  TauInternalFunctionGuard protects_this_function;
+  // Serialise with Tau_bfd_resolveBfdInfo: push_back may reallocate the vector
+  // buffer, which races with concurrent reads of ThebfdUnits()[handle] there.
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  return Tau_bfd_registerUnitLocked();
 }
 
 // Returns the process-wide default BFD unit handle, initialising it on the
 // first call.  All TAU subsystems should use this instead of calling
 // Tau_bfd_registerUnit() directly, to avoid creating redundant units.
-// Increments insideTAU around the initialisation so that fopen("/proc/self/maps")
-// is not intercepted by the iowrap/memory wrapper.
 tau_bfd_handle_t Tau_bfd_getDefaultUnit()
 {
-  static tau_bfd_handle_t defaultHandle = TAU_BFD_NULL_HANDLE;
-  if (defaultHandle == TAU_BFD_NULL_HANDLE) {
-    Tau_global_incr_insideTAU();
-    RtsLayer::LockEnv();
-    if (defaultHandle == TAU_BFD_NULL_HANDLE) {
-      defaultHandle = Tau_bfd_registerUnit();
+  tau_bfd_handle_t handle = defaultBfdHandle.load(std::memory_order_acquire);
+  if (handle == TAU_BFD_NULL_HANDLE) {
+    TauInternalFunctionGuard protects_this_function;
+    std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+    handle = defaultBfdHandle.load(std::memory_order_relaxed);
+    if (handle == TAU_BFD_NULL_HANDLE) {
+      handle = Tau_bfd_registerUnitLocked();
+      defaultBfdHandle.store(handle, std::memory_order_release);
     }
-    RtsLayer::UnLockEnv();
-    Tau_global_decr_insideTAU();
   }
-  return defaultHandle;
+  return handle;
 }
 
-bool Tau_bfd_checkHandle(tau_bfd_handle_t handle)
+static bool Tau_bfd_checkHandleLocked(tau_bfd_handle_t handle)
 {
   if (handle == TAU_BFD_NULL_HANDLE) {
     TAU_VERBOSE("TauBfd: Warning - attempt to use uninitialized BFD handle\n");
     return false;
   }
   // cast to unsigned to prevent compiler warnings
-  if ((unsigned int)(handle) >= ThebfdUnits().size()) {
+  if (handle < 0 || (unsigned int)(handle) >= ThebfdUnits().size()) {
     TAU_VERBOSE("TauBfd: Warning - invalid BFD unit handle %d, max value %d\n", handle, ThebfdUnits().size());
     return false;
   }
-  return (handle >= 0);
+  return true;
 }
 
-static void Tau_bfd_internal_updateProcSelfMaps(TauBfdUnit *unit)
+bool Tau_bfd_checkHandle(tau_bfd_handle_t handle)
+{
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  return Tau_bfd_checkHandleLocked(handle);
+}
+
+static void Tau_bfd_internal_updateProcSelfMaps(vector<TauBfdAddrMap*> & maps)
 {
   // *CWL* - This is important! We DO NOT want to use /proc/self/maps on
   //         the BGP because the information acquired comes from the I/O nodes
   //         and not the compute nodes. You could end up with an overlapping
   //         range for address resolution if used!
 #if (defined (TAU_BGP) || defined(TAU_BGQ) || (TAU_WINDOWS))
+  (void)maps;
   /* do nothing */
   // *JCL* - Windows has no /proc filesystem, so don't try to use it
 #else
@@ -549,22 +570,21 @@ static void Tau_bfd_internal_updateProcSelfMaps(TauBfdUnit *unit)
   char line[4096];
   // count is used for TAU_VERBOSE only
   int count = 0;
-  while (!feof(mapsfile)) {
-    fgets(line, 4096, mapsfile);
+  while (fgets(line, sizeof(line), mapsfile) != NULL) {
     unsigned long start, end, offset;
     char module[4096];
     char perms[5];
     module[0] = 0;
 
-    sscanf(line, "%lx-%lx %s %lx %*s %*u %[^\n]",
-        &start, &end, perms, &offset, module);
-    if (*module && ((strcmp(perms, "r-xp") == 0) ||
-            (strcmp(perms, "rwxp") == 0)))
-    {
-      TAU_VERBOSE("[%d] Module: %s, %p-%p (%d)\n",
-          count++, module, start, end, offset);
-      unit->addressMaps.push_back(new TauBfdAddrMap(start, end, offset, module));
-      unit->modules.push_back(new TauBfdModule(std::string(module)));
+    if (sscanf(line, "%lx-%lx %4s %lx %*s %*u %4095[^\n]",
+        &start, &end, perms, &offset, module) >= 5) {
+      if (*module && ((strcmp(perms, "r-xp") == 0) ||
+              (strcmp(perms, "rwxp") == 0)))
+      {
+        TAU_VERBOSE("[%d] Module: %s, %p-%p (%d)\n",
+            count++, module, start, end, offset);
+        maps.push_back(new TauBfdAddrMap(start, end, offset, module));
+      }
     }
   }
   fclose(mapsfile);
@@ -581,7 +601,7 @@ static int Tau_bfd_internal_BGP_dl_iter_callback(struct dl_phdr_info * info, siz
   }
   TAU_VERBOSE("Tau_bfd_internal_BGP_dl_iter_callback: Processing module [%s]\n", info->dlpi_name);
 
-  TauBfdUnit * unit = (TauBfdUnit *)data;
+  vector<TauBfdAddrMap*> * maps = (vector<TauBfdAddrMap*> *)data;
 
   // assuming the max of the physical addresses of each segment added to the
   // memory size yields the end of the address range.
@@ -595,14 +615,13 @@ static int Tau_bfd_internal_BGP_dl_iter_callback(struct dl_phdr_info * info, siz
   unsigned long start = (unsigned long)info->dlpi_addr;
   TauBfdAddrMap * map = new TauBfdAddrMap(start, start + max_addr, 0, info->dlpi_name);
   TAU_VERBOSE("BG Module: %s, %p-%p (%d)\n", map->name, map->start, map->end, map->offset);
-  unit->addressMaps.push_back(map);
-  unit->modules.push_back(new TauBfdModule(std::string(map->name)));
+  maps->push_back(map);
   return 0;
 }
 
-static void Tau_bfd_internal_updateBGPMaps(TauBfdUnit *unit)
+static void Tau_bfd_internal_updateBGPMaps(vector<TauBfdAddrMap*> & maps)
 {
-  dl_iterate_phdr(Tau_bfd_internal_BGP_dl_iter_callback, (void *)unit);
+  dl_iterate_phdr(Tau_bfd_internal_BGP_dl_iter_callback, (void *)&maps);
 }
 #endif /* TAU_BGP || TAU_BGQ */
 
@@ -616,7 +635,7 @@ static void Tau_bfd_internal_updateBGPMaps(TauBfdUnit *unit)
 // still need BFD to parse the GNU debugger symbols.  In fact,
 // the DEBUG PE header of an executable produced by MinGW is
 // just an empty table.
-static void Tau_bfd_internal_updateWindowsMaps(TauBfdUnit *unit)
+static void Tau_bfd_internal_updateWindowsMaps(vector<TauBfdAddrMap*> & maps)
 {
 
   // Use Windows Process API to find modules
@@ -642,6 +661,7 @@ static void Tau_bfd_internal_updateWindowsMaps(TauBfdUnit *unit)
   // Get handles on all modules in this process
   if (EnumProcessModules(hProc, hMod, sizeof(hMod), &cbNeeded) == 0) {
     TAU_VERBOSE("Tau_bfd_internal_updateWindowsMaps: Cannot enumerate process modules.\n");
+    CloseHandle(hProc);
     return;
   }
 
@@ -666,13 +686,13 @@ static void Tau_bfd_internal_updateWindowsMaps(TauBfdUnit *unit)
     // Get the full module path name for the map
     if(GetModuleFileNameEx(hProc, hMod[i], map->name, sizeof(map->name)) == 0) {
       TAU_VERBOSE("Tau_bfd_internal_updateWindowsMaps: Cannot get absolute path to module (handle 0x%x).\n", hMod[i]);
+      delete map;
       continue;
     }
 
     TAU_VERBOSE("[%d] Module: %s, %p-%p (%d)\n", count++, map->name, map->start, map->end, map->offset);
 
-    unit->addressMaps.push_back(map);
-    unit->modules.push_back(new TauBfdModule(std::string(map->name)));
+    maps.push_back(map);
   }
 
   // Release the process handle
@@ -680,42 +700,96 @@ static void Tau_bfd_internal_updateWindowsMaps(TauBfdUnit *unit)
 }
 #endif /* TAU_WINDOWS && TAU_MINGW */
 
-void Tau_bfd_updateAddressMaps(tau_bfd_handle_t handle)
+// Refresh addressMaps/modules while preserving unchanged entries and retiring
+// removed ones so pointers previously returned in TauBfdInfo/TauBfdAddrMap
+// remain valid until Tau_delete_bfd_units().
+static void Tau_bfd_updateAddressMapsLocked(TauBfdUnit * unit)
 {
-  if (!Tau_bfd_checkHandle(handle)) return;
-
-  TauBfdUnit * unit = ThebfdUnits()[handle];
-
-  unit->ClearMaps();
-  unit->ClearModules();
+  vector<TauBfdAddrMap*> scannedMaps;
 
 #if defined(TAU_BGP) || defined(TAU_BGQ)
-  Tau_bfd_internal_updateBGPMaps(unit);
+  Tau_bfd_internal_updateBGPMaps(scannedMaps);
 #elif defined(TAU_WINDOWS) && defined(TAU_MINGW)
-  Tau_bfd_internal_updateWindowsMaps(unit);
+  Tau_bfd_internal_updateWindowsMaps(scannedMaps);
 #else
-  Tau_bfd_internal_updateProcSelfMaps(unit);
+  Tau_bfd_internal_updateProcSelfMaps(scannedMaps);
 #endif
 
+  vector<bool> reused(unit->addressMaps.size(), false);
+  vector<TauBfdAddrMap*> nextMaps;
+  vector<TauBfdModule*> nextModules;
+  nextMaps.reserve(scannedMaps.size());
+  nextModules.reserve(scannedMaps.size());
+
+  for (size_t i = 0; i < scannedMaps.size(); ++i) {
+    TauBfdAddrMap * cand = scannedMaps[i];
+    size_t matchIdx = unit->addressMaps.size();
+    for (size_t j = 0; j < unit->addressMaps.size(); ++j) {
+      if (reused[j]) continue;
+      TauBfdAddrMap * old = unit->addressMaps[j];
+      if (old && old->start == cand->start && old->end == cand->end &&
+          old->offset == cand->offset && strcmp(old->name, cand->name) == 0) {
+        matchIdx = j;
+        break;
+      }
+    }
+    if (matchIdx < unit->addressMaps.size()) {
+      reused[matchIdx] = true;
+      nextMaps.push_back(unit->addressMaps[matchIdx]);
+      nextModules.push_back(unit->modules[matchIdx]);
+      delete cand;
+    } else {
+      nextMaps.push_back(cand);
+      nextModules.push_back(new TauBfdModule(std::string(cand->name)));
+    }
+  }
+
+  for (size_t j = 0; j < unit->addressMaps.size(); ++j) {
+    if (!reused[j]) {
+      unit->retiredAddressMaps.push_back(unit->addressMaps[j]);
+      unit->retiredModules.push_back(unit->modules[j]);
+    }
+  }
+
+  unit->addressMaps.swap(nextMaps);
+  unit->modules.swap(nextModules);
   unit->objopen_counter = get_objopen_counter();
 
   TAU_VERBOSE("Tau_bfd_updateAddressMaps: %d modules discovered\n", unit->modules.size());
 }
 
+void Tau_bfd_updateAddressMaps(tau_bfd_handle_t handle)
+{
+  TauInternalFunctionGuard protects_this_function;
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  if (!Tau_bfd_checkHandleLocked(handle)) return;
+  Tau_bfd_updateAddressMapsLocked(ThebfdUnits()[handle]);
+}
+
 vector<TauBfdAddrMap*> const & Tau_bfd_getAddressMaps(tau_bfd_handle_t handle)
 {
-  Tau_bfd_checkHandle(handle);
+  static vector<TauBfdAddrMap*> emptyMaps;
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  if (!Tau_bfd_checkHandleLocked(handle)) {
+    return emptyMaps;
+  }
   return ThebfdUnits()[handle]->addressMaps;
 }
 
 tau_bfd_module_handle_t Tau_bfd_getModuleHandle(tau_bfd_handle_t handle, unsigned long probeAddr)
 {
-  if (!Tau_bfd_checkHandle(handle)) {
+  TauInternalFunctionGuard protects_this_function;
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  if (!Tau_bfd_checkHandleLocked(handle)) {
     return TAU_BFD_INVALID_MODULE;
   }
   TauBfdUnit *unit = ThebfdUnits()[handle];
 
   int matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
+  if (matchingIdx == -1 && objopen_counter.load(std::memory_order_acquire) == NULL) {
+    Tau_bfd_updateAddressMapsLocked(unit);
+    matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
+  }
   if (matchingIdx != -1) {
     return (tau_bfd_module_handle_t)matchingIdx;
   }
@@ -724,12 +798,18 @@ tau_bfd_module_handle_t Tau_bfd_getModuleHandle(tau_bfd_handle_t handle, unsigne
 
 TauBfdAddrMap const * Tau_bfd_getAddressMap(tau_bfd_handle_t handle, unsigned long probe_addr)
 {
-  if (!Tau_bfd_checkHandle(handle)) {
+  TauInternalFunctionGuard protects_this_function;
+  std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+  if (!Tau_bfd_checkHandleLocked(handle)) {
     return NULL;
   }
 
   TauBfdUnit *unit = ThebfdUnits()[handle];
   int matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probe_addr);
+  if (matchingIdx == -1 && objopen_counter.load(std::memory_order_acquire) == NULL) {
+    Tau_bfd_updateAddressMapsLocked(unit);
+    matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probe_addr);
+  }
   if (matchingIdx == -1) {
     return NULL;
   }
@@ -810,12 +890,16 @@ static bool Tau_bfd_internal_dynamicNameContains(TauBfdModule * module, char con
 // Probe for BFD information given a single address.
 bool Tau_bfd_resolveBfdInfo(tau_bfd_handle_t handle, unsigned long probeAddr, TauBfdInfo & info)
 {
+  // Suppress memory/IO interposition before taking tau_bfd_unit_mutex so
+  // libbfd and /proc/self/maps operations never re-enter TAU wrappers.
+  TauInternalFunctionGuard protects_this_function;
+
   // BFD is not thread safe, and we call this function from lots of places.
-  // tau_bfd_unit_mutex is module-level and also acquired by Tau_bfd_registerUnit,
-  // so readers and the push_back that may reallocate ThebfdUnits() are serialised.
+  // tau_bfd_unit_mutex is a leaf mutex that serialises unit registration,
+  // map refreshes, and symbol lookups without acquiring LockDB or loader locks.
   std::lock_guard<std::mutex> lck (tau_bfd_unit_mutex);
 
-  if (!TauEnv_get_bfd_lookup() || !Tau_bfd_checkHandle(handle)) {
+  if (!TauEnv_get_bfd_lookup() || !Tau_bfd_checkHandleLocked(handle)) {
     info.secure(probeAddr);
     return false;
   }
@@ -824,175 +908,209 @@ bool Tau_bfd_resolveBfdInfo(tau_bfd_handle_t handle, unsigned long probeAddr, Ta
   if (unit == NULL) {
       return false;
   }
-  TauBfdModule * module;
-  unsigned long addr0;
-  unsigned long addr1;
-  unsigned long addr2;
 
-  if (unit->objopen_counter != get_objopen_counter()) {
-    Tau_bfd_updateAddressMaps(handle);
+  bool hasExternalCounter = (objopen_counter.load(std::memory_order_acquire) != NULL);
+  bool refreshedThisCall = false;
+  if (hasExternalCounter && unit->objopen_counter != get_objopen_counter()) {
+    Tau_bfd_updateAddressMapsLocked(unit);
+    refreshedThisCall = true;
   }
 
-  // initialize this so we can check it later
-  info.lineno = 0;
-
-  // Discover if we are searching in the executable or a module
+  // Discover if we are searching in the executable or a module.
+  // Without dl_auditor, refresh /proc/self/maps lazily on a miss so newly
+  // dlopen'd libraries are found without calling dl_iterate_phdr.
   int matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
-  if (matchingIdx != -1) {
-    if (!Tau_bfd_internal_loadSymTab(unit, matchingIdx)) {
-      info.secure(probeAddr);
-      return false;
-    }
-    module = Tau_bfd_internal_getModuleFromIdx(unit, matchingIdx);
-
-    // Calculate search addresses for module search
-#if defined(TAU_WINDOWS) && defined(TAU_MINGW)
-    addr0 = probeAddr;
-    addr1 = probeAddr - unit->addressMaps[matchingIdx]->start;
-    addr2 = addr1 + module->textOffset;
-#else
-    addr0 = probeAddr;
-    // Module-relative address (link-time VMA). A PT_LOAD segment maps file offset
-    // p_offset at p_vaddr, so the load base of this mapping is start - offset.
-    addr1 = probeAddr - (unit->addressMaps[matchingIdx]->start - unit->addressMaps[matchingIdx]->offset);
-    addr2 = addr1 + module->textOffset;
-#endif
-  } else {
-    if (!Tau_bfd_internal_loadExecSymTab(unit)) {
-      info.secure(probeAddr);
-      return false;
-    }
-    module = unit->executableModule;
-
-    // No mapping contains the address; assume it is in the executable. 
-    // Try the address as-is, then rebased by the load bias (PIE).
-    unsigned long bias = Tau_bfd_internal_getExecutableLoadBias(unit);
-    addr0 = probeAddr;
-    addr1 = bias ? probeAddr - bias : 0;
-    addr2 = 0;
+  if (matchingIdx == -1 && !hasExternalCounter && !refreshedThisCall) {
+    Tau_bfd_updateAddressMapsLocked(unit);
+    refreshedThisCall = true;
+    matchingIdx = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
   }
 
-  // Search BFD sections for address
-  bool searchedExecutable = false;
-  info.probeAddr = getProbeAddr(module->bfdImage, addr0);
-  LocateAddressData data(module, info);
-  bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    TauBfdModule * module;
+    unsigned long addr0;
+    unsigned long addr1;
+    unsigned long addr2;
 
-  // If the data wasn't found where we expected, try a few more addresses
-  if (!data.found) {
-    // Try the second address
-    if (addr1 && addr0 != addr1) {
-      info.probeAddr = getProbeAddr(module->bfdImage, addr1);
-      bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
-    }
-    // Try the offset address
-    if (!data.found && addr2 && addr2 != addr1) {
-      info.probeAddr = getProbeAddr(module->bfdImage, addr2);
-      bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
-    }
-    // If we were searching a module, try the executable
-    if (!data.found && (module != unit->executableModule) && Tau_bfd_internal_loadExecSymTab(unit)) {
-      searchedExecutable = true;
-      info.probeAddr = getProbeAddr(module->bfdImage, probeAddr);
-      bfd_map_over_sections(unit->executableModule->bfdImage, Tau_bfd_internal_locateAddress, &data);
-    }
-  }
+    // initialize this so we can check it later
+    info.lineno = 0;
 
-  // We may have the function name but not the file name
-  if (info.funcname && !info.filename) {
     if (matchingIdx != -1) {
-      info.filename = unit->addressMaps[matchingIdx]->name;
+      if (!Tau_bfd_internal_loadSymTab(unit, matchingIdx)) {
+        info.secure(probeAddr);
+        return false;
+      }
+      module = Tau_bfd_internal_getModuleFromIdx(unit, matchingIdx);
+
+      // Calculate search addresses for module search
+#if defined(TAU_WINDOWS) && defined(TAU_MINGW)
+      addr0 = probeAddr;
+      addr1 = probeAddr - unit->addressMaps[matchingIdx]->start;
+      addr2 = addr1 + module->textOffset;
+#else
+      addr0 = probeAddr;
+      // Module-relative address (link-time VMA). A PT_LOAD segment maps file offset
+      // p_offset at p_vaddr, so the load base of this mapping is start - offset.
+      addr1 = probeAddr - (unit->addressMaps[matchingIdx]->start - unit->addressMaps[matchingIdx]->offset);
+      addr2 = addr1 + module->textOffset;
+#endif
     } else {
-      info.filename = unit->executablePath;
+      if (!Tau_bfd_internal_loadExecSymTab(unit)) {
+        info.secure(probeAddr);
+        return false;
+      }
+      module = unit->executableModule;
+
+      // No mapping contains the address; assume it is in the executable. 
+      // Try the address as-is, then rebased by the load bias (PIE).
+      unsigned long bias = Tau_bfd_internal_getExecutableLoadBias(unit);
+      addr0 = probeAddr;
+      addr1 = bias ? probeAddr - bias : 0;
+      addr2 = 0;
     }
-  }
 
-#ifdef TAU_ELF_BFD
-  // A result without a line number did not come from DWARF; check that a name taken from
-  // the dynamic symbol table really covers the address.
-  if (data.found && info.funcname && info.lineno == 0 && !searchedExecutable &&
-      !Tau_bfd_internal_dynamicNameContains(module, info.funcname, info.probeAddr)) {
-    TAU_VERBOSE("TAU_BFD: Rejecting %s for address %p: outside that function in %s\n",
-        info.funcname, (void*)probeAddr, module->name.c_str());
-    data.found = false;
-    info.funcname = NULL;
-  }
-#endif /* TAU_ELF_BFD */
+    // Search BFD sections for address
+    bool searchedExecutable = false;
+    info.probeAddr = getProbeAddr(module->bfdImage, addr0);
+    LocateAddressData data(module, info);
+    bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
 
-  if (data.found && info.funcname) {
-#ifdef TAU_INTEL12
-    // For Intel 12 workaround. Inform the module that the previous resolve was successful.
-    module->markLastResult(true);
-#endif /* TAU_INTEL12 */
-    info.funcname = Tau_bfd_internal_tryDemangle(module->bfdImage, info.funcname);
-    return true;
-  }
-
-  // Data wasn't found, so check every symbol's address directly to see if it matches.
-  // If so, try to get the function name from the symbol name.
-  for (asymbol ** s = module->syms; *s; s++) {
-    asymbol const & asym = **s;
-     // Skip useless symbols (e.g. line numbers)
-    if (asym.name && asym.section->size) {
-      // See if the addresses match
-      unsigned long addr = asym.section->vma + asym.value;
-      if (addr == probeAddr) {
-        // Get symbol name and massage it
-        char const * name = asym.name;
-        if (name[0] == '.') {
-          char const * mark = strchr((char*)name, '$');
-          if (mark) name = mark + 1;
-        }
-        info.funcname = Tau_bfd_internal_tryDemangle(module->bfdImage, name);
-#ifdef TAU_INTEL12
-        // For Intel 12 workaround. Inform the module that the previous resolve was successful.
-        module->markLastResult(true);
-#endif /* TAU_INTEL12 */
-        return true;
+    // If the data wasn't found where we expected, try a few more addresses
+    if (!data.found) {
+      // Try the second address
+      if (addr1 && addr0 != addr1) {
+        info.probeAddr = getProbeAddr(module->bfdImage, addr1);
+        bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
+      }
+      // Try the offset address
+      if (!data.found && addr2 && addr2 != addr1) {
+        info.probeAddr = getProbeAddr(module->bfdImage, addr2);
+        bfd_map_over_sections(module->bfdImage, Tau_bfd_internal_locateAddress, &data);
+      }
+      // If we were searching a module, try the executable
+      if (!data.found && (module != unit->executableModule) && Tau_bfd_internal_loadExecSymTab(unit)) {
+        searchedExecutable = true;
+        info.probeAddr = getProbeAddr(module->bfdImage, probeAddr);
+        bfd_map_over_sections(unit->executableModule->bfdImage, Tau_bfd_internal_locateAddress, &data);
       }
     }
-  }
 
-  // At this point we were unable to resolve the symbol.
+    // We may have the function name but not the file name
+    if (info.funcname && !info.filename) {
+      if (matchingIdx != -1) {
+        info.filename = unit->addressMaps[matchingIdx]->name;
+      } else {
+        info.filename = unit->executablePath;
+      }
+    }
+
+#ifdef TAU_ELF_BFD
+    // A result without a line number did not come from DWARF; check that a name taken from
+    // the dynamic symbol table really covers the address.
+    if (data.found && info.funcname && info.lineno == 0 && !searchedExecutable &&
+        !Tau_bfd_internal_dynamicNameContains(module, info.funcname, info.probeAddr)) {
+      TAU_VERBOSE("TAU_BFD: Rejecting %s for address %p: outside that function in %s\n",
+          info.funcname, (void*)probeAddr, module->name.c_str());
+      data.found = false;
+      info.funcname = NULL;
+    }
+#endif /* TAU_ELF_BFD */
+
+    if (data.found && info.funcname) {
+#ifdef TAU_INTEL12
+      // For Intel 12 workaround. Inform the module that the previous resolve was successful.
+      module->markLastResult(true);
+#endif /* TAU_INTEL12 */
+      info.funcname = Tau_bfd_internal_tryDemangle(module->bfdImage, info.funcname);
+      return true;
+    }
+
+    // Data wasn't found, so check every symbol's address directly to see if it matches.
+    // If so, try to get the function name from the symbol name.
+    for (asymbol ** s = module->syms; *s; s++) {
+      asymbol const & asym = **s;
+       // Skip useless symbols (e.g. line numbers)
+      if (asym.name && asym.section->size) {
+        // See if the addresses match
+        unsigned long addr = asym.section->vma + asym.value;
+        if (addr == probeAddr) {
+          // Get symbol name and massage it
+          char const * name = asym.name;
+          if (name[0] == '.') {
+            char const * mark = strchr((char*)name, '$');
+            if (mark) name = mark + 1;
+          }
+          info.funcname = Tau_bfd_internal_tryDemangle(module->bfdImage, name);
+#ifdef TAU_INTEL12
+          // For Intel 12 workaround. Inform the module that the previous resolve was successful.
+          module->markLastResult(true);
+#endif /* TAU_INTEL12 */
+          return true;
+        }
+      }
+    }
+
+    // If a cached module failed to resolve and we have not refreshed maps yet,
+    // check whether dlclose+dlopen mapped a different library into the same range.
+    if (!hasExternalCounter && !refreshedThisCall) {
+      Tau_bfd_updateAddressMapsLocked(unit);
+      refreshedThisCall = true;
+      int newIdx = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
+      TauBfdModule * newModule = (newIdx != -1)
+          ? Tau_bfd_internal_getModuleFromIdx(unit, newIdx)
+          : unit->executableModule;
+      if (newModule != module) {
+        matchingIdx = newIdx;
+        info = TauBfdInfo();
+        continue;
+      }
+    }
+
+    // At this point we were unable to resolve the symbol.
 
 #ifdef TAU_INTEL12
-  // For Intel 12 workaround. Inform the module that the previous resolve failed.
-  module->markLastResult(false);
+    // For Intel 12 workaround. Inform the module that the previous resolve failed.
+    module->markLastResult(false);
 #endif /* TAU_INTEL12 */
 
-  TAU_VERBOSE("result: %p, %s, %s, %d\n", probeAddr, info.funcname, info.filename, info.lineno);
+    TAU_VERBOSE("result: %p, %s, %s, %d\n", probeAddr, info.funcname, info.filename, info.lineno);
 
-  // we might have partial information, like filename and line number.
-  // MOST LIKELY this is an outlined region or some other code that the compiler
-  // generated.
-  if ((info.funcname == NULL) && (info.filename != NULL) && (info.lineno > 0)) {
-    info.probeAddr = probeAddr;
-    info.funcname = (char*)malloc(32);
-    snprintf((char*)info.funcname, 32,  "anonymous");
-    return true;
-  }
-
-  // Couldn't resolve the address so fill in fields as best we can.
-  if (info.funcname == NULL) {
-    info.funcname = (char*)malloc(128);
-    snprintf((char*)info.funcname, 128,  "addr=<%lx>", probeAddr);
-  }
-  if (info.filename == NULL) {
-    if (matchingIdx != -1) {
-      info.filename = unit->addressMaps[matchingIdx]->name;
-    } else {
-      info.filename = unit->executablePath;
+    // we might have partial information, like filename and line number.
+    // MOST LIKELY this is an outlined region or some other code that the compiler
+    // generated.
+    if ((info.funcname == NULL) && (info.filename != NULL) && (info.lineno > 0)) {
+      info.probeAddr = probeAddr;
+      info.funcname = (char*)malloc(32);
+      snprintf((char*)info.funcname, 32,  "anonymous");
+      return true;
     }
+
+    // Couldn't resolve the address so fill in fields as best we can.
+    if (info.funcname == NULL) {
+      info.funcname = (char*)malloc(128);
+      snprintf((char*)info.funcname, 128,  "addr=<%lx>", probeAddr);
+    }
+    if (info.filename == NULL) {
+      if (matchingIdx != -1) {
+        info.filename = unit->addressMaps[matchingIdx]->name;
+      } else {
+        info.filename = unit->executablePath;
+      }
+    }
+    info.probeAddr = probeAddr;
+    info.lineno = 0;
+
+    return false;
   }
-  info.probeAddr = probeAddr;
-  info.lineno = 0;
 
   return false;
 }
 
-static void Tau_bfd_internal_iterateOverSymtab(TauBfdModule * module, TauBfdIterFn fn, unsigned long offset)
+static void Tau_bfd_internal_collectSymtab(TauBfdModule * module, unsigned long offset,
+    vector<pair<unsigned long, char const *> > & entries)
 {
-  // Apply the iterator function to all symbols in the table
+  // Snapshot symbol addresses and names while holding tau_bfd_unit_mutex so
+  // caller callbacks (which may take other TAU locks) run after unlock.
   for (asymbol ** s = module->syms; *s; s++) {
     asymbol const & asym = **s;
 
@@ -1006,86 +1124,112 @@ static void Tau_bfd_internal_iterateOverSymtab(TauBfdModule * module, TauBfdIter
     // Calculate symbol address
     unsigned long addr = asym.section->vma + asym.value;
 
-    // Get apprixmate symbol name
+    // Get approximate symbol name
     char const * name = asym.name;
     if (name[0] == '.') {
       char const * mark = strchr((char*)name, '$');
       if (mark) name = mark + 1;
     }
 
-    // Apply the iterator function
-    // Names will be resolved and demangled later
-    fn(addr + offset, name);
+    entries.push_back(std::make_pair(addr + offset, name));
   }
 }
 
 int Tau_bfd_processBfdExecInfo(tau_bfd_handle_t handle, TauBfdIterFn fn)
 {
-  if (!Tau_bfd_checkHandle(handle)) {
-    return TAU_BFD_SYMTAB_LOAD_FAILED;
+  TauInternalFunctionGuard protects_this_function;
+  vector<pair<unsigned long, char const *> > entries;
+  int result = TAU_BFD_SYMTAB_LOAD_FAILED;
+
+  {
+    std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+    if (!Tau_bfd_checkHandleLocked(handle)) {
+      return TAU_BFD_SYMTAB_LOAD_FAILED;
+    }
+    TauBfdUnit * unit = ThebfdUnits()[handle];
+
+    char const * execName = unit->executablePath;
+    TauBfdModule * module = unit->executableModule;
+
+    // Only process the executable once.
+    if (module->processCode != TAU_BFD_SYMTAB_NOT_LOADED) {
+      TAU_VERBOSE("Tau_bfd_processBfdExecInfo: "
+          "%s already processed (code %d).  Will not reprocess.\n", execName, module->processCode);
+      return module->processCode;
+    }
+    TAU_VERBOSE("Tau_bfd_processBfdExecInfo: processing executable %s\n", execName);
+
+    // Make sure executable symbol table is loaded
+    if (!Tau_bfd_internal_loadExecSymTab(unit)) {
+      module->processCode = TAU_BFD_SYMTAB_LOAD_FAILED;
+      return module->processCode;
+    }
+
+    Tau_bfd_internal_collectSymtab(module, Tau_bfd_internal_getExecutableLoadBias(unit), entries);
+
+    module->processCode = TAU_BFD_SYMTAB_LOAD_SUCCESS;
+    result = module->processCode;
   }
-  TauBfdUnit * unit = ThebfdUnits()[handle];
 
-  char const * execName = unit->executablePath;
-  TauBfdModule * module = unit->executableModule;
-
-  // Only process the executable once.
-  if (module->processCode != TAU_BFD_SYMTAB_NOT_LOADED) {
-    TAU_VERBOSE("Tau_bfd_processBfdExecInfo: "
-        "%s already processed (code %d).  Will not reprocess.\n", execName, module->processCode);
-    return module->processCode;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    fn(entries[i].first, entries[i].second);
   }
-  TAU_VERBOSE("Tau_bfd_processBfdExecInfo: processing executable %s\n", execName);
-
-  // Make sure executable symbol table is loaded
-  if (!Tau_bfd_internal_loadExecSymTab(unit)) {
-    module->processCode = TAU_BFD_SYMTAB_LOAD_FAILED;
-    return module->processCode;
-  }
-
-  Tau_bfd_internal_iterateOverSymtab(module, fn, Tau_bfd_internal_getExecutableLoadBias(unit));
-
-  module->processCode = TAU_BFD_SYMTAB_LOAD_SUCCESS;
-  return module->processCode;
+  return result;
 }
 
 int Tau_bfd_processBfdModuleInfo(tau_bfd_handle_t handle, tau_bfd_module_handle_t moduleHandle, TauBfdIterFn fn)
 {
-  if (!Tau_bfd_checkHandle(handle)) {
-    return TAU_BFD_SYMTAB_LOAD_FAILED;
-  }
-  TauBfdUnit * unit = ThebfdUnits()[handle];
+  TauInternalFunctionGuard protects_this_function;
+  vector<pair<unsigned long, char const *> > entries;
+  int result = TAU_BFD_SYMTAB_LOAD_FAILED;
 
-  unsigned int moduleIdx = (unsigned int)moduleHandle;
-  TauBfdModule * module = Tau_bfd_internal_getModuleFromIdx(unit, moduleIdx);
-  char const * name = unit->addressMaps[moduleIdx]->name;
+  {
+    std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
+    if (!Tau_bfd_checkHandleLocked(handle)) {
+      return TAU_BFD_SYMTAB_LOAD_FAILED;
+    }
+    TauBfdUnit * unit = ThebfdUnits()[handle];
 
-  // Only process the module once.
-  if (module->processCode != TAU_BFD_SYMTAB_NOT_LOADED) {
-    TAU_VERBOSE("Tau_bfd_processBfdModuleInfo: "
-        "%s already processed (code %d).  Will not reprocess.\n", name, module->processCode);
-    return module->processCode;
-  }
-  TAU_VERBOSE("Tau_bfd_processBfdModuleInfo: processing module %s\n", name);
+    if (moduleHandle < 0 || (unsigned int)moduleHandle >= unit->addressMaps.size()) {
+      return TAU_BFD_SYMTAB_LOAD_FAILED;
+    }
 
-  // Make sure symbol table is loaded
-  if (!Tau_bfd_internal_loadSymTab(unit, moduleHandle)) {
-    module->processCode = TAU_BFD_SYMTAB_LOAD_FAILED;
-    return module->processCode;
-  }
+    unsigned int moduleIdx = (unsigned int)moduleHandle;
+    TauBfdModule * module = Tau_bfd_internal_getModuleFromIdx(unit, moduleIdx);
+    char const * name = unit->addressMaps[moduleIdx]->name;
 
-  unsigned int offset;
+    // Only process the module once.
+    if (module->processCode != TAU_BFD_SYMTAB_NOT_LOADED) {
+      TAU_VERBOSE("Tau_bfd_processBfdModuleInfo: "
+          "%s already processed (code %d).  Will not reprocess.\n", name, module->processCode);
+      return module->processCode;
+    }
+    TAU_VERBOSE("Tau_bfd_processBfdModuleInfo: processing module %s\n", name);
+
+    // Make sure symbol table is loaded
+    if (!Tau_bfd_internal_loadSymTab(unit, moduleHandle)) {
+      module->processCode = TAU_BFD_SYMTAB_LOAD_FAILED;
+      return module->processCode;
+    }
+
+    unsigned long offset;
 #if defined(TAU_WINDOWS) && defined(TAU_MINGW)
-  offset = 0;
+    offset = 0;
 #else
-  offset = unit->addressMaps[moduleIdx]->start;
+    offset = unit->addressMaps[moduleIdx]->start;
 #endif
 
-  // Process the symbol table
-  Tau_bfd_internal_iterateOverSymtab(module, fn, offset);
+    // Collect the symbol table under the lock, then invoke fn unlocked.
+    Tau_bfd_internal_collectSymtab(module, offset, entries);
 
-  module->processCode = TAU_BFD_SYMTAB_LOAD_SUCCESS;
-  return module->processCode;
+    module->processCode = TAU_BFD_SYMTAB_LOAD_SUCCESS;
+    result = module->processCode;
+  }
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    fn(entries[i].first, entries[i].second);
+  }
+  return result;
 }
 
 static bool Tau_bfd_internal_loadSymTab(TauBfdUnit *unit, int moduleIndex)
@@ -1158,34 +1302,31 @@ static int Tau_bfd_internal_getBGPExePath(char * path)
 static char const * Tau_bfd_internal_getExecutablePath()
 {
   static char path[4096];
-  static bool init = false;
+  static std::once_flag initOnce;
 
-  if (!init) {
-    RtsLayer::LockEnv();
-    if (!init) {
+  // Use std::call_once instead of RtsLayer::LockEnv() so initializing the
+  // executable path under tau_bfd_unit_mutex never acquires LockDB.
+  std::call_once(initOnce, []() {
 #if defined(TAU_AIX)
-      snprintf(path, sizeof(path),  "/proc/%d/object/a.out", RtsLayer::getPid());
+    snprintf(path, sizeof(path),  "/proc/%d/object/a.out", RtsLayer::getPid());
 #elif defined(TAU_BGP)
-      if (Tau_bfd_internal_getBGPExePath(path) != 0) {
-        fprintf(stderr, "Tau_bfd_internal_getExecutablePath: "
-            "Warning! Cannot find BG/P executable path [%s], "
-            "symbols will not be resolved\n", path);
-      }
-#elif defined(TAU_BGQ)
-      snprintf(path, sizeof(path),  "%s", "/proc/self/exe");
-#elif defined(__APPLE__)
-      uint32_t size = sizeof(path);
-      _NSGetExecutablePath(path, &size);
-#elif defined(TAU_WINDOWS) && defined(TAU_MINGW)
-      GetModuleFileName(NULL, path, sizeof(path));
-#else
-      // Default: Linux systems
-      snprintf(path, sizeof(path),  "%s", "/proc/self/exe");
-#endif
-      init = true;
+    if (Tau_bfd_internal_getBGPExePath(path) != 0) {
+      fprintf(stderr, "Tau_bfd_internal_getExecutablePath: "
+          "Warning! Cannot find BG/P executable path [%s], "
+          "symbols will not be resolved\n", path);
     }
-    RtsLayer::UnLockEnv();
-  }
+#elif defined(TAU_BGQ)
+    snprintf(path, sizeof(path),  "%s", "/proc/self/exe");
+#elif defined(__APPLE__)
+    uint32_t size = sizeof(path);
+    _NSGetExecutablePath(path, &size);
+#elif defined(TAU_WINDOWS) && defined(TAU_MINGW)
+    GetModuleFileName(NULL, path, sizeof(path));
+#else
+    // Default: Linux systems
+    snprintf(path, sizeof(path),  "%s", "/proc/self/exe");
+#endif
+  });
 
   return path;
 }
@@ -1581,15 +1722,21 @@ static int Tau_internal_get_lineno_for_function(tau_bfd_handle_t bfd_handle, uns
 {
   if (TauEnv_get_lite_enabled()) return 0;
 
+  TauInternalFunctionGuard protects_this_function;
   std::lock_guard<std::mutex> lck(tau_bfd_unit_mutex);
-  if (!Tau_bfd_checkHandle(bfd_handle)) return 0;
+  if (!Tau_bfd_checkHandleLocked(bfd_handle)) return 0;
   TauBfdUnit * unit = ThebfdUnits()[bfd_handle];
-  if (unit->objopen_counter != get_objopen_counter()) {
-    Tau_bfd_updateAddressMaps(bfd_handle);
+  bool hasExternalCounter = (objopen_counter.load(std::memory_order_acquire) != NULL);
+  if (hasExternalCounter && unit->objopen_counter != get_objopen_counter()) {
+    Tau_bfd_updateAddressMapsLocked(unit);
   }
 
   // Addresses outside any file-backed mapping have no module (e.g., JITed code).
   int moduleIndex = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
+  if (moduleIndex == -1 && !hasExternalCounter) {
+    Tau_bfd_updateAddressMapsLocked(unit);
+    moduleIndex = Tau_bfd_internal_getModuleIndex(unit, probeAddr);
+  }
   if (moduleIndex == -1 || !Tau_bfd_internal_loadSymTab(unit, moduleIndex)) {
     return 0;
   }
