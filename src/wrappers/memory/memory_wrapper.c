@@ -162,15 +162,16 @@ void * bootstrap_alloc(size_t align, size_t size)
   do {
     old_base = TAU_MEMWRAP_LOAD_ACQ(&bootstrap_base);
     ptr = (char*)(((size_t)old_base + (align-1)) & ~(align-1));
-    new_base = ptr + size;
 
-    // Check for overflow
-    if (new_base >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE)) {
+    /* Guard against both heap exhaustion and pointer wrap-around on huge size. */
+    if (ptr < old_base || ptr >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE) ||
+        size >= (size_t)((bootstrap_heap + BOOTSTRAP_HEAP_SIZE) - ptr)) {
       // These calls are unsafe, but we're about to die anyway.
       printf("TAU bootstrap heap exceeded.  Increase BOOTSTRAP_HEAP_SIZE in " __FILE__ " and try again.\n");
       fflush(stdout);
       exit(1);
     }
+    new_base = ptr + size;
   } while (!TAU_MEMWRAP_CAS(&bootstrap_base, &old_base, new_base));
 
   return (void*)ptr;
@@ -404,14 +405,22 @@ void * calloc_wrapper(size_t count, size_t size)
     TAU_RESOLVE_SYSTEM_FN(calloc_t, calloc_system, get_system_calloc);
 
     if (!TAU_MEMWRAP_LOAD_ACQ(&calloc_system)) {
-      char * ptr = (char*)bootstrap_alloc(0, size*count);
-      char const * const end = ptr + size*count;
-      char * p = ptr;
-      while (p < end) {
-        *p = (char)0;
-        ++p;
+      /* Reject count * size overflow before calling bootstrap_alloc(). */
+      if (count != 0 && size > ((size_t)-1) / count) {
+        errno = ENOMEM;
+        return NULL;
       }
-      return (void *)ptr;
+      {
+        size_t const total = size * count;
+        char * ptr = (char*)bootstrap_alloc(0, total);
+        char const * const end = ptr + total;
+        char * p = ptr;
+        while (p < end) {
+          *p = (char)0;
+          ++p;
+        }
+        return (void *)ptr;
+      }
     }
 
     if (memory_wrapper_init()) {
