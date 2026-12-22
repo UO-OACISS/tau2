@@ -98,6 +98,6 @@ int main(int argc, char** argv)
 	cudaFree(d_c);
 
 	cudaDeviceSynchronize();
-	cudaThreadExit();
+	cudaDeviceReset();
 }
 
