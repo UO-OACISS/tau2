@@ -19,21 +19,45 @@
 #ifdef TAU_PAPI
 #include <atomic>
 #include <mutex>
-#include <pthread.h>
 #include <stdint.h>
+#include <string.h>
 // TODO Make this dynamically sized 
 #ifndef TAU_PAPI_MAX_COMPONENTS
 #define TAU_PAPI_MAX_COMPONENTS 16
 #endif
 
 #define MAX_PAPI_COUNTERS TAU_MAX_COUNTERS
+/* 128-byte padding prevents false sharing on 64-byte x86_64/ARM64 lines
+ * (including adjacent-line prefetchers) as well as 128-byte POWER and
+ * Apple Silicon lines, without relying on alignas() on heap or static objects. */
+#define TAU_PAPI_CACHELINE_PAD 128
 using namespace std;
 struct PapiThreadValue {
+  /* Leading and trailing padding isolates readerActive and
+   * CounterValuesStorage from adjacent heap allocations even under C++11 new
+   * (which only guarantees 16-byte alignment). */
+  char padBefore[TAU_PAPI_CACHELINE_PAD];
+  /* Per-thread reader-active flag for the distributed PAPI reader-writer lock.
+   * Written exclusively by the owning thread on getAllCounters() entry/exit so
+   * concurrent readers never bounce a shared cache line; read by writers in
+   * initializeThread() while draining active readers. */
+  std::atomic<uint32_t> readerActive;
+  char padAfterReader[TAU_PAPI_CACHELINE_PAD];
   int ThreadID;
   int EventSet[TAU_PAPI_MAX_COMPONENTS]; 
   int NumEvents[TAU_PAPI_MAX_COMPONENTS];
-  long long *CounterValues=0;
+  long long *CounterValues;
   int Comp2Metric[TAU_PAPI_MAX_COMPONENTS][MAX_PAPI_COUNTERS];
+  long long CounterValuesStorage[MAX_PAPI_COUNTERS];
+  char padAfter[TAU_PAPI_CACHELINE_PAD];
+
+  PapiThreadValue()
+      : readerActive(0), ThreadID(0), CounterValues(CounterValuesStorage) {
+    memset(EventSet, 0, sizeof(EventSet));
+    memset(NumEvents, 0, sizeof(NumEvents));
+    memset(Comp2Metric, 0, sizeof(Comp2Metric));
+    memset(CounterValuesStorage, 0, sizeof(CounterValuesStorage));
+  }
 };
 
 
@@ -65,6 +89,7 @@ public:
   static PapiThreadValue* getCachedThreadValue(int tid);
   static void setCachedThreadValue(int tid, PapiThreadValue* tv);
   static void invalidateThreadCaches(void);
+  static void resetLockAfterFork(void);
 
 private:
   static int initializeSingleCounter();
@@ -74,7 +99,9 @@ private:
   static int initializeRAPL(int tid);
   static int initializePerfRAPL(int tid);
   static void checkDomain(int domain, char* domainstr);
-  static bool papiInitialized;
+  static void acquireWriteLock(void);
+  static void releaseWriteLock(void);
+  static std::atomic<bool> papiInitialized;
   static double scalingFactor;
   //static ThreadValue *ThreadList[TAU_MAX_THREADS];
   struct PapiThreadList : vector<PapiThreadValue*>{
@@ -90,19 +117,6 @@ private:
   
   static PapiThreadList & ThePapiThreadList();
   static std::mutex papiVectorMutex;
-  /* Monotonically increasing generation counter for the per-thread TLS cache
-   * of PapiThreadValue pointers. Bumped whenever ThePapiThreadList() entries
-   * are invalidated or freed (e.g., fork() / reinitializePAPI()) so every
-   * thread drops its cached pointer without locking. */
-  static std::atomic<uint64_t> papiGeneration;
-  /* Reader-writer lock serializing PAPI's internal EventSet table across
-   * threads: initializeThread() holds it exclusively while creating and
-   * starting EventSets (which can reallocate PAPI's global EventSet array),
-   * while getAllCounters() acquires a shared lock around PAPI_read(). In
-   * async signal context (EBS sampling), readers use tryrdlock to avoid
-   * blocking against a writer waiting on glibc's allocator lock.
-   * Using pthread_rwlock_t for C++11 compatibility (std::shared_mutex is C++17). */
-  static pthread_rwlock_t papiRWLock;
   static inline void checkPAPIVector(int tid){
 	//RtsLayer::LockDB();
 	std::lock_guard<std::mutex> guard(papiVectorMutex);  

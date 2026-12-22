@@ -175,7 +175,7 @@ extern "C" void ___rouent2(struct s1 *p) {
     /* Serialize first-time descriptor initialization with a dedicated mutex
      * rather than RtsLayer::LockEnv() (tauDBMutex). Holding tauDBMutex across
      * TAU_PROFILER_CREATE() / Tau_start_timer() inverts lock order against
-     * get_pure_map_mutex() and PapiLayer::papiRWLock. */
+     * get_pure_map_mutex() and PapiLayer's writer lock. */
     static std::mutex pgiInitMutex;
     FunctionInfo *fi = NULL;
     {
