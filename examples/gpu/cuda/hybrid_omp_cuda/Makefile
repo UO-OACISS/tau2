@@ -1,7 +1,7 @@
 all: matmult
 
 matmult: matmult.o matmult_host.o matmult_init.o
-	tau_cxx.sh -L${CUDALIB} -lcudart -o $@ $^
+	tau_cxx.sh -o $@ $^ -L${CUDALIB} -lcudart
 
 matmult.o: matmult.cu
 	nvcc --compiler-options='-finstrument-functions' -g -c $< -o $@
