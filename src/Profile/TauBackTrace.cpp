@@ -87,9 +87,16 @@ static int getBacktraceFromExecinfo(int trim, BacktraceFrame ** oframes)
   BacktraceFrame * frames = NULL;
   void * addrs[TAU_MAX_STACK];
   int naddrs = backtrace(addrs, TAU_MAX_STACK);
-  if (naddrs) {
+  int nframes = naddrs - (trim + 1);
+  if (nframes > 0) {
     TAU_VERBOSE("TAU: Backtrace has %d addresses:\n", naddrs);
-    frames = (BacktraceFrame*)calloc(naddrs, sizeof(BacktraceFrame));
+    // Allocated with calloc; callers must release with free(), not delete[].
+    frames = (BacktraceFrame*)calloc(nframes, sizeof(BacktraceFrame));
+    if (frames == NULL) {
+      TAU_VERBOSE("TAU: ERROR: Unable to allocate backtrace frame buffer!\n");
+      *oframes = NULL;
+      return 0;
+    }
 
     for (int i=trim+1, j=0; i<naddrs; ++i, ++j) {
       unsigned long addr = (unsigned long)addrs[i];
@@ -126,7 +133,7 @@ static int getBacktraceFromExecinfo(int trim, BacktraceFrame ** oframes)
     TAU_VERBOSE("TAU: ERROR: Backtrace not available!\n");
   }
   *oframes = frames;
-  return naddrs - (trim+1);
+  return (nframes > 0) ? nframes : 0;
 
 #else
   TAU_VERBOSE("TAU: ERROR: execinfo not available for backtrace\n");
@@ -144,12 +151,23 @@ static int getBacktraceFromGDB(int trim, BacktraceFrame ** oframes)
   char gdb_in_file[128];
   char gdb_out_file[128];
 
-  path[readlink("/proc/self/exe", path, sizeof(path)-1)] = '\0';
+  ssize_t path_len = readlink("/proc/self/exe", path, sizeof(path)-1);
+  if (path_len < 0) {
+    TAU_VERBOSE("TAU: ERROR - Unable to resolve /proc/self/exe for gdb backtrace\n");
+    *oframes = NULL;
+    return 0;
+  }
+  path[path_len] = '\0';
 
   snprintf(gdb_in_file, sizeof(gdb_in_file),  "tau_gdb_cmds_%d.txt", RtsLayer::getPid());
   snprintf(gdb_out_file, sizeof(gdb_out_file),  "tau_gdb_out_%d.txt", RtsLayer::getPid());
 
   FILE * gdb_fp = fopen(gdb_in_file, "w+");
+  if (gdb_fp == NULL) {
+    TAU_VERBOSE("TAU: ERROR - Unable to open %s for gdb backtrace\n", gdb_in_file);
+    *oframes = NULL;
+    return 0;
+  }
   fprintf(gdb_fp, "set logging on %s\nbt\nq\n", gdb_out_file);
   fclose(gdb_fp);
 
@@ -188,7 +206,7 @@ void Tau_print_simple_backtrace(int tid)
       snprintf(field, sizeof(field),  "[%s] [%s:%d] [%s]", info.funcname, info.filename, info.lineno, info.mapname);
       fprintf(stderr, "%s | %s\n", metadata, field);
     }
-    delete[] frames;
+    free(frames);
   } else {
     printf("No frames!");
   }
@@ -225,7 +243,7 @@ int Tau_backtrace_record_backtrace(int trim)
         fprintf(stderr, "%s | %s\n", metadata, field);
       }
     }
-    delete[] frames;
+    free(frames);
   } else {
     printf("No frames!");
   }

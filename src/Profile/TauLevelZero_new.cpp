@@ -734,9 +734,9 @@ void TAU_L0_kernel_event(const ZeCommand *command, uint64_t kernel_start, uint64
                         mq_status = ZE_FUNC(zetMetricQueryGetData)(command_metric_query->metric_query_, &size, nullptr);
                         if ((mq_status == ZE_RESULT_SUCCESS) && (size > 0))
                         {
-                            std::vector<uint8_t> *kmetrics = new std::vector<uint8_t>(size);
+                            std::vector<uint8_t> kmetrics(size);
                             size_t size2 = size;
-                            mq_status = ZE_FUNC(zetMetricQueryGetData)(command_metric_query->metric_query_, &size2, kmetrics->data());
+                            mq_status = ZE_FUNC(zetMetricQueryGetData)(command_metric_query->metric_query_, &size2, kmetrics.data());
                             if(size != size2)
                                 break;
                             
@@ -747,7 +747,7 @@ void TAU_L0_kernel_event(const ZeCommand *command, uint64_t kernel_start, uint64
                             uint32_t value_count = 0;
                             mq_status = ZE_FUNC(zetMetricGroupCalculateMetricValues)(
                                                 metric_group, ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
-                                                kmetrics->size(), kmetrics->data(), &value_count, nullptr);
+                                                kmetrics.size(), kmetrics.data(), &value_count, nullptr);
                             
                             if( mq_status != ZE_RESULT_SUCCESS)
                                 printf("Error getting metric information\n");
@@ -755,7 +755,7 @@ void TAU_L0_kernel_event(const ZeCommand *command, uint64_t kernel_start, uint64
                             std::vector<zet_typed_value_t> reported_metrics(value_count);
                             mq_status = ZE_FUNC(zetMetricGroupCalculateMetricValues)(
                                                 metric_group, ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
-                                                kmetrics->size(), kmetrics->data(), 
+                                                kmetrics.size(), kmetrics.data(), 
                                                 &value_count, reported_metrics.data());
                             
                             for(uint32_t i=0; i<value_count; i++)

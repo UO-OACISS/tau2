@@ -1127,7 +1127,7 @@ void __wrap_GOMP_atomic_end () {
 bool __real_GOMP_loop_static_start (long, long, long, long, long *, long *);
 bool __wrap_GOMP_loop_static_start (long a1, long a2, long a3, long a4, long * a5, long * a6) {
     Tau_global_incr_insideTAU();
-    bool retval = tau_GOMP_loop_static_start (__real_GOMP_loop_static_start, a1, a2, a3, a3, a4, a5, a6);
+    bool retval = tau_GOMP_loop_static_start (__real_GOMP_loop_static_start, a1, a2, a3, a4, a5, a6);
     Tau_global_decr_insideTAU();
 	return retval;
 }
