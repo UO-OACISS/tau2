@@ -79,6 +79,9 @@ public:
   }
 
 private:
+  // Non-copyable: copying a guard would decrement insideTAU twice for a single increment.
+  TauInternalFunctionGuard(const TauInternalFunctionGuard&);
+  TauInternalFunctionGuard& operator=(const TauInternalFunctionGuard&);
 
   // If false then the guard has no effect
   bool enabled;

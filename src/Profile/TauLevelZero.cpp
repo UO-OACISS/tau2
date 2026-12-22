@@ -476,6 +476,9 @@ void TAUOnKernelFinishCallback(void *data, const std::string& name, uint64_t sta
 #ifdef L0METRICS
 void TAUOnMetricFinishCallback(void *data, const std::string& kernel_name, MetricReport report, std::vector<std::string> metriclist)
 {
+  // Invoked from a PTI worker thread not registered with TAU; hold insideTAU
+  // across task creation, allocations, and LockDB assertions.
+  TauInternalFunctionGuard protects_this_function;
 
   int taskid = gpu_task_id;
 

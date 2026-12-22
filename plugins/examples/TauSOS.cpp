@@ -624,6 +624,8 @@ void TAU_SOS_finalize(void) {
 
 void Tau_SOS_pack_current_timer(const char * event_name) {
     if (_runtime == NULL) { return; }
+    // Guard LockDB and SOS_pack against re-entering TAU wrappers and LockDB's insideTAU assertion.
+    TauInternalFunctionGuard protects_this_function;
     // first time?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");
@@ -652,6 +654,7 @@ void Tau_SOS_pack_current_timer(const char * event_name) {
 void Tau_SOS_pack_string(const char * name, char * value) {
     if (_runtime == NULL) { return; }
     if (done) { return; }
+    TauInternalFunctionGuard protects_this_function;
     // first time?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");
@@ -670,6 +673,7 @@ void Tau_SOS_pack_string(const char * name, char * value) {
 void Tau_SOS_pack_double(const char * name, double value) {
     if (_runtime == NULL) { return; }
     if (done) { return; }
+    TauInternalFunctionGuard protects_this_function;
     // first time?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");
@@ -688,6 +692,7 @@ void Tau_SOS_pack_double(const char * name, double value) {
 void Tau_SOS_pack_integer(const char * name, int value) {
     if (_runtime == NULL) { return; }
     if (done) { return; }
+    TauInternalFunctionGuard protects_this_function;
     // first time?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");
@@ -706,6 +711,7 @@ void Tau_SOS_pack_integer(const char * name, int value) {
 void Tau_SOS_pack_long(const char * name, long int value) {
     if (_runtime == NULL) { return; }
     if (done) { return; }
+    TauInternalFunctionGuard protects_this_function;
     // first time?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");

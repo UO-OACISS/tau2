@@ -767,6 +767,10 @@ void tool_tracing_callback(rocprofiler_callback_tracing_record_t record,
     //Invalid trace
     if(record.kind < ROCPROFILER_CALLBACK_TRACING_NONE || record.kind >= ROCPROFILER_CALLBACK_TRACING_LAST)
       return;
+
+    // Prevent TAU's memory, I/O, and pthread wrappers from re-entering during
+    // callback bookkeeping (STL allocations, map lookups, and ROCm queries).
+    TauInternalFunctionGuard protects_this_function;
     
     /*
     if(record.phase != ROCPROFILER_CALLBACK_PHASE_ENTER  && record.phase != ROCPROFILER_CALLBACK_PHASE_EXIT )
