@@ -283,6 +283,12 @@ void Tau_backtrace_exit_with_backtrace(int trim, char const * fmt, ...)
   // Print the message
   va_start(args, fmt);
   vfprintf(stderr, fmt, args);
+  va_end(args);
+
+  // Mark shutdown before exit() so Tau_destructor_trigger treats the
+  // intentionally un-decremented insideTAU above as an abrupt exit and
+  // other threads stop recording events during the sleep window.
+  Tau_global_setLightsOut();
 
   // Give the other tasks some time to process the handler and exit
   sleep(5);

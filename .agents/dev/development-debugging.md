@@ -27,6 +27,7 @@ Choose the narrowest build command for your change (assuming the tree is already
 ## Debug controls
 
 - **Compile-time diagnostics (`DEBUG_PROF`)**: `./configure -DEBUGPROF` enables `PROFILEOPT6 = -DDEBUG_PROF` in `include/Makefile.skel` (verbose timer and sampling diagnostics). Adds heavy overhead—never use for performance measurements or as a pattern for production signal paths.
+- **Compile-time invariant assertions (`DEBUG_ASSERT`)**: `./configure -useropt=-DDEBUG_ASSERT ...` enables `TAU_ASSERT(...)` in `include/tau_internal.h` (compiles out completely when unset). Checks `insideTAU` invariants with zero non-debug overhead: underflow (`< 0` in `Tau_global_decr_insideTAU`), missing guards before `RtsLayer::LockDB`/`LockEnv` (`> 0`), leaked `insideTAU > 0` at `Tau_destructor_trigger` and around wrapped pthread `start_routine` execution, and unbalanced `insideTAU` across plugin callbacks (`Tau_util_do_invoke_callbacks`). Abrupt exits that intentionally keep `insideTAU > 0` (such as `Tau_backtrace_exit_with_backtrace`) set `Tau_global_setLightsOut()` before calling `exit()`.
 - **Runtime verbosity**:
   - `TAU_VERBOSE=1`: runtime diagnostic logs (`TAU_VERBOSE()` in `src/Profile/TauEnv.cpp`).
   - `TAU_VERBOSE_FILE`: redirect verbose logs to a file; `TAU_VERBOSE_RANK`: filter by MPI rank.

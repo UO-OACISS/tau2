@@ -1418,6 +1418,9 @@ void Tau_util_invoke_callbacks_(Tau_plugin_event_gpu_memcpy_data_t* data, Plugin
 
 /* Actually do the invocation */
 void Tau_util_do_invoke_callbacks(Tau_plugin_event event, PluginKey key, const void * data) {
+#ifdef DEBUG_ASSERT
+  int pre_inside = Tau_global_get_insideTAU();
+#endif
 
   switch(event) {
     case TAU_PLUGIN_EVENT_FUNCTION_REGISTRATION: {
@@ -1591,6 +1594,8 @@ void Tau_util_do_invoke_callbacks(Tau_plugin_event event, PluginKey key, const v
       abort();
     }
   }
+  TAU_ASSERT(Tau_global_getLightsOut() || Tau_global_get_insideTAU() == pre_inside,
+             "Plugin callback left insideTAU unbalanced");
 }
 
 /*****************************************************************************************************************************

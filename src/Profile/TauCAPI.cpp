@@ -3913,6 +3913,10 @@ void Tau_destructor_trigger() {
   TauTraceOTF2ToggleFlushAtExit(true);
 #endif
   Tau_flush_gpu_activity();
+  // Normal teardown must enter with insideTAU == 0; abrupt exits (e.g. crash backtrace)
+  // set lightsOut before calling exit().
+  TAU_ASSERT(Tau_global_getLightsOut() || Tau_global_get_insideTAU() == 0,
+             "Thread entered Tau_destructor_trigger with leaked insideTAU > 0");
   // make sure TAU doesn't profile the IO
   Tau_global_incr_insideTAU();
 #ifdef TAU_USE_OMPT_5_0

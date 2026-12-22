@@ -378,7 +378,11 @@ void * tau_pthread_function(void *arg)
   //pthread_cleanup_push(tau_pthread_function_cleanup_handler, &wrapper_args);
 
   // Call the function that we are wrapping.
+  TAU_ASSERT(Tau_global_get_insideTAU() == 0,
+             "Thread entered pthread start_routine with leaked insideTAU > 0");
   ret = pack->start_routine(pack->arg);
+  TAU_ASSERT(Tau_global_getLightsOut() || Tau_global_get_insideTAU() == 0,
+             "Thread exited pthread start_routine with leaked insideTAU > 0");
 
   // If we return normally, we pop the cleanup function.
   // Non-zero argument causes the cleanup function to execute when popped,
