@@ -68,6 +68,16 @@ using namespace tau;
 
 #ifdef TAU_PERFETTO
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TAU_PERFETTO_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define TAU_PERFETTO_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define TAU_PERFETTO_NOINLINE    __attribute__((noinline))
+#else
+#define TAU_PERFETTO_LIKELY(x)   (x)
+#define TAU_PERFETTO_UNLIKELY(x) (x)
+#define TAU_PERFETTO_NOINLINE
+#endif
+
 // Default buffer size (KB) and flush period (ms) — overridden by
 // TAU_PERFETTO_BUFFER_SIZE and TAU_PERFETTO_FLUSH_PERIOD env vars.
 
@@ -117,48 +127,84 @@ struct temp_buffer_entry {
 };
 
 /* ------------------------------------------------------------------------- *
- * Thread data
- * ------------------------------------------------------------------------- */
-struct PerfettoThreadData {
-    bool track_defined = false;
-    bool buffers_written = false;
-    bool thread_closed = false;
-    std::vector<temp_buffer_entry>* temp_buffers = nullptr;
-    int64_t os_tid = 0;
-    uint64_t last_ts_ns = 0;
-};
-
-/* ------------------------------------------------------------------------- *
- * User Event (Counter) metadata
+ * User Event (Counter) & Function metadata
  * ------------------------------------------------------------------------- */
 struct PerfettoCounterInfo {
     bool monotonic = false;
     bool defined = false;
     bool skip = false;  // true for events redundant with Perfetto flow events
     std::string name;
+    // Stable pointer into name (assigned after node insertion into counter_map)
+    // so Perfetto can intern by pointer address via StaticString.
+    const char* name_cstr = nullptr;
 };
 
 struct CachedFuncInfo {
     std::string name;
     std::string type;
+    // Combined "name type" (or "name" when type is empty), matching TAU's
+    // canonical function display name while avoiding a per-event "type"
+    // DebugAnnotation submessage on every slice entry.
+    std::string full_name;
+    // Stable pointer into full_name (assigned after node insertion into
+    // function_cache) so Perfetto's InternedEventName can intern by address.
+    const char* full_name_cstr = nullptr;
     bool is_tau_internal = false;
+};
+
+/* ------------------------------------------------------------------------- *
+ * Thread data
+ * ------------------------------------------------------------------------- */
+// Direct-index cache bounds for fast O(1) lookup by sequential TAU IDs;
+// IDs outside [0, limit) fall back to the per-thread overflow map.
+static constexpr size_t kDirectFuncCacheLimit = 65536;
+static constexpr size_t kDirectCounterCacheLimit = 16384;
+
+struct PerfettoThreadData {
+    // Hot per-event fields grouped together in the leading cache line.
+    bool track_defined = false;
+    bool buffers_written = false;
+    bool thread_closed = false;
+    bool is_fake = false;
+    int64_t os_tid = 0;
+    uint64_t last_ts_ns = 0;
+    // Per-thread event counter avoids global atomic RMW cache-line bouncing;
+    // summed across thread_data at finalization.
+    std::atomic<uint64_t> events_emitted{0};
+    const CachedFuncInfo** func_cache_data = nullptr;
+    size_t func_cache_size = 0;
+
+    // Thread-confined lookup caches (mutated only when the owning OS thread
+    // matches td->os_tid and !td->is_fake).
+    std::vector<const CachedFuncInfo*> func_cache_direct;
+    std::unordered_map<long, const CachedFuncInfo*> func_cache_overflow;
+    std::vector<const PerfettoCounterInfo*> counter_cache_direct;
+    std::unordered_map<uint64_t, const PerfettoCounterInfo*> counter_cache_overflow;
+    std::vector<temp_buffer_entry>* temp_buffers = nullptr;
+
+    // Explicit 128-byte trailing padding prevents false sharing between
+    // adjacent heap-allocated thread structs across 64B and 128B cache lines.
+    char cache_pad[128];
 };
 
 /* ------------------------------------------------------------------------- *
  * Global Perfetto state
  * ------------------------------------------------------------------------- */
 struct PerfettoGlobal {
+    // Read-mostly hot-path flags isolated from mutable locks/state below.
     std::atomic<bool> initialized{false};
     std::atomic<bool> finished{false};
     std::atomic<bool> disabled{false};
-	std::atomic<bool> initializing{false};
+    bool debug_enabled = false;
+    char read_mostly_pad[128];
+
+    std::atomic<bool> initializing{false};
     std::atomic<bool> backend_initialized{false};
 
     int file_fd = -1;
     int init_rank = -2;   // Rank used when perfetto_do_init was called
     std::string per_rank_path;
     std::unique_ptr<perfetto::TracingSession> session;
-    std::atomic<uint64_t> events_emitted{0}; // Counter for data-loss detection
 
     std::mutex global_state_mutex;
     std::shared_mutex function_cache_mutex;  // shared_mutex: concurrent reads, exclusive writes
@@ -231,23 +277,46 @@ static inline uint64_t get_rank() {
     return (uint64_t)r;
 }
 
-// Thread-local cache for PerfettoThreadData*, mirroring FunctionInfo::getFunctionMetric.
-// First call for a given tid takes the lock to expand thread_data and caches the result;
-// all subsequent calls return immediately with no lock and no vector access.
-// PerfettoThreadData* entries are never freed or moved, so cached pointers are stable.
-static thread_local PerfettoThreadData* tl_thread_data = nullptr;
-static thread_local int tl_thread_tid = -1;
+// Thread-local cache for PerfettoThreadData* and Perfetto's OS thread ID.
+// Trivially initialized so there is no dynamic TLS init/teardown overhead.
+// First call for a given tid takes the lock to expand thread_data and caches
+// the pointer; PerfettoThreadData* entries are never freed or moved.
+struct PerfettoThreadCache {
+    PerfettoThreadData* td;
+    int tid;
+    int64_t os_tid;
+};
+static thread_local PerfettoThreadCache tl_cache = {nullptr, -1, 0};
 
-static PerfettoThreadData* get_thread_data(int tid) {
-    if (tl_thread_tid == tid && tl_thread_data != nullptr)
-        return tl_thread_data;
+static inline int64_t get_current_os_tid_cached() {
+    if (TAU_PERFETTO_LIKELY(tl_cache.os_tid != 0)) {
+        return tl_cache.os_tid;
+    }
+    // Query Perfetto's ThreadTrack::Current().tid once per OS thread so
+    // td->os_tid matches Perfetto's default thread track identity on all OSes.
+    int64_t tid_now = (int64_t)perfetto::ThreadTrack::Current().tid;
+    if (tid_now == 0) {
+        tid_now = get_os_tid_now();
+    }
+    tl_cache.os_tid = tid_now;
+    return tid_now;
+}
+
+static TAU_PERFETTO_NOINLINE PerfettoThreadData* get_thread_data_slow(int tid) {
+    if (tid < 0) return nullptr;
     std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
     while ((int)g_perfetto.thread_data.size() <= tid)
         g_perfetto.thread_data.push_back(new PerfettoThreadData());
     PerfettoThreadData* td = g_perfetto.thread_data[tid];
-    tl_thread_tid = tid;
-    tl_thread_data = td;
+    tl_cache.tid = tid;
+    tl_cache.td = td;
     return td;
+}
+
+static inline PerfettoThreadData* get_thread_data(int tid) {
+    if (TAU_PERFETTO_LIKELY(tl_cache.tid == tid && tl_cache.td != nullptr))
+        return tl_cache.td;
+    return get_thread_data_slow(tid);
 }
 
 static inline uint64_t us_to_ns(x_uint64 us) { return (uint64_t)us * 1000ULL; }
@@ -297,7 +366,46 @@ static const PerfettoCounterInfo* get_cached_counter_info(uint64_t event_id) {
         return &it->second;
     }
     auto result = g_perfetto.counter_map.emplace(event_id, std::move(ci));
+    // Assign c_str pointer on the final map node so SSO buffers never move.
+    result.first->second.name_cstr = result.first->second.name.c_str();
     return &result.first->second;
+}
+
+static TAU_PERFETTO_NOINLINE const PerfettoCounterInfo*
+get_thread_counter_info_slow(PerfettoThreadData* td, uint64_t event_id) {
+    if (event_id >= kDirectCounterCacheLimit) {
+        auto it = td->counter_cache_overflow.find(event_id);
+        if (it != td->counter_cache_overflow.end()) {
+            return it->second;
+        }
+        const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+        td->counter_cache_overflow.emplace(event_id, ci);
+        return ci;
+    }
+    const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+    if (event_id >= td->counter_cache_direct.size()) {
+        size_t new_size = std::max<size_t>(event_id + 1, 64);
+        if (new_size < td->counter_cache_direct.size() * 2) {
+            new_size = td->counter_cache_direct.size() * 2;
+        }
+        if (new_size > kDirectCounterCacheLimit) {
+            new_size = kDirectCounterCacheLimit;
+        }
+        td->counter_cache_direct.resize(new_size, nullptr);
+    }
+    td->counter_cache_direct[event_id] = ci;
+    return ci;
+}
+
+static inline const PerfettoCounterInfo*
+get_thread_counter_info(PerfettoThreadData* td, uint64_t event_id) {
+    if (TAU_PERFETTO_LIKELY(event_id < td->counter_cache_direct.size())) {
+        const PerfettoCounterInfo* ci = td->counter_cache_direct[event_id];
+        if (TAU_PERFETTO_LIKELY(ci != nullptr)) {
+            return ci;
+        }
+    }
+    return get_thread_counter_info_slow(td, event_id);
 }
 
 // Compute unique flow ID from MPI message parameters
@@ -343,12 +451,21 @@ static const CachedFuncInfo* get_cached_function_info(long func_id) {
         if (fi) {
             new_info.name = fi->GetName() ? fi->GetName() : "";
             new_info.type = fi->GetType() ? fi->GetType() : "";
+            if (!new_info.type.empty()) {
+                new_info.full_name.reserve(new_info.name.size() + 1 + new_info.type.size());
+                new_info.full_name.append(new_info.name);
+                new_info.full_name.push_back(' ');
+                new_info.full_name.append(new_info.type);
+            } else {
+                new_info.full_name = new_info.name;
+            }
             new_info.is_tau_internal =
                 (new_info.name.find("TauTraceClockOffset") != std::string::npos);
         } else {
             char fallback_buf[256];
             snprintf(fallback_buf, sizeof(fallback_buf), "Function_%ld", func_id);
             new_info.name = fallback_buf;
+            new_info.full_name = new_info.name;
         }
     }
 
@@ -359,7 +476,49 @@ static const CachedFuncInfo* get_cached_function_info(long func_id) {
         return &it->second;  // another thread inserted while we were in slow path
     }
     auto result = g_perfetto.function_cache.emplace(func_id, std::move(new_info));
+    // Assign c_str pointer on the final map node so SSO buffers never move.
+    result.first->second.full_name_cstr = result.first->second.full_name.c_str();
     return &result.first->second;
+}
+
+static TAU_PERFETTO_NOINLINE const CachedFuncInfo*
+get_thread_func_info_slow(PerfettoThreadData* td, long func_id) {
+    if (func_id < 0 || (size_t)func_id >= kDirectFuncCacheLimit) {
+        auto it = td->func_cache_overflow.find(func_id);
+        if (it != td->func_cache_overflow.end()) {
+            return it->second;
+        }
+        const CachedFuncInfo* info = get_cached_function_info(func_id);
+        td->func_cache_overflow.emplace(func_id, info);
+        return info;
+    }
+    const CachedFuncInfo* info = get_cached_function_info(func_id);
+    size_t idx = (size_t)func_id;
+    if (idx >= td->func_cache_direct.size()) {
+        size_t new_size = std::max<size_t>(idx + 1, 128);
+        if (new_size < td->func_cache_direct.size() * 2) {
+            new_size = td->func_cache_direct.size() * 2;
+        }
+        if (new_size > kDirectFuncCacheLimit) {
+            new_size = kDirectFuncCacheLimit;
+        }
+        td->func_cache_direct.resize(new_size, nullptr);
+        td->func_cache_data = td->func_cache_direct.data();
+        td->func_cache_size = td->func_cache_direct.size();
+    }
+    td->func_cache_data[idx] = info;
+    return info;
+}
+
+static inline const CachedFuncInfo*
+get_thread_func_info(PerfettoThreadData* td, long func_id) {
+    if (TAU_PERFETTO_LIKELY((unsigned long)func_id < td->func_cache_size)) {
+        const CachedFuncInfo* info = td->func_cache_data[func_id];
+        if (TAU_PERFETTO_LIKELY(info != nullptr)) {
+            return info;
+        }
+    }
+    return get_thread_func_info_slow(td, func_id);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -480,13 +639,14 @@ static void perfetto_do_init() {
     if (!g_perfetto.backend_initialized.load()) {
         perfetto::TracingInitArgs args;
         args.backends = perfetto::kInProcessBackend;
-        // Increase SMB from default 256 KB to 4 MB to prevent packet drops.
-        // When the shared-memory buffer between the producer and in-process
-        // service is too small, the SDK sets previous_packet_dropped which
-        // invalidates incremental state.  With no periodic re-CLEARED packets,
-        // all subsequent trace events are silently discarded by the trace
-        // processor, producing incomplete ("Did not end") slices.
-        args.shmem_size_hint_kb = 4 * 1024;
+        // Size the shared memory buffer to 16 MB with 16 KB pages (1024 pages,
+        // ~650 compact packets/chunk — well under Perfetto's 1023 packets/chunk
+        // cap).  Larger chunks cut SharedMemoryArbiter lock contention and IPC
+        // commit rate by ~4x vs 4 KB pages while providing enough SMB headroom
+        // to absorb high-rate multithreaded bursts without dropping packets
+        // while the in-process service flushes to disk.
+        args.shmem_size_hint_kb = 16 * 1024;
+        args.shmem_page_size_hint_kb = 16;
         perfetto::Tracing::Initialize(args);
         perfetto::TrackEvent::Register();
         g_perfetto.backend_initialized.store(true);
@@ -531,7 +691,7 @@ static void perfetto_do_init() {
     // With a periodic CLEARED marker the loss is bounded to one period.
     cfg.mutable_incremental_state_config()->set_clear_period_ms(
         flush_ms > 0 ? flush_ms * 5 : 500);
-    g_perfetto.events_emitted.store(0);
+    g_perfetto.debug_enabled = (TauEnv_get_perfetto_debug() != 0);
 
     // The SDK emits clock snapshots for clock-domain calibration.
     // These are stripped during merge (rewrite_packet) to avoid
@@ -617,9 +777,14 @@ static void perfetto_finalize_locked() {
         close(fd);
     }
 	
-    // Check for possible data loss: if the file is unexpectedly small
-    // relative to the number of events emitted, warn the user.
-    uint64_t total_events = g_perfetto.events_emitted.load();
+    // Check for possible data loss: sum per-thread counters and warn if
+    // the output file is unexpectedly small relative to emitted events.
+    uint64_t total_events = 0;
+    for (const auto* td_iter : g_perfetto.thread_data) {
+        if (td_iter) {
+            total_events += td_iter->events_emitted.load(std::memory_order_relaxed);
+        }
+    }
     struct stat st;
     off_t file_bytes = 0;
     if (!g_perfetto.per_rank_path.empty() &&
@@ -654,20 +819,27 @@ static void perfetto_finalize_locked() {
 /* ------------------------------------------------------------------------- *
  * Thread metadata
  * ------------------------------------------------------------------------- */
-static void ensure_thread_metadata(int rank, int tid) {
+static TAU_PERFETTO_NOINLINE void ensure_thread_metadata(int rank, int tid, PerfettoThreadData* td = nullptr) {
     TauInternalFunctionGuard guard;
     (void)rank;
-    PerfettoThreadData* td = get_thread_data(tid);
-    if (td->track_defined) return;
+    if (!td) td = get_thread_data(tid);
+    if (!td || td->track_defined) return;
 
     if (Tau_is_thread_fake(tid)) {
         // This is a GPU stream or other logical thread. It doesn't have a real
         // OS TID. Assign a unique ID from our counter to guarantee a unique
         // Perfetto track.
-        td->os_tid = g_fake_os_tid_counter++;
+        td->is_fake = true;
+        if (td->os_tid == 0) {
+            td->os_tid = g_fake_os_tid_counter++;
+        }
     } else {
-        // This is a real CPU thread. Use the actual OS thread ID.
-        td->os_tid = get_os_tid_now();
+        // Real CPU thread. Preserve an OS TID captured earlier during
+        // pre-init buffering; otherwise query Perfetto's current thread ID.
+        td->is_fake = false;
+        if (td->os_tid == 0) {
+            td->os_tid = get_current_os_tid_cached();
+        }
     }
 
     emit_thread_descriptor(td, tid);
@@ -855,6 +1027,8 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
             td->track_defined   = false;
             td->buffers_written = false;
             td->thread_closed   = false;
+            td->last_ts_ns      = 0;
+            td->events_emitted.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -902,25 +1076,28 @@ void TauTracePerfettoMetadata(const char* name, const char* value, int tid) {
 /* ------------------------------------------------------------------------- *
  * Function slice emission
  * ------------------------------------------------------------------------- */
-static void emit_function(long func_id, bool is_enter, int rank, int tid,
-                          uint64_t ts_ns) {
-    ensure_thread_metadata(rank, tid);
-
-    const CachedFuncInfo* info = get_cached_function_info(func_id);
-    if (info->is_tau_internal) {
+static inline void emit_function(PerfettoThreadData* td, bool on_default_track,
+                                 long func_id, bool is_enter, uint64_t ts_ns) {
+    const CachedFuncInfo* info = on_default_track
+        ? get_thread_func_info(td, func_id)
+        : get_cached_function_info(func_id);
+    if (TAU_PERFETTO_UNLIKELY(info->is_tau_internal)) {
         return;
     }
-    PerfettoThreadData* td = get_thread_data(tid);
-    auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
-    if (!info->type.empty()) {
+    if (TAU_PERFETTO_LIKELY(on_default_track)) {
+        // Omitting the track argument routes through TrackEventInternal::kDefaultTrack,
+        // skipping seen_tracks lookups and omitting per-packet track_uuid encoding
+        // (resolved via sequence TrackEventDefaults). StaticString interns the
+        // permanently stable full_name_cstr by pointer address.
         if (is_enter) {
-            TRACE_EVENT_BEGIN("tau", perfetto::DynamicString{info->name.c_str()}, track, ts_ns, "type", info->type.c_str());
+            TRACE_EVENT_BEGIN("tau", perfetto::StaticString{info->full_name_cstr}, ts_ns);
         } else {
-            TRACE_EVENT_END("tau", track, ts_ns);
+            TRACE_EVENT_END("tau", ts_ns);
         }
     } else {
+        auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
         if (is_enter) {
-            TRACE_EVENT_BEGIN("tau", perfetto::DynamicString{info->name.c_str()}, track, ts_ns);
+            TRACE_EVENT_BEGIN("tau", perfetto::StaticString{info->full_name_cstr}, track, ts_ns);
         } else {
             TRACE_EVENT_END("tau", track, ts_ns);
         }
@@ -930,20 +1107,23 @@ static void emit_function(long func_id, bool is_enter, int rank, int tid,
 /* ------------------------------------------------------------------------- *
  * User events (counters)
  * ------------------------------------------------------------------------- */
-static void emit_user_event(uint64_t event_id, x_int64 raw_value,
-                            int rank, int tid, uint64_t ts_ns) {
-    ensure_thread_metadata(rank, tid);
-
-    const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+static void emit_user_event(PerfettoThreadData* td, bool on_default_track,
+                            uint64_t event_id, x_int64 raw_value,
+                            uint64_t ts_ns) {
+    const PerfettoCounterInfo* ci = on_default_track
+        ? get_thread_counter_info(td, event_id)
+        : get_cached_counter_info(event_id);
     if (ci->skip) return;
 
     // Emit monotonic counters as global tracks, others as instant events
     if (ci->monotonic) {
-        TRACE_COUNTER("tau_counter", perfetto::DynamicString{ci->name.c_str()}, ts_ns, (int64_t)raw_value);
+        TRACE_COUNTER("tau_counter", perfetto::StaticString{ci->name_cstr}, ts_ns, (int64_t)raw_value);
+    } else if (TAU_PERFETTO_LIKELY(on_default_track)) {
+        TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, ts_ns,
+                            "value", (int64_t)raw_value);
     } else {
-        PerfettoThreadData* td = get_thread_data(tid);
         auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
-        TRACE_EVENT_INSTANT("tau", perfetto::DynamicString{ci->name.c_str()}, track, ts_ns,
+        TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, track, ts_ns,
                             "value", (int64_t)raw_value);
     }
 }
@@ -956,48 +1136,64 @@ static void emit_mpi_message(bool is_send, uint64_t flow_id,
                              int tag, int length,
                              int rank, int tid,
                              uint64_t ts_ns) {
-    ensure_thread_metadata(rank, tid);
     PerfettoThreadData* td = get_thread_data(tid);
-    auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
+    if (!td) return;
+    if (TAU_PERFETTO_UNLIKELY(!td->track_defined)) {
+        ensure_thread_metadata(rank, tid, td);
+    }
+    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
 
-    const char* name = is_send ? "MPI_Send" : "MPI_Recv";
-
-    if (is_send) {
-        TRACE_EVENT_INSTANT("tau_mpi", perfetto::DynamicString{name}, track, ts_ns,
-                            perfetto::Flow::Global(flow_id),
-                            "dst", dst_rank,
-                            "tag", tag,
-                            "bytes", length);
+    if (TAU_PERFETTO_LIKELY(on_default_track)) {
+        if (is_send) {
+            TRACE_EVENT_INSTANT("tau_mpi", "MPI_Send", ts_ns,
+                                perfetto::Flow::Global(flow_id),
+                                "dst", dst_rank,
+                                "tag", tag,
+                                "bytes", length);
+        } else {
+            TRACE_EVENT_INSTANT("tau_mpi", "MPI_Recv", ts_ns,
+                                perfetto::TerminatingFlow::Global(flow_id),
+                                "src", src_rank,
+                                "tag", tag,
+                                "bytes", length);
+        }
     } else {
-        TRACE_EVENT_INSTANT("tau_mpi", perfetto::DynamicString{name}, track, ts_ns,
-                            perfetto::TerminatingFlow::Global(flow_id),
-                            "src", src_rank,
-                            "tag", tag,
-                            "bytes", length);
+        auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
+        if (is_send) {
+            TRACE_EVENT_INSTANT("tau_mpi", "MPI_Send", track, ts_ns,
+                                perfetto::Flow::Global(flow_id),
+                                "dst", dst_rank,
+                                "tag", tag,
+                                "bytes", length);
+        } else {
+            TRACE_EVENT_INSTANT("tau_mpi", "MPI_Recv", track, ts_ns,
+                                perfetto::TerminatingFlow::Global(flow_id),
+                                "src", src_rank,
+                                "tag", tag,
+                                "bytes", length);
+        }
     }
 }
 
 /* ------------------------------------------------------------------------- *
  * Main event dispatcher
  * ------------------------------------------------------------------------- */
-void TauTracePerfettoEventWithNodeId(long int ev, x_int64 par, int tid,
-                                     x_uint64 ts_us, int use_ts, int node_id, int kind) {
-    if (g_perfetto.finished.load() || g_perfetto.disabled.load()) return;
-
-    TauInternalFunctionGuard guard;
-	
-    if (kind == TAU_TRACE_EVENT_KIND_TEMP_FUNC) kind = TAU_TRACE_EVENT_KIND_FUNC;
-    else if (kind == TAU_TRACE_EVENT_KIND_TEMP_USEREVENT) kind = TAU_TRACE_EVENT_KIND_USEREVENT;
-
-    if (RtsLayer::myNode() <= -1 || !g_perfetto.initialized.load()) {
+static TAU_PERFETTO_NOINLINE bool
+buffer_or_init_before_emit(long int ev, x_int64 par, int tid,
+                           x_uint64 ts_us, int use_ts, int kind) {
+    if (RtsLayer::myNode() <= -1 || !g_perfetto.initialized.load(std::memory_order_acquire)) {
         // If another thread is already initializing, buffer this event and
         // return immediately. This avoids blocking and preserves the event.
-        if (RtsLayer::myNode() <= -1 || g_perfetto.initializing.load()) {
+        if (RtsLayer::myNode() <= -1 || g_perfetto.initializing.load(std::memory_order_acquire)) {
             PerfettoThreadData* td = get_thread_data(tid);
+            if (!td) return false;
+            if (td->os_tid == 0 && !Tau_is_thread_fake(tid)) {
+                td->os_tid = get_current_os_tid_cached();
+            }
             if (!td->temp_buffers) td->temp_buffers = new std::vector<temp_buffer_entry>();
             x_uint64 t_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
             td->temp_buffers->emplace_back(ev, t_us, par, kind);
-            return;
+            return false;
         }
 
         // Otherwise, this thread is responsible for kicking off initialization.
@@ -1009,47 +1205,82 @@ void TauTracePerfettoEventWithNodeId(long int ev, x_int64 par, int tid,
 
         // If initialization is still pending (e.g., MPI not yet initialized),
         // buffer the event instead of dropping it.
-        if (!g_perfetto.initialized.load()) {
+        if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
             PerfettoThreadData* td = get_thread_data(tid);
+            if (!td) return false;
+            if (td->os_tid == 0 && !Tau_is_thread_fake(tid)) {
+                td->os_tid = get_current_os_tid_cached();
+            }
             if (!td->temp_buffers) td->temp_buffers = new std::vector<temp_buffer_entry>();
             x_uint64 t_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
             td->temp_buffers->emplace_back(ev, t_us, par, kind);
+            return false;
+        }
+    }
+    return true;
+}
+
+void TauTracePerfettoEventWithNodeId(long int ev, x_int64 par, int tid,
+                                     x_uint64 ts_us, int use_ts, int node_id, int kind) {
+    if (TAU_PERFETTO_UNLIKELY(g_perfetto.finished.load(std::memory_order_acquire) ||
+                              g_perfetto.disabled.load(std::memory_order_relaxed))) {
+        return;
+    }
+
+    TauInternalFunctionGuard guard;
+
+    if (TAU_PERFETTO_UNLIKELY(kind == TAU_TRACE_EVENT_KIND_TEMP_FUNC)) {
+        kind = TAU_TRACE_EVENT_KIND_FUNC;
+    } else if (TAU_PERFETTO_UNLIKELY(kind == TAU_TRACE_EVENT_KIND_TEMP_USEREVENT)) {
+        kind = TAU_TRACE_EVENT_KIND_USEREVENT;
+    }
+
+    if (TAU_PERFETTO_UNLIKELY(!g_perfetto.initialized.load(std::memory_order_acquire) ||
+                              node_id <= -1)) {
+        if (!buffer_or_init_before_emit(ev, par, tid, ts_us, use_ts, kind)) {
             return;
         }
     }
 
-    // ---- Buffer Replay Logic ----
-    // This ensures buffered startup events from all threads are replayed.
+    // ---- Buffer Replay & Thread Metadata ----
     PerfettoThreadData* td = get_thread_data(tid);
-    if (!td->buffers_written) {
+    if (TAU_PERFETTO_UNLIKELY(!td)) return;
+    if (TAU_PERFETTO_UNLIKELY(!td->buffers_written)) {
         write_temp_buffer(tid, node_id);
+    }
+    if (TAU_PERFETTO_UNLIKELY(!td->track_defined)) {
+        ensure_thread_metadata(node_id, tid, td);
     }
 
     // ---- Normal Event Emission Logic ----
-    int rank = node_id;
     uint64_t actual_ts_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
     uint64_t ts_ns = us_to_ns(actual_ts_us);
 
-    if (ts_ns <= td->last_ts_ns) {
-        ts_ns = td->last_ts_ns+1;
+    if (TAU_PERFETTO_UNLIKELY(ts_ns <= td->last_ts_ns)) {
+        ts_ns = td->last_ts_ns + 1;
     }
 
-    if (is_func(kind)) {
+    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
+
+    if (TAU_PERFETTO_LIKELY(is_func(kind))) {
         bool is_enter = (par == 1);
-        emit_function(ev, is_enter, rank, tid, ts_ns);
+        emit_function(td, on_default_track, ev, is_enter, ts_ns);
     } else if (is_user(kind)) {
-        emit_user_event((uint64_t)ev, par, rank, tid, ts_ns);
+        emit_user_event(td, on_default_track, (uint64_t)ev, par, ts_ns);
     }
 
-    g_perfetto.events_emitted.fetch_add(1, std::memory_order_relaxed);
-    // Periodic progress logging (every 100K events per rank)
-    {
-        uint64_t count = g_perfetto.events_emitted.load(std::memory_order_relaxed);
-        if (TauEnv_get_perfetto_debug() && (count % 100000) == 0 && count > 0) {
-            fprintf(stderr, "TAU_PERFETTO_DIAG[rank=%d]: progress: %lu events emitted (pid=%d)\n",
-                    rank, (unsigned long)count, (int)getpid());
-            fflush(stderr);
-        }
+    uint64_t local_count;
+    if (TAU_PERFETTO_LIKELY(on_default_track)) {
+        // Single-writer thread-local counter: plain load+store avoids RMW.
+        local_count = td->events_emitted.load(std::memory_order_relaxed) + 1;
+        td->events_emitted.store(local_count, std::memory_order_relaxed);
+    } else {
+        local_count = td->events_emitted.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    if (TAU_PERFETTO_UNLIKELY(g_perfetto.debug_enabled && (local_count % 100000) == 0)) {
+        fprintf(stderr, "TAU_PERFETTO_DIAG[rank=%d]: progress: %lu events emitted on tid=%d (pid=%d)\n",
+                node_id, (unsigned long)local_count, tid, (int)getpid());
+        fflush(stderr);
     }
     td->last_ts_ns = ts_ns;
 }
@@ -1140,7 +1371,7 @@ void TauTracePerfettoRMACollectiveBegin(int tag, int type, int start, int stride
 
     PerfettoThreadData* td = get_thread_data(tid);
     auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
-    TRACE_EVENT_BEGIN("tau_mpi", perfetto::DynamicString{op}, track, ts_ns, "size", size);
+    TRACE_EVENT_BEGIN("tau_mpi", perfetto::StaticString{op}, track, ts_ns, "size", size);
     (void)tag;(void)start;(void)stride;(void)data_in;(void)data_out;(void)root;
 }
 
@@ -2083,7 +2314,10 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                        [](const MergePacket& mp) { return mp.data.empty(); }),
         all_packets.end());
 
-    std::sort(all_packets.begin(), all_packets.end(),
+    // Preserve intra-rank packet ordering on equal timestamps so
+    // SEQ_INCREMENTAL_STATE_CLEARED / TracePacketDefaults packets always
+    // precede TrackEvent and InternedData packets emitted at the same ts.
+    std::stable_sort(all_packets.begin(), all_packets.end(),
         [](const MergePacket& a, const MergePacket& b) {
             if (a.is_descriptor != b.is_descriptor)
                 return a.is_descriptor;  // descriptors first
@@ -2250,7 +2484,7 @@ void TauTracePerfettoClose(int tid){
 
     PerfettoThreadData* td = get_thread_data(tid);
 
-    int64_t current_os_tid = get_os_tid_now();
+    int64_t current_os_tid = get_current_os_tid_cached();
     if (td && td->os_tid != 0 && current_os_tid == td->os_tid && !td->thread_closed) {
         uint64_t ts_ns = us_to_ns(TauTraceGetTimeStamp(tid));
         auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
