@@ -262,37 +262,32 @@ void Tau_callsite_issueFailureNotice_ifNecessary()
 
 char * Tau_callsite_resolveCallSite(unsigned long addr)
 {
+  TauInternalFunctionGuard protects_this_function;
+
   // adjust for the fact that the return address is the next instruction.
   addr -= 1;
 
-  // Get the address map name
-  char const * mapName = "UNKNOWN";
+  // Use BFD (internally serialized via tau_bfd_unit_mutex) or dladdr without
+  // holding LockDB so symbol resolution never nests a dynamic-loader lock
+  // under LockDB.
   tau_bfd_handle_t bfdUnitHandle = Tau_bfd_getDefaultUnit();
-  RtsLayer::LockDB();
-  TauBfdAddrMap const * addressMap = Tau_bfd_getAddressMap(bfdUnitHandle, addr);
-  if (addressMap) {
-    mapName = addressMap->name;
-  }
-
-  // Use BFD to look up the callsite info
   TauBfdInfo resolvedInfo;
 #if defined(__APPLE__)
   bool resolved;
-      Dl_info info;
-      int rc = dladdr((const void *)addr, &info);
-      if (rc == 0) {
-        resolved = false;
-      } else {
-        resolved = true;
-        resolvedInfo.probeAddr = addr;
-        resolvedInfo.filename = strdup(info.dli_fname);
-        resolvedInfo.funcname = strdup(info.dli_sname);
-        resolvedInfo.lineno = 0; // Apple doesn't give us line numbers.
-      }
+  Dl_info info;
+  int rc = dladdr((const void *)addr, &info);
+  if (rc == 0) {
+    resolved = false;
+  } else {
+    resolved = true;
+    resolvedInfo.probeAddr = addr;
+    resolvedInfo.filename = strdup(info.dli_fname);
+    resolvedInfo.funcname = strdup(info.dli_sname);
+    resolvedInfo.lineno = 0; // Apple doesn't give us line numbers.
+  }
 #else
   bool resolved = Tau_bfd_resolveBfdInfo(bfdUnitHandle, addr, resolvedInfo);
 #endif
-  RtsLayer::UnLockDB();
 
   // Prepare and return the callsite string
   char * resolvedBuffer = NULL;
@@ -310,6 +305,11 @@ char * Tau_callsite_resolveCallSite(unsigned long addr)
         demangled_funcname, resolvedInfo.filename, resolvedInfo.lineno);
     free(demangled_funcname);
   } else {
+    char const * mapName = "UNKNOWN";
+    TauBfdAddrMap const * addressMap = Tau_bfd_getAddressMap(bfdUnitHandle, addr);
+    if (addressMap) {
+      mapName = addressMap->name;
+    }
     // this should be enough...
     length = strlen(mapName) + 32;
     resolvedBuffer = (char*)malloc(length * sizeof(char));

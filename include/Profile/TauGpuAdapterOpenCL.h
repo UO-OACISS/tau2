@@ -10,7 +10,7 @@
 #endif
 #include <string.h>
 
-extern "C" void Tau_metadata_task(char *name, const char* value, int tid);
+extern "C" void Tau_metadata_task(const char *name, const char* value, int tid);
 
 #define TIMER_NAME(TYPE, NAME, ...) #TYPE " " #NAME "(" #__VA_ARGS__ ") C"
 

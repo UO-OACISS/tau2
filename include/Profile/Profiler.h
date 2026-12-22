@@ -57,9 +57,11 @@ pid_t tau_fork (void);
 #undef pthread_join
 #define pthread_join(thread, retval) tau_pthread_join(thread, retval)
 
+#undef pthread_exit
 #define pthread_exit(arg) tau_pthread_exit(arg)
 
 #ifdef TAU_PTHREAD_BARRIER_AVAILABLE
+#undef pthread_barrier_wait
 #define pthread_barrier_wait(barrier) tau_pthread_barrier_wait(barrier)
 #endif /* TAU_PTHREAD_BARRIER_AVAILABLE */
 

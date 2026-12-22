@@ -103,11 +103,19 @@ using namespace tau;
 bool wrapper_registered = false;
 wrapper_enable_handle_t wrapper_enable_handle = NULL;
 wrapper_disable_handle_t wrapper_disable_handle = NULL;
+wrapper_suppress_push_handle_t wrapper_suppress_push_handle = NULL;
+wrapper_suppress_pop_handle_t wrapper_suppress_pop_handle = NULL;
+/* Records a Tau_memory_wrapper_enable() call that arrived before the wrapper
+ * library registered its handles (e.g., before dl_auditor released dynamic
+ * wrapper initialization) so registration can arm the main thread immediately. */
+static std::atomic<bool> wrapper_enable_pending{false};
+extern "C" {
 /* One-way latch: set to 1 the first time Tau_memory_wrapper_register() is called.
  * Avoids slower function call. */
-extern "C" int tau_memory_wrapper_active = 0;
+int tau_memory_wrapper_active = 0;
 /* One-way latch: set to 1 the first time TAU_MEMDBG creates a guarded mmap allocation. */
-extern "C" int tau_memory_has_guarded_allocs = 0;
+int tau_memory_has_guarded_allocs = 0;
+}
 
 extern "C" int Tau_trigger_memory_rss_hwm(bool use_context, const char * prefix = nullptr);
 
@@ -165,27 +173,15 @@ struct TauAllocMapLock {
   TauAllocMapLock& operator=(const TauAllocMapLock&) = delete;
 };
 
-// RAII guard: disables the per-thread memory wrapper flag for the duration of
-// TAU-internal map/allocator operations.  std::map::erase() and operator[]
-// invoke the C++ allocator, which calls free/malloc through the wrapper and
-// re-enters TauAllocation::Find() while the caller already holds mtx,
-// causing a self-deadlock.  By disabling the wrapper we route those internal
-// allocations directly to the system allocator.
-//
-// memory_wrapper_enable/disable are simple per-thread toggle flags (not
-// reference-counted).  The re-enable in the destructor is therefore only
-// safe to do when no outer TauInternalFunctionGuard is still active
-// (insideTAU == 0); if an outer guard exists it will re-enable the wrapper
-// itself when insideTAU drops to zero via Tau_global_decr_insideTAU().
+// RAII guard: pushes a nested memory-wrapper suppression level for the
+// duration of TAU-internal map/allocator operations so std::map node
+// allocations/deallocations bypass the wrapper and cannot re-enter
+// TauAllocation::mtx.
 struct TauMemoryWrapperLocalDisable {
-  TauMemoryWrapperLocalDisable()  { if (wrapper_disable_handle) wrapper_disable_handle(); }
-  ~TauMemoryWrapperLocalDisable() {
-    // Only re-enable the wrapper when no TauInternalFunctionGuard is still
-    // live on this thread.  If insideTAU > 0, Tau_global_decr_insideTAU()
-    // will call wrapper_enable_handle() when the counter reaches zero.
-    if (wrapper_enable_handle && Tau_global_get_insideTAU() == 0)
-      wrapper_enable_handle();
-  }
+  TauMemoryWrapperLocalDisable()  { Tau_memory_wrapper_push_suppress(); }
+  ~TauMemoryWrapperLocalDisable() { Tau_memory_wrapper_pop_suppress(); }
+  TauMemoryWrapperLocalDisable(const TauMemoryWrapperLocalDisable&) = delete;
+  TauMemoryWrapperLocalDisable& operator=(const TauMemoryWrapperLocalDisable&) = delete;
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -329,8 +325,8 @@ TauAllocation * TauAllocation::Extract(allocation_map_t::key_type const & key)
 {
   TauAllocation * found = NULL;
   if (key) {
-    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(key);
     if (it != alloc_map.end()) {
@@ -349,8 +345,8 @@ void TauAllocation::PublishToMap()
 {
   TauAllocation * stale = NULL;
   {
-    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(user_addr);
     if (it != alloc_map.end()) {
@@ -394,8 +390,8 @@ void TauAllocation::FreePointer(void * ptr, char const * filename, int lineno)
   bool protect_free = TauEnv_get_memdbg_protect_free();
 
   {
-    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find((addr_t)ptr);
     if (it != alloc_map.end()) {
@@ -435,6 +431,13 @@ void TauAllocation::FreePointer(void * ptr, char const * filename, int lineno)
 int TauAllocation::FreePointerIfTracked(void * ptr, void (*free_fn)(void *),
     void ** active_free_check, char const * filename, int lineno)
 {
+  // Reject same-thread re-entry while this thread already holds mtx so an
+  // internal std::map node deallocation can never self-deadlock on mtx.
+  uintptr_t const owner = tau_alloc_mtx_owner.load(std::memory_order_acquire);
+  if (owner != 0 && owner == tau_memory_self_id()) {
+    return 0;
+  }
+
   TauAllocation * alloc = NULL;
   bool is_tracked = false;
   bool already_deallocated = false;
@@ -1148,8 +1151,8 @@ void TauAllocation::TrackDeallocation(const char * filename, int lineno)
 
   size_t const sz = user_size;
   {
-    TauAllocMapLock lck(mtx);
     TauMemoryWrapperLocalDisable wd;
+    TauAllocMapLock lck(mtx);
     allocation_map_t & alloc_map = __allocation_map();
     allocation_map_t::iterator it = alloc_map.find(user_addr);
     if (it != alloc_map.end() && it->second == this) {
@@ -1193,8 +1196,8 @@ void TauAllocation::TrackReallocation(void * ptr, size_t size, const char * file
       } else {
         // Track deallocation of old memory without destroying this object
         {
-          TauAllocMapLock lck(mtx);
           TauMemoryWrapperLocalDisable wd;
+          TauAllocMapLock lck(mtx);
           allocation_map_t & alloc_map = __allocation_map();
           allocation_map_t::iterator it = alloc_map.find(user_addr);
           if (it != alloc_map.end() && it->second == this) {
@@ -1641,27 +1644,64 @@ void Tau_memory_wrapper_register(wrapper_enable_handle_t enable_handle, wrapper_
   wrapper_disable_handle = disable_handle;
   wrapper_registered = true;
   tau_memory_wrapper_active = 1;
+  if (wrapper_enable_pending.exchange(false, std::memory_order_acq_rel) &&
+      enable_handle && !Tau_global_getLightsOut()) {
+    enable_handle();
+  }
+}
+
+extern "C"
+void Tau_memory_wrapper_register_suppression(wrapper_suppress_push_handle_t push_handle,
+    wrapper_suppress_pop_handle_t pop_handle)
+{
+  wrapper_suppress_push_handle = push_handle;
+  wrapper_suppress_pop_handle = pop_handle;
 }
 
 //////////////////////////////////////////////////////////////////////
-// TODO: Docs
+// Lifecycle enable/disable (arm thread on init/register; disarm on exit)
 //////////////////////////////////////////////////////////////////////
 extern "C"
 void Tau_memory_wrapper_enable(void)
 {
+  if (Tau_global_getLightsOut()) {
+    return;
+  }
   if (wrapper_enable_handle) {
     wrapper_enable_handle();
+  } else {
+    wrapper_enable_pending.store(true, std::memory_order_release);
   }
 }
 
-//////////////////////////////////////////////////////////////////////
-// TODO: Docs
-//////////////////////////////////////////////////////////////////////
 extern "C"
 void Tau_memory_wrapper_disable(void)
 {
   if (wrapper_disable_handle) {
     wrapper_disable_handle();
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Nested temporary suppression (async-signal-safe, allocation-free)
+//////////////////////////////////////////////////////////////////////
+extern "C"
+void Tau_memory_wrapper_push_suppress(void)
+{
+  if (wrapper_suppress_push_handle) {
+    wrapper_suppress_push_handle();
+  } else if (wrapper_disable_handle) {
+    wrapper_disable_handle();
+  }
+}
+
+extern "C"
+void Tau_memory_wrapper_pop_suppress(void)
+{
+  if (wrapper_suppress_pop_handle) {
+    wrapper_suppress_pop_handle();
+  } else if (wrapper_enable_handle && Tau_global_get_insideTAU() == 0 && !Tau_global_getLightsOut()) {
+    wrapper_enable_handle();
   }
 }
 

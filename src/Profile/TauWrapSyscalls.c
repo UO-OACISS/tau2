@@ -58,6 +58,9 @@ void exit(int status) {
   TAU_PROFILE_EXIT("EXITING from TAU...");
 
   dprintf("TAU: calling _internal_exit \n");
+  /* _exit() bypasses libc stream cleanup; flush open stdio streams (including
+   * Fortran runtimes backed by stdio) before terminating the process. */
+  fflush(NULL);
   _exit(status);
 }
 #endif /* TAU_DISABLE_SYSCALL_WRAPPER */

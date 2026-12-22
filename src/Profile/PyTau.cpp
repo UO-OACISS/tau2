@@ -53,11 +53,11 @@ static struct PyModuleDef pytau_moduledef = {
 
 // Initialization function for the module (*must* be called initpytau
 // in Python 2 and PyInit_pytau in Python 3)
-extern "C"
 #if PY_MAJOR_VERSION >= 3
 PyMODINIT_FUNC
 PyInit_pytau()
 #else
+extern "C"
 void
 initpytau()
 #endif

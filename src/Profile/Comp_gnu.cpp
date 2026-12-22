@@ -344,6 +344,12 @@ void __cyg_profile_func_enter(void* func, void* callsite)
 
     // Start the timer if it's not an excluded function
     if (!node->fi) {
+#if defined(__APPLE__) && !defined(TAU_HAVE_CORESYMBOLICATION)
+      // Resolve via dladdr before acquiring theMutex() so the dynamic loader
+      // lock is never taken under theMutex().
+      Dl_info apple_dlinfo;
+      int apple_dladdr_rc = dladdr((const void *)addr, &apple_dlinfo);
+#endif
       std::lock_guard<std::mutex> lck (theMutex());
       if (!node->fi) {
         // Resolve function info if it hasn't already been retrieved
@@ -352,12 +358,10 @@ void __cyg_profile_func_enter(void* func, void* callsite)
 #if defined(TAU_HAVE_CORESYMBOLICATION)
           Tau_coresymbolication_resolveInfo(addr, node->info);
 #else
-          Dl_info info;
-          int rc = dladdr((const void *)addr, &info);
-          if (rc != 0) {
+          if (apple_dladdr_rc != 0) {
             node->info.probeAddr = addr;
-            node->info.filename = strdup(info.dli_fname);
-            node->info.funcname = strdup(info.dli_sname);
+            node->info.filename = strdup(apple_dlinfo.dli_fname);
+            node->info.funcname = strdup(apple_dlinfo.dli_sname);
             node->info.lineno = 0; // Apple doesn't give us line numbers.
           }
 #endif

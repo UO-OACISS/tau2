@@ -1116,6 +1116,7 @@ extern "C"
 CallSiteInfo * Tau_sampling_resolveCallSite(unsigned long addr, char const * tag,
     char const * childName, char **newShortName, bool addAddress)
 {
+  TauInternalFunctionGuard protects_this_function;
   int printMessage=0;
   if (strcmp(tag, "UNWIND") == 0) {
     // if we are dealing with callsites, adjust for the fact that the
@@ -1125,67 +1126,82 @@ CallSiteInfo * Tau_sampling_resolveCallSite(unsigned long addr, char const * tag
   CallSiteInfo * callsite = new CallSiteInfo(addr);
 
   CallSiteCacheMap & callSiteCache = TheCallSiteCache();
-  // does the node exist in the cache? if not, look it up
-  CallSiteCacheNode * node = callSiteCache[addr];
+  // Look up the cached entry under LockDB; resolve outside LockDB so
+  // dynamic-loader calls (dladdr on macOS, dlsym for Julia) never run
+  // while holding LockDB.
+  CallSiteCacheNode * node = NULL;
+  RtsLayer::LockDB();
+  {
+    CallSiteCacheMap::iterator it = callSiteCache.find(addr);
+    if (it != callSiteCache.end()) {
+      node = it->second;
+    }
+  }
+  RtsLayer::UnLockDB();
+
   if (!node) {
-    RtsLayer::LockDB();
-    node = callSiteCache[addr];
-    if (!node) {
-      node = new CallSiteCacheNode;
+    CallSiteCacheNode * candidate = new CallSiteCacheNode;
 #if defined(__APPLE__)
 #if defined(TAU_HAVE_CORESYMBOLICATION)
-      node->resolved = Tau_coresymbolication_resolveInfo(addr, node->info);
+    candidate->resolved = Tau_coresymbolication_resolveInfo(addr, candidate->info);
 #else
-      Dl_info info;
-      int rc = dladdr((const void *)addr, &info);
-      if (rc == 0) {
-        node->resolved = false;
-      } else {
-        node->resolved = true;
-        node->info.probeAddr = addr;
-        node->info.filename = strdup(info.dli_fname);
-        node->info.funcname = strdup(info.dli_sname);
-        node->info.lineno = 0; // Apple doesn't give us line numbers.
-      }
+    Dl_info info;
+    int rc = dladdr((const void *)addr, &info);
+    if (rc == 0) {
+      candidate->resolved = false;
+    } else {
+      candidate->resolved = true;
+      candidate->info.probeAddr = addr;
+      candidate->info.filename = strdup(info.dli_fname);
+      candidate->info.funcname = strdup(info.dli_sname);
+      candidate->info.lineno = 0; // Apple doesn't give us line numbers.
+    }
 #endif
 #else
-      if (TauEnv_get_bfd_lookup()) {
-        node->resolved = Tau_bfd_resolveBfdInfo(Tau_bfd_getDefaultUnit(), addr, node->info);
-      } else {
-        node->resolved = false;
-      }
-      if(!node->resolved) {
-        node->resolved = Tau_sampling_resolve_julia(addr, node->info);
-      }
-      if(!node->resolved) {
-        if(is_any_external_range_registered(false)) {
-            ExternalRangeNode * external_range = lookup_external_range(addr);  
-            if(external_range != NULL) {
-                node->resolved = true;
-                node->info.probeAddr = addr;
-                if(external_range->source_file_name != NULL) {
-                  node->info.filename = strdup(external_range->source_file_name);
-                } else {
-                  node->info.filename = "";
+    if (TauEnv_get_bfd_lookup()) {
+      candidate->resolved = Tau_bfd_resolveBfdInfo(Tau_bfd_getDefaultUnit(), addr, candidate->info);
+    } else {
+      candidate->resolved = false;
+    }
+    if(!candidate->resolved) {
+      candidate->resolved = Tau_sampling_resolve_julia(addr, candidate->info);
+    }
+    if(!candidate->resolved) {
+      if(is_any_external_range_registered(false)) {
+          ExternalRangeNode * external_range = lookup_external_range(addr);  
+          if(external_range != NULL) {
+              candidate->resolved = true;
+              candidate->info.probeAddr = addr;
+              if(external_range->source_file_name != NULL) {
+                candidate->info.filename = strdup(external_range->source_file_name);
+              } else {
+                candidate->info.filename = "";
+              }
+              candidate->info.funcname = strdup(external_range->name);
+              candidate->info.lineno = 0;
+              for(unsigned int line_entry = 0; line_entry < external_range->line_number_size; ++line_entry) {
+                const ExternalLineNumberInfo & line_info = external_range->line_number_table[line_entry];
+                uintptr_t subrange_end = external_range->start + line_info.offset;
+                if(subrange_end > addr) {
+                  candidate->info.lineno = line_info.line_number;
+                  break;
                 }
-                node->info.funcname = strdup(external_range->name);
-                node->info.lineno = 0;
-                for(unsigned int line_entry = 0; line_entry < external_range->line_number_size; ++line_entry) {
-                  const ExternalLineNumberInfo & line_info = external_range->line_number_table[line_entry];
-                  uintptr_t subrange_end = external_range->start + line_info.offset;
-                  if(subrange_end > addr) {
-                    node->info.lineno = line_info.line_number;
-                    break;
-                  }
-                }
-            }
-        }
+              }
+          }
       }
+    }
 #endif
-      callSiteCache[addr] = node;
+    RtsLayer::LockDB();
+    CallSiteCacheMap::iterator it = callSiteCache.find(addr);
+    if (it != callSiteCache.end() && it->second != NULL) {
+      node = it->second;
+      delete candidate;
+    } else {
+      callSiteCache[addr] = candidate;
+      node = candidate;
+      printMessage = 1;
     }
     RtsLayer::UnLockDB();
-    printMessage=1;
   }
 
   char * buff = NULL;
@@ -2732,6 +2748,13 @@ void Tau_sampling_finalize_if_necessary(int tid)
 #endif
 
     checkBVector(&thrFinalized,tid);
+
+#if !defined(__APPLE__) && !defined(TAU_WINDOWS)
+    // Perform the one-time dlsym(RTLD_DEFAULT, ...) lookup for Julia before
+    // acquiring LockEnv (which aliases LockDB), avoiding a loader-lock cycle
+    // with the memory wrapper.
+    (void)Tau_sampling_get_julia_resolver();
+#endif
 
     if (!finalized) {
       TAU_VERBOSE("TAU: <Node=%d.Thread=%d> finalizing sampling...\n", RtsLayer::myNode(), tid); fflush(stdout);

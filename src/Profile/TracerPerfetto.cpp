@@ -611,7 +611,9 @@ static void perfetto_finalize_locked() {
     snprintf(done_path, sizeof(done_path), "%s.done", g_perfetto.per_rank_path.c_str());
     int fd = open(done_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd >= 0) {
-        write(fd, "done\n", 5);
+        if (write(fd, "done\n", 5) < 0) {
+            /* Best-effort completion marker */
+        }
         close(fd);
     }
 	

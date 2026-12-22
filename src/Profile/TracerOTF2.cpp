@@ -1295,15 +1295,15 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
     OTF2_EC(OTF2_GlobalDefWriter_WriteString(global_def_writer, worldGroupName, "GROUP_MPI_COMM_WORLD"));
     const int commName = nextString++;
     OTF2_EC(OTF2_GlobalDefWriter_WriteString(global_def_writer, commName, "MPI_COMM_WORLD"));
-    uint64_t nodes_list[nodes];
-    uint64_t ranks_list[nodes];
+    std::vector<uint64_t> nodes_list(nodes);
+    std::vector<uint64_t> ranks_list(nodes);
     for(int i = 0; i < nodes; ++i) {
         //int nodelocs = num_locations[nodes];
         nodes_list[i] = my_real_location(i,0); //i * nodelocs;//max_threads;//TAU_MAX_THREADS;//TODO: DYNATHREAD
         ranks_list[i] = i;
     }
-    OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, TAU_OTF2_GROUP_LOCS, locsGroupName, OTF2_GROUP_TYPE_COMM_LOCATIONS, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, nodes, nodes_list));
-    OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, TAU_OTF2_GROUP_WORLD, worldGroupName, OTF2_GROUP_TYPE_COMM_GROUP, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, nodes, ranks_list));
+    OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, TAU_OTF2_GROUP_LOCS, locsGroupName, OTF2_GROUP_TYPE_COMM_LOCATIONS, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, nodes, nodes_list.empty() ? NULL : nodes_list.data()));
+    OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, TAU_OTF2_GROUP_WORLD, worldGroupName, OTF2_GROUP_TYPE_COMM_GROUP, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, nodes, ranks_list.empty() ? NULL : ranks_list.data()));
     OTF2_EC(OTF2_GlobalDefWriter_WriteComm(global_def_writer, TAU_OTF2_COMM_WORLD, commName, TAU_OTF2_GROUP_WORLD, OTF2_UNDEFINED_COMM
 			    #if OTF2_VERSION_MAJOR > 2
 			    , OTF2_COMM_FLAG_NONE
@@ -1329,10 +1329,12 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
         const int pe_logstride          = triple.first.second;
         const int pe_size               = triple.second;
         const OTF2_RmaWinRef rma_win_id = it->second;
-        uint64_t rma_win_list[pe_size];
-        rma_win_list[0] = pe_start;
-        for(int i = 1; i < pe_size; ++i) {
-            rma_win_list[i] = pe_start + (i * (1 << pe_logstride));
+        std::vector<uint64_t> rma_win_list(pe_size);
+        if (pe_size > 0) {
+            rma_win_list[0] = pe_start;
+            for(int i = 1; i < pe_size; ++i) {
+                rma_win_list[i] = pe_start + (i * (1 << pe_logstride));
+            }
         }
 #ifdef TAU_OTF2_DEBUG
         fprintf(stderr, "Tuple (%d, %d, %d) corresponds to ", pe_start, pe_logstride, pe_size);
@@ -1346,7 +1348,7 @@ static void TauTraceOTF2WriteGlobalDefinitions() {
         snprintf(activeSetName, 256, "Active Set %d:%d:%d", pe_start, pe_logstride, pe_size);
         OTF2_EC(OTF2_GlobalDefWriter_WriteString(global_def_writer, rmaGroupName, activeSetName));
         const OTF2_GroupRef rmaGroupID = next_group++;
-        OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, rmaGroupID, rmaGroupName, OTF2_GROUP_TYPE_COMM_GROUP, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, pe_size, rma_win_list));
+        OTF2_EC(OTF2_GlobalDefWriter_WriteGroup(global_def_writer, rmaGroupID, rmaGroupName, OTF2_GROUP_TYPE_COMM_GROUP, OTF2_PARADIGM_MPI, OTF2_GROUP_FLAG_NONE, pe_size, rma_win_list.empty() ? NULL : rma_win_list.data()));
         const OTF2_CommRef rmaCommID = next_comm++;
         OTF2_EC(OTF2_GlobalDefWriter_WriteComm(global_def_writer, rmaCommID, rmaGroupName, rmaGroupID, OTF2_UNDEFINED_COMM
 			    #if OTF2_VERSION_MAJOR > 2

@@ -129,7 +129,7 @@ int main(void)
         }
     }
 
-    cudaThreadExit();
+    cudaDeviceReset();
     return 0;
 }
 

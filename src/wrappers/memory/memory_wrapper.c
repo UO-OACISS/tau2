@@ -68,10 +68,12 @@ static int resolve_in_progress = 0;
 #define TAU_MEMWRAP_LOAD_ACQ(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define TAU_MEMWRAP_STORE_REL(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define TAU_MEMWRAP_CAS(p, exp, des) __atomic_compare_exchange_n((p), (exp), (des), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+#define TAU_MEMWRAP_SIGNAL_FENCE()   __atomic_signal_fence(__ATOMIC_SEQ_CST)
 #else
 #define TAU_MEMWRAP_LOAD_ACQ(p)      (*(p))
 #define TAU_MEMWRAP_STORE_REL(p, v)  (*(p) = (v))
 #define TAU_MEMWRAP_CAS(p, exp, des) ((*(p) == *(exp)) ? (*(p) = (des), 1) : (*(exp) = *(p), 0))
+#define TAU_MEMWRAP_SIGNAL_FENCE()   do { } while (0)
 #endif
 
 #ifdef TAU_MULTITHREAD
@@ -162,15 +164,16 @@ void * bootstrap_alloc(size_t align, size_t size)
   do {
     old_base = TAU_MEMWRAP_LOAD_ACQ(&bootstrap_base);
     ptr = (char*)(((size_t)old_base + (align-1)) & ~(align-1));
-    new_base = ptr + size;
 
-    // Check for overflow
-    if (new_base >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE)) {
+    /* Guard against both heap exhaustion and pointer wrap-around on huge size. */
+    if (ptr < old_base || ptr >= (bootstrap_heap + BOOTSTRAP_HEAP_SIZE) ||
+        size >= (size_t)((bootstrap_heap + BOOTSTRAP_HEAP_SIZE) - ptr)) {
       // These calls are unsafe, but we're about to die anyway.
       printf("TAU bootstrap heap exceeded.  Increase BOOTSTRAP_HEAP_SIZE in " __FILE__ " and try again.\n");
       fflush(stdout);
       exit(1);
     }
+    new_base = ptr + size;
   } while (!TAU_MEMWRAP_CAS(&bootstrap_base, &old_base, new_base));
 
   return (void*)ptr;
@@ -188,11 +191,23 @@ void bootstrap_free(void * ptr)
  * Wrapper enable/disable
  ********************************************************************/
 
+/* Per-thread memory-wrapper control state.
+ *   disabled       : lifecycle flag (1 = unarmed or permanently shut down,
+ *                    0 = armed for user allocation tracking).
+ *   suppress_depth : nesting counter (> 0 while inside TAU runtime routines,
+ *                    memory/puts wrappers, or async signal handlers).
+ * Wrapping is active only when both disabled == 0 and suppress_depth == 0. */
 typedef struct {
   int disabled;
+  int suppress_depth;
   int in_use;
   void * active_free_check;
 } memory_wrapper_tls_t;
+
+static inline int memory_wrapper_is_suppressed(memory_wrapper_tls_t const * state)
+{
+  return (state->disabled | state->suppress_depth) != 0;
+}
 
 #ifdef TAU_MULTITHREAD
 #define TAU_MEMWRAP_TLS_SLAB_SLOTS 256
@@ -218,6 +233,7 @@ static void memory_wrapper_tls_destroy(void * arg)
   memory_wrapper_tls_t * state = (memory_wrapper_tls_t*)arg;
   if (state) {
     state->disabled = 1;
+    state->suppress_depth = 0;
     state->active_free_check = NULL;
     TAU_MEMWRAP_STORE_REL(&state->in_use, 0);
   }
@@ -288,8 +304,9 @@ static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
   if (!state) {
     memory_wrapper_tls_t * existing;
     state = memory_wrapper_tls_alloc();
-    // Start disabled. TauInit will enable the wrapper when TAU initializes
+    // Start unarmed; TauInit / RtsLayer::RegisterThread arms the wrapper.
     state->disabled = 1;
+    state->suppress_depth = 0;
     state->active_free_check = NULL;
     /* If an async signal already installed flag_key on this thread while we
      * were allocating, release our extra slot and reuse the installed one. */
@@ -305,14 +322,30 @@ static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
   return state;
 }
 
+/* Async-signal-safe, allocation-free lookup of an already-installed TLS slot.
+ * Returns NULL when threading is not initialized or this thread has no slot
+ * (either unarmed or already torn down in pthread_exit). */
+static inline memory_wrapper_tls_t * memory_wrapper_tls_peek(void)
+{
+  if (!TAU_MEMWRAP_LOAD_ACQ(&multithread_initialized)) {
+    return NULL;
+  }
+  return (memory_wrapper_tls_t*)pthread_getspecific(flag_key);
+}
+
 int * memory_wrapper_disabled_flag(void)
 {
   return &memory_wrapper_tls_state()->disabled;
 }
 #else
 
-static memory_wrapper_tls_t memory_wrapper_process_state = { 1, 1, NULL };
+static memory_wrapper_tls_t memory_wrapper_process_state = { 1, 0, 1, NULL };
 static inline memory_wrapper_tls_t * memory_wrapper_tls_state(void)
+{
+  return &memory_wrapper_process_state;
+}
+
+static inline memory_wrapper_tls_t * memory_wrapper_tls_peek(void)
 {
   return &memory_wrapper_process_state;
 }
@@ -323,14 +356,56 @@ int * memory_wrapper_disabled_flag(void)
 }
 #endif
 
+/* Lifecycle enable: arm memory wrapping on the calling thread. Must only be
+ * called from normal (non-signal) context during TAU init or thread
+ * registration. Synchronizes suppress_depth with any enclosing insideTAU
+ * frames before clearing disabled so wrapping stays suppressed until those
+ * outer TAU scopes exit. */
 void memory_wrapper_enable(void)
 {
-  *memory_wrapper_disabled_flag() = 0;
+  memory_wrapper_tls_t * state;
+  if (Tau_global_getLightsOut()) {
+    return;
+  }
+  state = memory_wrapper_tls_state();
+  if (state->disabled) {
+    int depth = Tau_global_get_insideTAU();
+    if (depth > state->suppress_depth) {
+      state->suppress_depth = depth;
+    }
+    TAU_MEMWRAP_SIGNAL_FENCE();
+    state->disabled = 0;
+  }
 }
 
+/* Lifecycle disable: disarm memory wrapping on the calling thread (e.g., at
+ * shutdown or atexit). Does not allocate a TLS slot if none exists. */
 void memory_wrapper_disable(void)
 {
-  *memory_wrapper_disabled_flag() = 1;
+  memory_wrapper_tls_t * state = memory_wrapper_tls_peek();
+  if (state) {
+    state->disabled = 1;
+  }
+}
+
+/* Paired, async-signal-safe suppression nesting for insideTAU guards,
+ * wrappers, and signal handlers. Never allocates a TLS slot and never alters
+ * the lifecycle disabled flag, so exiting a nested scope or signal handler
+ * cannot re-enable a disarmed, unarmed, or exiting thread. */
+void memory_wrapper_push_suppress(void)
+{
+  memory_wrapper_tls_t * state = memory_wrapper_tls_peek();
+  if (state) {
+    ++state->suppress_depth;
+  }
+}
+
+void memory_wrapper_pop_suppress(void)
+{
+  memory_wrapper_tls_t * state = memory_wrapper_tls_peek();
+  if (state && state->suppress_depth > 0) {
+    --state->suppress_depth;
+  }
 }
 
 int memory_wrapper_init(void)
@@ -351,11 +426,13 @@ int memory_wrapper_init(void)
 #ifdef TAU_MULTITHREAD
   pthread_mutex_lock(&resolve_mutex);
   if (!TAU_MEMWRAP_LOAD_ACQ(&init)) {
+    Tau_memory_wrapper_register_suppression(memory_wrapper_push_suppress, memory_wrapper_pop_suppress);
     Tau_memory_wrapper_register(memory_wrapper_enable, memory_wrapper_disable);
     TAU_MEMWRAP_STORE_REL(&init, 1);
   }
   pthread_mutex_unlock(&resolve_mutex);
 #else
+  Tau_memory_wrapper_register_suppression(memory_wrapper_push_suppress, memory_wrapper_pop_suppress);
   Tau_memory_wrapper_register(memory_wrapper_enable, memory_wrapper_disable);
   TAU_MEMWRAP_STORE_REL(&init, 1);
 #endif
@@ -384,10 +461,19 @@ void * malloc_wrapper(size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return malloc_system(size);
-  } else {
-    return Tau_malloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return malloc_system(size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_malloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -404,14 +490,22 @@ void * calloc_wrapper(size_t count, size_t size)
     TAU_RESOLVE_SYSTEM_FN(calloc_t, calloc_system, get_system_calloc);
 
     if (!TAU_MEMWRAP_LOAD_ACQ(&calloc_system)) {
-      char * ptr = (char*)bootstrap_alloc(0, size*count);
-      char const * const end = ptr + size*count;
-      char * p = ptr;
-      while (p < end) {
-        *p = (char)0;
-        ++p;
+      /* Reject count * size overflow before calling bootstrap_alloc(). */
+      if (count != 0 && size > ((size_t)-1) / count) {
+        errno = ENOMEM;
+        return NULL;
       }
-      return (void *)ptr;
+      {
+        size_t const total = size * count;
+        char * ptr = (char*)bootstrap_alloc(0, total);
+        char const * const end = ptr + total;
+        char * p = ptr;
+        while (p < end) {
+          *p = (char)0;
+          ++p;
+        }
+        return (void *)ptr;
+      }
     }
 
     if (memory_wrapper_init()) {
@@ -421,10 +515,19 @@ void * calloc_wrapper(size_t count, size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return calloc_system(count, size);
-  } else {
-    return Tau_calloc(count, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return calloc_system(count, size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_calloc(count, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -450,17 +553,26 @@ void * realloc_wrapper(void * ptr, size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    if (ptr && TAU_MEMWRAP_LOAD_ACQ(&tau_memory_has_guarded_allocs) &&
-        !Tau_global_getLightsOut()) {
-      void * res = NULL;
-      if (Tau_memory_realloc_if_guarded(ptr, size, &res)) {
-        return res;
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      if (ptr && TAU_MEMWRAP_LOAD_ACQ(&tau_memory_has_guarded_allocs) &&
+          !Tau_global_getLightsOut()) {
+        void * res = NULL;
+        if (Tau_memory_realloc_if_guarded(ptr, size, &res)) {
+          return res;
+        }
       }
+      return realloc_system(ptr, size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_realloc(ptr, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
     }
-    return realloc_system(ptr, size);
-  } else {
-    return Tau_realloc(ptr, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
   }
 }
 
@@ -531,7 +643,7 @@ void free_wrapper(void * ptr)
 
   {
     memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
-    if (tls->disabled) {
+    if (memory_wrapper_is_suppressed(tls)) {
       if (is_bootstrap(ptr)) {
         bootstrap_free(ptr);
       } else if (ptr == tls->active_free_check) {
@@ -547,6 +659,8 @@ void free_wrapper(void * ptr)
       }
     } else {
       int handled;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
       tls->active_free_check = ptr;
       handled = Tau_memory_wrapper_free(ptr, free_system, &tls->active_free_check);
       tls->active_free_check = NULL;
@@ -557,6 +671,8 @@ void free_wrapper(void * ptr)
           free_system(ptr);
         }
       }
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
     }
   }
 }
@@ -584,10 +700,19 @@ void * memalign_wrapper(size_t alignment, size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return memalign_system(alignment, size);
-  } else {
-    return Tau_memalign(alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return memalign_system(alignment, size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_memalign(alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -614,10 +739,19 @@ int posix_memalign_wrapper(void ** ptr, size_t alignment, size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return posix_memalign_system(ptr, alignment, size);
-  } else {
-    return Tau_posix_memalign(ptr, alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return posix_memalign_system(ptr, alignment, size);
+    } else {
+      int res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_posix_memalign(ptr, alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -643,10 +777,19 @@ void * valloc_wrapper(size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return valloc_system(size);
-  } else {
-    return Tau_valloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return valloc_system(size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_valloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -673,10 +816,19 @@ void * pvalloc_wrapper(size_t size)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return pvalloc_system(size);
-  } else {
-    return Tau_pvalloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return pvalloc_system(size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_pvalloc(size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
   }
 }
 
@@ -705,14 +857,19 @@ int puts_wrapper(const char *s)
     TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
   }
 
-  if (*memory_wrapper_disabled_flag()) {
-    return puts_system(s);
-  } else {
-    int ret;
-    memory_wrapper_disable();
-    ret = puts_system(s);
-    memory_wrapper_enable();
-    return ret;
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return puts_system(s);
+    } else {
+      int ret;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      ret = puts_system(s);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return ret;
+    }
   }
 }
 

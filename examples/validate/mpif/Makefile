@@ -7,9 +7,6 @@
 #*    Advanced Computing Laboratory, Los Alamos National Laboratory        **
 #****************************************************************************
  
-include ../../../include/Makefile 
-include ../../Makefile
-
 .SUFFIXES : .f90 
 
 include $(TAU_TEST_MAKEFILE)

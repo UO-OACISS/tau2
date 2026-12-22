@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <mutex>
 
-extern "C" void Tau_metadata_task(char *name, const char* value, int tid);
+extern "C" void Tau_metadata_task(const char *name, const char* value, int tid);
 
 #define uint32_t unsigned int
 
