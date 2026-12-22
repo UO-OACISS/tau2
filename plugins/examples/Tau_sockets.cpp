@@ -22,7 +22,7 @@ static std::unordered_map<int, tau::plugins::HostInfo> hosts;
 // Server side C/C++ program to demonstrate Socket programming
 void tau::plugins::Sockets::Run(int rank, tau::plugins::CallbackFunctionType * cb)
 {
-    tau::plugins::ScopedTimer(__func__);
+    tau::plugins::ScopedTimer scoped_timer(__func__);
     int server_fd, new_socket, valread;
     struct sockaddr_in address;
     int opt = 1;
@@ -70,7 +70,7 @@ void tau::plugins::Sockets::Run(int rank, tau::plugins::CallbackFunctionType * c
         if (valread > 0) {
             //printf("%s\n",buffer ); fflush(stdout);
             // null message means exit.
-            tau::plugins::ScopedTimer("Processing Remote Request");
+            tau::plugins::ScopedTimer request_timer("Processing Remote Request");
             if (strlen(buffer) == 0) {
                 const char * reply = "Exiting.";
                 send(new_socket , reply , strlen(reply) , 0 );

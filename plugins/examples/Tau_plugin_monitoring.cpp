@@ -1652,7 +1652,7 @@ void read_config_file(void) {
 }
 
 int Tau_plugin_dump_monitoring(Tau_plugin_event_dump_data_t* data) {
-    tau::plugins::ScopedTimer(__func__);
+    tau::plugins::ScopedTimer scoped_timer(__func__);
     //printf("Monitoring Component PLUGIN %s\n", __func__);
     // take a reading...
     read_components();

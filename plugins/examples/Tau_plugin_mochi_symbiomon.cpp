@@ -93,7 +93,7 @@ char *_program_name()
 }
 
 void Tau_dump_mochi_metadata() {
-    tau::plugins::ScopedTimer(__func__);
+    tau::plugins::ScopedTimer scoped_timer(__func__);
     int tid = RtsLayer::myThread();
     int nodeid = TAU_PROFILE_GET_NODE();
     for (MetaDataRepo::iterator it = Tau_metadata_getMetaData(tid).begin();
@@ -320,7 +320,7 @@ void Tau_plugin_mochi_write_variables() {
 int Tau_plugin_mochi_dump(Tau_plugin_event_dump_data_t* data) {
     if (!enabled) return 0;
     TAU_VERBOSE("TAU PLUGIN MOCHI: dump\n");
-    tau::plugins::ScopedTimer(__func__);
+    tau::plugins::ScopedTimer scoped_timer(__func__);
 
     if (!initialized) {
         Tau_plugin_mochi_init_mochi();
