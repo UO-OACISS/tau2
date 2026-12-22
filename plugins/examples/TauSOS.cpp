@@ -738,7 +738,6 @@ bool Tau_SOS_contains(std::set<std::string>& myset,
 }
 
 void TAU_SOS_pack_profile() {
-    Tau_global_incr_insideTAU();
     // get the most up-to-date profile information
     TauProfiler_updateAllIntermediateStatistics();
     TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");
@@ -876,6 +875,7 @@ void TAU_SOS_send_data(bool finalizing) {
         fprintf(stderr, "ERROR! No SOS runtime found, did you initialize?\n");
         return;
     }
+    Tau_global_incr_insideTAU();
     // Do we have a pub handle?
     if (tau_sos_pub == NULL) {
         TAU_VERBOSE("[TAU_SOS_send_data]:  RtsLayer::LockDB()\n");

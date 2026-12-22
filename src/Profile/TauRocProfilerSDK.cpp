@@ -240,6 +240,10 @@ bool stream_stack_empty()
 
 void tau_rocsdk_kernel_process( uint64_t cur_stream, rocprofiler_callback_tracing_kernel_dispatch_data_t kd_data)
 {
+  // Callback may run on an auxiliary rocprofiler thread or an application thread;
+  // guard the full call so insideTAU stays balanced across all exits.
+  TauInternalFunctionGuard protects_this_function;
+
   std::string task_name = demangle_kernel_rocprofsdk(
                             client_kernels.at(kd_data.dispatch_info.kernel_id).kernel_name, 1);
 
@@ -259,7 +263,6 @@ void tau_rocsdk_kernel_process( uint64_t cur_stream, rocprofiler_callback_tracin
   }
   else
   {
-    Tau_global_incr_insideTAU();
     TAU_CREATE_TASK(taskid);
     streamid_queueid_map[{cur_stream, cur_agent}] = taskid;
     Tau_rocprofsdk_synchronized_gpu_timestamp(taskid, start_ts);

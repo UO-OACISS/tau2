@@ -84,6 +84,7 @@ void dump_summary() {
         printf("%8lu %10lu %10lu %.60s\n", t._calls, t._inclusive/1000, t._exclusive/1000, t._name.c_str());
         if (++index > 5) break;
     }
+    Tau_global_decr_insideTAU();
 }
 
 int Tau_plugin_event_pre_end_of_execution(Tau_plugin_event_pre_end_of_execution_data_t *data) {

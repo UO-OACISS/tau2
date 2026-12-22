@@ -419,7 +419,7 @@ int WriteBufferRecords(const rocprofiler_record_header_t *begin,
 
     while (begin < end) {
       if (!begin)
-        return 0;
+        break;
       switch (begin->kind) {
         case ROCPROFILER_PROFILER_RECORD:
         {

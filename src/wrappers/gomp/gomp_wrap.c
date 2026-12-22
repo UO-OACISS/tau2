@@ -271,7 +271,6 @@ bool  GOMP_loop_runtime_start(long a1, long a2, long a3, long * a4, long * a5)  
 #endif
 
 /**********************************************************
-    Tau_global_incr_insideTAU();
   GOMP_loop_ordered_static_start
  **********************************************************/
 
@@ -405,6 +404,7 @@ bool  GOMP_loop_runtime_next(long * a1, long * a2)  {
  **********************************************************/
 
 bool  GOMP_loop_ordered_static_next(long * a1, long * a2)  {
+    Tau_global_incr_insideTAU();
     static GOMP_loop_ordered_static_next_p GOMP_loop_ordered_static_next_h = NULL;
     if (GOMP_loop_ordered_static_next_h == NULL) {
         GOMP_loop_ordered_static_next_h = (GOMP_loop_ordered_static_next_p)get_system_function_handle("GOMP_loop_ordered_static_next",(void*)GOMP_loop_ordered_static_next);

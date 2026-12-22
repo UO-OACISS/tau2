@@ -441,6 +441,7 @@ class adios {
 };
 
 void adios::initialize() {
+    Tau_global_incr_insideTAU();
 #if TAU_MPI
     // Get the rank and size in the original communicator
     int world_rank, world_size;
@@ -453,7 +454,6 @@ void adios::initialize() {
     if (thePluginOptions().env_one_file) {
         PMPI_Comm_dup(MPI_COMM_WORLD, &adios_comm);
     }
-    Tau_global_incr_insideTAU();
     if (thePluginOptions().env_config_file != "") {
         // if not using one file, we don't need MPI in ADIOS2
         if (!thePluginOptions().env_one_file) {
