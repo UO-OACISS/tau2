@@ -3,6 +3,7 @@
 
 #include <stdlib.h> 
 #include <string.h> 
+#include <string>
 #include <thread>
 
 namespace tau {
