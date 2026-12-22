@@ -380,10 +380,11 @@ static std::mutex & TheExternalRangeMapMutex() {
 /* This structure holds the per-thread data for managing sampling results */
 
 struct tau_sampling_flags {
-  /* Sample processing enabled/disabled */
-  int samplingEnabled;
+  /* Sample processing enabled/disabled (atomic for cross-thread deferred
+   * init/finalization and async-signal visibility). */
+  std::atomic<int> samplingEnabled;
   /* Sample processing suspended/resumed */
-  int suspendSampling;
+  std::atomic<int> suspendSampling;
   long long numSamples;
   long long samplesDroppedTau;
   long long samplesDroppedSuspended;
@@ -402,6 +403,19 @@ struct tau_sampling_flags {
     
   };
 };
+
+/* Per-thread flag indicating that the calling thread is inside an EBS
+ * sampling signal handler (itimer/POSIX timer or PAPI overflow). Queried by
+ * metric backends and shared lookups to take strictly non-blocking,
+ * allocation-free paths during signal delivery. Materialized on thread
+ * sampling setup so the first access does not occur inside a signal handler. */
+static thread_local volatile sig_atomic_t tau_in_sampling_handler = 0;
+
+/* Trivial per-thread teardown latch (no destructor, so its storage outlives
+ * non-trivial C++ thread_local destructors). Set once thread TLS teardown
+ * begins so late SIGPROF interrupts during pthread_exit / tcache shutdown
+ * return immediately without touching TLS caches or heap state. */
+static thread_local volatile sig_atomic_t tau_sampling_thread_exiting = 0;
 
 /* depending on the compiler support, use the fastest solution */
 
@@ -429,17 +443,41 @@ static std::mutex & TheSamplingFlagsMapMutex() {
     static std::mutex sampling_flags_map_mutex;
     return sampling_flags_map_mutex;
 }
-// thread local storage 
 
+/* Per-thread fast-path cache for the calling thread's flags and TAU tid.
+ * Populated in normal context (Tau_sampling_init / Tau_sampling_defer_init)
+ * before arming timers so async signal handlers never acquire
+ * TheSamplingFlagsMapMutex() or allocate heap memory. */
+static thread_local struct tau_sampling_flags * tls_sampling_flags_cache = NULL;
+static thread_local int tls_sampling_flags_tid = -1;
+
+struct TauSamplingThreadTeardownGuard {
+    void touch() {}
+    ~TauSamplingThreadTeardownGuard() {
+        tau_sampling_thread_exiting = 1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        struct tau_sampling_flags * cached = tls_sampling_flags_cache;
+        if (cached != NULL) {
+            cached->samplingEnabled.store(0, std::memory_order_release);
+            tls_sampling_flags_cache = NULL;
+            tls_sampling_flags_tid = -1;
+        }
+    }
+};
+static thread_local TauSamplingThreadTeardownGuard tau_sampling_teardown_guard;
 
 struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
-    const int myThread = RtsLayer::myThread();
-    static thread_local struct tau_sampling_flags * local_cache = NULL;
+    const int myThread = RtsLayer::unsafeThreadId();
 
     // If asking for my own thread's flags, and we've already cached it locally,
     // return the cached value.
-    if(tid == myThread && local_cache != NULL) {
-        return local_cache;
+    if (tid == myThread && tls_sampling_flags_cache != NULL && tls_sampling_flags_tid == tid) {
+        return tls_sampling_flags_cache;
+    }
+
+    // Never acquire a mutex or allocate heap memory from an async signal handler.
+    if (tau_in_sampling_handler) {
+        return NULL;
     }
 
     // Otherwise, check the map
@@ -447,7 +485,7 @@ struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
     tau_sampling_flagsMap & flagsMap = tau_sampling_tls_flags_map();
     auto it = flagsMap.find(tid);
     struct tau_sampling_flags * result;
-    if(it == flagsMap.end()) {
+    if (it == flagsMap.end()) {
         // Not in map; create and store
         result = new struct tau_sampling_flags();
         flagsMap[tid] = result;
@@ -456,15 +494,26 @@ struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
         result = it->second;
     }
 
-    if(tid == myThread){
-        local_cache = result;
+    if (tid == myThread) {
+        tls_sampling_flags_cache = result;
+        tls_sampling_flags_tid = tid;
     }
 
     return result;
 }
 
 struct tau_sampling_flags *tau_sampling_flags(void) {
-    return tau_sampling_flags_by_tid(RtsLayer::myThread());
+    return tau_sampling_flags_by_tid(RtsLayer::unsafeThreadId());
+}
+
+static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid) {
+    struct tau_sampling_flags * flags = tls_sampling_flags_cache;
+    int tid = tls_sampling_flags_tid;
+    if (flags == NULL || tid < 0) {
+        return NULL;
+    }
+    *out_tid = tid;
+    return flags;
 }
 
 #elif defined(TAU_USE_DTLS)
@@ -472,19 +521,36 @@ struct tau_sampling_flags *tau_sampling_flags(void) {
 __declspec(thread) struct tau_sampling_flags tau_sampling_tls_flags;
 static inline struct tau_sampling_flags *tau_sampling_flags(void)
 { return &tau_sampling_tls_flags; }
+static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid)
+{
+    *out_tid = RtsLayer::unsafeLocalThreadId();
+    return &tau_sampling_tls_flags;
+}
 #elif defined(TAU_USE_PGS)
 // pthread specific
 pthread_key_t tau_sampling_tls_key;
 static inline struct tau_sampling_flags *tau_sampling_flags(void)
 { return (struct tau_sampling_flags*)(pthread_getspecific(tau_sampling_tls_key)); }
+static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid)
+{
+    struct tau_sampling_flags * flags = (struct tau_sampling_flags*)(pthread_getspecific(tau_sampling_tls_key));
+    if (flags == NULL) {
+        return NULL;
+    }
+    *out_tid = RtsLayer::unsafeLocalThreadId();
+    return flags;
+}
 #else
 // worst case - vector of flags, one for each thread.
+static std::mutex & TheSamplingFlagsListMutex() {
+    static std::mutex sampling_flags_list_mutex;
+    return sampling_flags_list_mutex;
+}
 struct tau_sampling_flagsList : vector<tau_sampling_flags*> {
     tau_sampling_flagsList(){
-         //printf("Creating tau_sampling_tls_flags at %p\n", this);
+         (void)TheSamplingFlagsListMutex();
       }
      virtual ~tau_sampling_flagsList(){
-         //printf("Destroying tau_sampling_tls_flags at %p, with size %ld\n", this, this->size());
          Tau_destructor_trigger();
      }
    };
@@ -494,13 +560,36 @@ static tau_sampling_flagsList & tau_sampling_tls_flags(){
 }
 static inline struct tau_sampling_flags *tau_sampling_flags(void)
 { 
-    int tid = Tau_get_local_tid();
-    while(tau_sampling_tls_flags().size()<=tid){
-        RtsLayer::LockDB();
-		tau_sampling_tls_flags().push_back(new struct tau_sampling_flags());
-        RtsLayer::UnLockDB();
-	}
-    return tau_sampling_tls_flags()[tid]; }
+    int tid = RtsLayer::unsafeLocalThreadId();
+    if (tid < 0) {
+        return NULL;
+    }
+    if (tau_in_sampling_handler) {
+        std::unique_lock<std::mutex> guard(TheSamplingFlagsListMutex(), std::try_to_lock);
+        if (!guard.owns_lock() || (size_t)tid >= tau_sampling_tls_flags().size()) {
+            return NULL;
+        }
+        return tau_sampling_tls_flags()[tid];
+    }
+    std::lock_guard<std::mutex> guard(TheSamplingFlagsListMutex());
+    while (tau_sampling_tls_flags().size() <= (size_t)tid) {
+        tau_sampling_tls_flags().push_back(new struct tau_sampling_flags());
+    }
+    return tau_sampling_tls_flags()[tid];
+}
+static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid)
+{
+    int tid = RtsLayer::unsafeLocalThreadId();
+    if (tid < 0) {
+        return NULL;
+    }
+    std::unique_lock<std::mutex> guard(TheSamplingFlagsListMutex(), std::try_to_lock);
+    if (!guard.owns_lock() || (size_t)tid >= tau_sampling_tls_flags().size()) {
+        return NULL;
+    }
+    *out_tid = tid;
+    return tau_sampling_tls_flags()[tid];
+}
 #endif
 
 #ifndef TAU_USE_TLS
@@ -512,40 +601,66 @@ struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
 }
 #endif //!TAU_USE_TLS
 
-struct sampThrInit:vector<bool>{
-        sampThrInit(){
-         //printf("Creating tau_sampling_tls_flags at %p\n", this);
-      }
-     virtual ~sampThrInit(){
-         //printf("Destroying tau_sampling_tls_flags at %p, with size %ld\n", this, this->size());
-         Tau_destructor_trigger();
-     }
+static std::mutex & TheSamplingThrInitMutex() {
+    static std::mutex sampling_thr_init_mutex;
+    return sampling_thr_init_mutex;
+}
+/* Use byte elements rather than std::vector<bool> so concurrent threads cannot
+ * corrupt adjacent bits or write into a freed bitset buffer across growth. */
+struct sampThrInit : vector<uint8_t> {
+    sampThrInit() {
+        (void)TheSamplingThrInitMutex();
+    }
+    virtual ~sampThrInit() {
+        Tau_destructor_trigger();
+    }
 };
-static sampThrInit & samplingThrInitialized(){
+static sampThrInit & samplingThrInitialized() {
     static sampThrInit theSamplingThrInitializedList;
     return theSamplingThrInitializedList;
 }
-void checkSampThrInitVector(int tid){
-	while(samplingThrInitialized().size()<=tid){
-        RtsLayer::LockDB();
-		samplingThrInitialized().push_back(false);
-        RtsLayer::UnLockDB();
-	}
+static thread_local int tls_sampling_init_tid = -1;
+static thread_local uint8_t tls_sampling_init_val = 0;
+
+static inline bool getSamplingThrInitialized(int tid) {
+    if (tid < 0) {
+        return false;
+    }
+    if (tls_sampling_init_tid == tid && tls_sampling_init_val) {
+        return true;
+    }
+    std::lock_guard<std::mutex> guard(TheSamplingThrInitMutex());
+    sampThrInit & vec = samplingThrInitialized();
+    bool val = ((size_t)tid < vec.size()) ? (vec[tid] != 0) : false;
+    if (val && tid == RtsLayer::unsafeThreadId()) {
+        tls_sampling_init_tid = tid;
+        tls_sampling_init_val = 1;
+    }
+    return val;
 }
-static inline bool getSamplingThrInitialized(int tid){
-    checkSampThrInitVector(tid);
-	return samplingThrInitialized()[tid];
-}
-static inline void setSamplingThrInitialized(int tid, bool value){
-    checkSampThrInitVector(tid);
-	samplingThrInitialized()[tid]=value;
+static inline void setSamplingThrInitialized(int tid, bool value) {
+    if (tid < 0) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> guard(TheSamplingThrInitMutex());
+        sampThrInit & vec = samplingThrInitialized();
+        if ((size_t)tid >= vec.size()) {
+            vec.resize((size_t)tid + 1, 0);
+        }
+        vec[tid] = value ? 1 : 0;
+    }
+    if (tid == RtsLayer::unsafeThreadId()) {
+        tls_sampling_init_tid = tid;
+        tls_sampling_init_val = value ? 1 : 0;
+    }
 }
 
 /* The trace for this node, mulithreaded execution currently not supported */
 //FILE *ebsTrace[TAU_MAX_THREADS] = { NULL };
 
 /* we need a process-wide flag for disabling sampling at program exit. */
-int collectingSamples = 0;
+static std::atomic<int> collectingSamples{0};
 
 // When we register our signal handler, we have to save any existing handler,
 // so that we can call it when we are done.
@@ -669,17 +784,24 @@ unsigned long get_pc(void *p)
 
 extern "C" FILE* Tau_sampling_get_ebsTrace()
 {
-  return tau_sampling_flags()->ebsTrace;
+  struct tau_sampling_flags *flags = tau_sampling_flags();
+  return flags ? flags->ebsTrace : NULL;
 }
 
 extern "C" void Tau_sampling_suspend(int tid)
-{  
-    tau_sampling_flags_by_tid(tid)->suspendSampling = 1;
+{
+  struct tau_sampling_flags *flags = tau_sampling_flags_by_tid(tid);
+  if (flags) {
+    flags->suspendSampling.store(1, std::memory_order_release);
+  }
 }
 
 extern "C" void Tau_sampling_resume(int tid)
 {
-    tau_sampling_flags_by_tid(tid)->suspendSampling = 0;
+  struct tau_sampling_flags *flags = tau_sampling_flags_by_tid(tid);
+  if (flags) {
+    flags->suspendSampling.store(0, std::memory_order_release);
+  }
 }
 
 extern "C" void Tau_sampling_timer_pause() {
@@ -894,7 +1016,8 @@ void Tau_sampling_outputTraceDefinitions(int tid)
 
 }
 
-void Tau_sampling_handle_sampleTrace(void *pc, ucontext_t *context, int tid)
+void Tau_sampling_handle_sampleTrace(void *pc, ucontext_t *context, int tid,
+                                     struct tau_sampling_flags *flags)
 {
 
 #ifdef TAU_USE_HPCTOOLKIT
@@ -909,7 +1032,7 @@ void Tau_sampling_handle_sampleTrace(void *pc, ucontext_t *context, int tid)
   TauSamplingRecord theRecord;
   Profiler *profiler = TauInternal_CurrentProfiler(tid);
   if (profiler == NULL) {
-    tau_sampling_flags()->samplesDroppedNoTimer++;
+    flags->samplesDroppedNoTimer++;
     return;
   }
 
@@ -1730,14 +1853,15 @@ void Tau_sampling_finalizeProfile(int tid)
   }
 }
 
-void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
+void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid,
+                                       struct tau_sampling_flags *flags) {
 
   Profiler * profiler = TauInternal_CurrentProfiler(tid);
   if (profiler == NULL) {
     /* Drop samples arriving before the top-level timer is active (or after
      * teardown); creating a top-level timer requires non-recursive mutexes
      * and heap allocation, which are unsafe in signal context. */
-    tau_sampling_flags()->samplesDroppedNoTimer++;
+    flags->samplesDroppedNoTimer++;
     return;
   }
 
@@ -1770,7 +1894,7 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
   }
 
   if (samplingContext == NULL) {
-    tau_sampling_flags()->samplesDroppedNoTimer++;
+    flags->samplesDroppedNoTimer++;
     return;
   }
 
@@ -1784,13 +1908,13 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
   int ebsPeriod = TauEnv_get_ebs_period();
   //printf("tid = %d, period = %d\n", tid, ebsPeriod); fflush(stdout);
   for (int i = 0; i < Tau_Global_numCounters; i++) {
-    //printf("tid = %d, sampling previousTimestamp = %llu, period = %d\n", tid, tau_sampling_flags()->previousTimestamp[i], ebsPeriod); fflush(stdout);
+    //printf("tid = %d, sampling previousTimestamp = %llu, period = %d\n", tid, flags->previousTimestamp[i], ebsPeriod); fflush(stdout);
     /*
-     if (tau_sampling_flags()->previousTimestamp[i] == 0) {
+     if (flags->previousTimestamp[i] == 0) {
      // "We don't believe you!". Should only happen for non EBS_SOURCE
      // metrics. Hypothesis - the first sample would find the
      // previousTimestamp for events unset.
-     tau_sampling_flags()->previousTimestamp[i] == profiler->StartTime[i];
+     flags->previousTimestamp[i] == profiler->StartTime[i];
      }
      */
     if ((ebsSourceMetricIndex == i) && (values[i] < ebsPeriod)) {
@@ -1798,18 +1922,18 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
       // Hypothesis: Triggering PAPI overflows resets the values to 0.
       //             (or close to 0).
       deltaValues[i] = ebsPeriod;
-      tau_sampling_flags_by_tid(tid)->previousTimestamp[i] += ebsPeriod;
+      flags->previousTimestamp[i] += ebsPeriod;
     } else {
-      deltaValues[i] = values[i] - tau_sampling_flags_by_tid(tid)->previousTimestamp[i];
+      deltaValues[i] = values[i] - flags->previousTimestamp[i];
        /*
        fprintf(stderr, "[%s] tid=%d ctr=%d, Delta computed as %f minus %lld = %f\n",
        samplingContext->GetName(),
        tid, i,
-       values[i], tau_sampling_flags()->previousTimestamp[i], deltaValues[i]);
+       values[i], flags->previousTimestamp[i], deltaValues[i]);
        */
-      tau_sampling_flags_by_tid(tid)->previousTimestamp[i] = values[i];
+      flags->previousTimestamp[i] = values[i];
     }
-    //printf("tid = %d, sampling previousTimestamp = %llu, period = %d\n", tid, tau_sampling_flags()->previousTimestamp[i], ebsPeriod); fflush(stdout);
+    //printf("tid = %d, sampling previousTimestamp = %llu, period = %d\n", tid, flags->previousTimestamp[i], ebsPeriod); fflush(stdout);
   }
   //printf("tid = %d, Delta = %f, period = %d\n", tid, deltaValues[0], ebsPeriod); fflush(stdout);
 #if defined(TAU_OPENMP) && !defined(TAU_USE_OMPT_TR6) && !defined(TAU_USE_OMPT_TR7) && !defined(TAU_USE_OMPT_5_0)
@@ -1824,7 +1948,7 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
       // the OpenMP Collector API initialization.
       FunctionInfo *stateContext = Tau_create_thread_state_if_necessary_string(*state_name);
       if (!stateContext->addPcSample(pcStack, tid, deltaValues)) {
-        tau_sampling_flags()->samplesDroppedAlloc++;
+        flags->samplesDroppedAlloc++;
       }
     }
 #else
@@ -1836,19 +1960,19 @@ void Tau_sampling_handle_sampleProfile(void *pc, ucontext_t *context, int tid) {
       // the OpenMP Collector API initialization.
       FunctionInfo *stateContext = Tau_create_thread_state_if_necessary_string(gTauOmpStates(thread_state));
       if (!stateContext->addPcSample(pcStack, tid, deltaValues)) {
-        tau_sampling_flags()->samplesDroppedAlloc++;
+        flags->samplesDroppedAlloc++;
       }
     }
 #endif
   } else {
     if (!samplingContext->addPcSample(pcStack, tid, deltaValues)) {
-      tau_sampling_flags()->samplesDroppedAlloc++;
+      flags->samplesDroppedAlloc++;
     }
   }
 #else
   // also do the regular context!
   if (!samplingContext->addPcSample(pcStack, tid, deltaValues)) {
-    tau_sampling_flags()->samplesDroppedAlloc++;
+    flags->samplesDroppedAlloc++;
   }
 #endif
 }
@@ -1924,13 +2048,14 @@ int Tau_sampling_event_stop(int tid, double *stopTime)
   TauInternalFunctionGuard protects_this_function;
 
   if(getSamplingThrInitialized(tid)) {
-    tau_sampling_flags_by_tid(tid)->samplingEnabled = 0;
+    struct tau_sampling_flags *flags = tau_sampling_flags_by_tid(tid);
+    flags->samplingEnabled.store(0, std::memory_order_relaxed);
 
     Profiler *profiler = TauInternal_CurrentProfiler(tid);
 
     if (TauEnv_get_tracing()) {
         if (!profiler->needToRecordStop) {
-        tau_sampling_flags_by_tid(tid)->samplingEnabled = 1;
+        flags->samplingEnabled.store(1, std::memory_order_release);
         return 0;
         }
         Tau_sampling_outputTraceStop(tid, profiler, stopTime);
@@ -1940,7 +2065,7 @@ int Tau_sampling_event_stop(int tid, double *stopTime)
         Tau_sampling_eventStopProfile(tid, profiler, stopTime);
     }
 
-    tau_sampling_flags_by_tid(tid)->samplingEnabled = 1;
+    flags->samplingEnabled.store(1, std::memory_order_release);
   }
 #endif
   return 0;
@@ -1949,13 +2074,6 @@ int Tau_sampling_event_stop(int tid, double *stopTime)
 /*********************************************************************
  * Sample Handling
  ********************************************************************/
-/* Per-thread flag indicating that the calling thread is inside an EBS
- * sampling signal handler (itimer/POSIX timer or PAPI overflow). Queried by
- * metric backends such as PapiLayer to take strictly non-blocking,
- * allocation-free paths during signal delivery. Materialized on thread
- * sampling setup so the first access does not occur inside a signal handler. */
-static thread_local volatile sig_atomic_t tau_in_sampling_handler = 0;
-
 extern "C" int Tau_sampling_in_handler(void)
 {
   return tau_in_sampling_handler ? 1 : 0;
@@ -1963,6 +2081,10 @@ extern "C" int Tau_sampling_in_handler(void)
 
 void Tau_sampling_handle_sample(void *pc, ucontext_t *context)
 {
+  if (!collectingSamples.load(std::memory_order_acquire) || tau_sampling_thread_exiting) {
+    return;
+  }
+
   struct SamplingHandlerGuard {
     sig_atomic_t prev;
     SamplingHandlerGuard() : prev(tau_in_sampling_handler) {
@@ -1973,38 +2095,38 @@ void Tau_sampling_handle_sample(void *pc, ucontext_t *context)
     }
   } handler_guard;
 
-  if (collectingSamples) {
-    int tid = Tau_get_local_tid();
-	//printf("%d SAMPLE: %p\n", tid, pc);
-    if (tau_sampling_flags()->samplingEnabled) {
-      tau_sampling_flags()->numSamples++;
+  int tid = -1;
+  struct tau_sampling_flags *flags = tau_sampling_get_handler_flags(&tid);
+  if (flags == NULL || !flags->samplingEnabled.load(std::memory_order_acquire)) {
+    return;
+  }
 
-      // Exclude TAU from sampling
-      if ((Tau_global_get_insideTAU() > 0) && (!TauEnv_get_ebs_enabled_tau())) {
-        tau_sampling_flags()->samplesDroppedTau++;
-        return;
-      }
+  flags->numSamples++;
 
-      if (tau_sampling_flags()->suspendSampling) {
-        tau_sampling_flags()->samplesDroppedSuspended++;
-        return;
-      }
+  // Exclude TAU from sampling
+  if ((Tau_global_get_insideTAU() > 0) && (!TauEnv_get_ebs_enabled_tau())) {
+    flags->samplesDroppedTau++;
+    return;
+  }
 
-      // disable sampling until we handle this sample
-      {
-        TauInternalFunctionGuard protects_this_region;
-        tau_sampling_flags()->suspendSampling = 1;
-        if (TauEnv_get_tracing()) {
-          Tau_sampling_handle_sampleTrace(pc, context, tid);
-        }
+  if (flags->suspendSampling.load(std::memory_order_acquire)) {
+    flags->samplesDroppedSuspended++;
+    return;
+  }
 
-        if (TauEnv_get_profiling()) {
-          Tau_sampling_handle_sampleProfile(pc, context, tid);
-        }
-        tau_sampling_flags()->suspendSampling = 0;
-      } // insideTAU
-    } // samplingEnabled
-  } // collectingSamples
+  // disable sampling until we handle this sample
+  {
+    TauInternalFunctionGuard protects_this_region;
+    flags->suspendSampling.store(1, std::memory_order_relaxed);
+    if (TauEnv_get_tracing()) {
+      Tau_sampling_handle_sampleTrace(pc, context, tid, flags);
+    }
+
+    if (TauEnv_get_profiling()) {
+      Tau_sampling_handle_sampleProfile(pc, context, tid, flags);
+    }
+    flags->suspendSampling.store(0, std::memory_order_relaxed);
+  } // insideTAU
 }
 
 extern "C" void TauMetrics_internal_alwaysSafeToGetMetrics(int tid, double values[]);
@@ -2083,7 +2205,11 @@ int Tau_sampling_init(int tid, pid_t pid)
   /* Materialize per-thread signal-handler TLS caches in normal context before
    * arming any timer to avoid lazy TLS allocation or mutex waits in SIGPROF. */
   tau_in_sampling_handler = 0;
+  tau_sampling_thread_exiting = 0;
   if (pid == 0) {
+#ifdef TAU_USE_TLS
+    tau_sampling_teardown_guard.touch();
+#endif
     (void)TauInternal_CurrentProfiler(tid);
     Tau_MemMgr_initThread(tid);
   }
@@ -2108,34 +2234,32 @@ int Tau_sampling_init(int tid, pid_t pid)
 #if defined(TAU_USE_PGS)
   static pthread_once_t key_initialized = PTHREAD_ONCE_INIT;
   pthread_once(&key_initialized, Tau_init_pgs_sampling_flags);
-  struct tau_sampling_flags *tau_sampling_tls_flags = (struct tau_sampling_flags*)malloc(sizeof(struct tau_sampling_flags));
-  tau_sampling_tls_flags->samplingEnabled = 0;
-  tau_sampling_tls_flags->suspendSampling = 0;
-  tau_sampling_tls_flags->numSamples = 0;
-  tau_sampling_tls_flags->samplesDroppedTau = 0;
-  tau_sampling_tls_flags->samplesDroppedSuspended = 0;
-  tau_sampling_tls_flags->samplesDroppedNoTimer = 0;
-  tau_sampling_tls_flags->samplesDroppedAlloc = 0;
-  tau_sampling_tls_flags->ebsTrace = NULL;
+  struct tau_sampling_flags *tau_sampling_tls_flags = new struct tau_sampling_flags();
   pthread_setspecific(tau_sampling_tls_key, tau_sampling_tls_flags);
 #elif defined(TAU_USE_TLS)
-  tau_sampling_flags_by_tid(tid)->samplingEnabled = 0;
-  tau_sampling_flags_by_tid(tid)->suspendSampling = 0;
-  tau_sampling_flags_by_tid(tid)->numSamples = 0;
-  tau_sampling_flags_by_tid(tid)->samplesDroppedTau = 0;
-  tau_sampling_flags_by_tid(tid)->samplesDroppedSuspended = 0;
-  tau_sampling_flags_by_tid(tid)->samplesDroppedNoTimer = 0;
-  tau_sampling_flags_by_tid(tid)->samplesDroppedAlloc = 0;
-  tau_sampling_flags_by_tid(tid)->ebsTrace = NULL;
+  {
+    struct tau_sampling_flags *flags = tau_sampling_flags_by_tid(tid);
+    flags->samplingEnabled.store(0, std::memory_order_relaxed);
+    flags->suspendSampling.store(0, std::memory_order_relaxed);
+    flags->numSamples = 0;
+    flags->samplesDroppedTau = 0;
+    flags->samplesDroppedSuspended = 0;
+    flags->samplesDroppedNoTimer = 0;
+    flags->samplesDroppedAlloc = 0;
+    flags->ebsTrace = NULL;
+  }
 #else
-  tau_sampling_flags()->samplingEnabled = 0;
-  tau_sampling_flags()->suspendSampling = 0;
-  tau_sampling_flags()->numSamples = 0;
-  tau_sampling_flags()->samplesDroppedTau = 0;
-  tau_sampling_flags()->samplesDroppedSuspended = 0;
-  tau_sampling_flags()->samplesDroppedNoTimer = 0;
-  tau_sampling_flags()->samplesDroppedAlloc = 0;
-  tau_sampling_flags()->ebsTrace = NULL;
+  {
+    struct tau_sampling_flags *flags = tau_sampling_flags();
+    flags->samplingEnabled.store(0, std::memory_order_relaxed);
+    flags->suspendSampling.store(0, std::memory_order_relaxed);
+    flags->numSamples = 0;
+    flags->samplesDroppedTau = 0;
+    flags->samplesDroppedSuspended = 0;
+    flags->samplesDroppedNoTimer = 0;
+    flags->samplesDroppedAlloc = 0;
+    flags->ebsTrace = NULL;
+  }
 #endif
 
   const char *profiledir = TauEnv_get_profiledir();
@@ -2430,8 +2554,8 @@ int Tau_sampling_init(int tid, pid_t pid)
 #endif //SIGEV_THREAD_ID
   } // if (useTimer) timer arming
 
-  tau_sampling_flags_by_tid(tid)->samplingEnabled = 1;
-  collectingSamples = 1;
+  tau_sampling_flags_by_tid(tid)->samplingEnabled.store(1, std::memory_order_release);
+  collectingSamples.store(1, std::memory_order_release);
   return 0;
 }
 
@@ -2447,9 +2571,9 @@ int Tau_sampling_finalize(int tid)
   TauInternalFunctionGuard protects_this_function;
 
   /* Disable sampling first */
-  tau_sampling_flags_by_tid(tid)->samplingEnabled = 0;
+  tau_sampling_flags_by_tid(tid)->samplingEnabled.store(0, std::memory_order_release);
   if(tid == 0) {
-    collectingSamples = 0;
+    collectingSamples.store(0, std::memory_order_release);
   }
 
 #if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
@@ -2554,10 +2678,12 @@ extern "C" void Tau_sampling_defer_init(void) {
     /* Materialize per-thread signal-handler TLS caches in normal context before
      * another thread later arms a deferred timer targeting this thread. */
     tau_in_sampling_handler = 0;
+    tau_sampling_thread_exiting = 0;
     const int tid = RtsLayer::localThreadId();
     (void)TauInternal_CurrentProfiler(tid);
     Tau_MemMgr_initThread(tid);
 #ifdef TAU_USE_TLS
+    tau_sampling_teardown_guard.touch();
     (void)tau_sampling_flags_by_tid(tid);
 #endif
 #ifdef SIGEV_THREAD_ID
@@ -2707,7 +2833,10 @@ extern "C" void Tau_sampling_init_if_necessary(void)
 #endif
 }
 
-struct thrFinalizedVector:vector<bool>{
+/* Byte-addressed finalization vector; always grown and accessed under
+ * RtsLayer::LockEnv() so concurrent thread teardown cannot race vector
+ * reallocation against writes to thrFinalized[tid]. */
+struct thrFinalizedVector : vector<uint8_t> {
     thrFinalizedVector() {
         // nothing
     }
@@ -2717,18 +2846,16 @@ struct thrFinalizedVector:vector<bool>{
     }
 };
 
-inline void checkBVector (thrFinalizedVector * v, int tid){
-    RtsLayer::LockDB();
-    while(v->size()<=tid){
-		v->push_back(false);
-	}
-    RtsLayer::UnLockDB();
+static inline void ensureThrFinalizedSize(thrFinalizedVector * v, int tid) {
+    if (tid >= 0 && v->size() <= (size_t)tid) {
+        v->resize((size_t)tid + 1, 0);
+    }
 }
 
 extern "C"
 void Tau_sampling_finalize_if_necessary(int tid)
 {
-    static bool finalized = false;
+    static bool main_finalized = false;
 
     TAU_VERBOSE("TAU: Finalize(if necessary) <Node=%d.Thread=%d> finalizing sampling...\n", RtsLayer::myNode(), tid); fflush(stderr);
 
@@ -2747,8 +2874,6 @@ void Tau_sampling_finalize_if_necessary(int tid)
     sigprocmask(SIG_BLOCK, &x, NULL);
 #endif
 
-    checkBVector(&thrFinalized,tid);
-
 #if !defined(__APPLE__) && !defined(TAU_WINDOWS)
     // Perform the one-time dlsym(RTLD_DEFAULT, ...) lookup for Julia before
     // acquiring LockEnv (which aliases LockDB), avoiding a loader-lock cycle
@@ -2756,38 +2881,38 @@ void Tau_sampling_finalize_if_necessary(int tid)
     (void)Tau_sampling_get_julia_resolver();
 #endif
 
-    if (!finalized) {
+    if (tid == 0 && !main_finalized) {
       TAU_VERBOSE("TAU: <Node=%d.Thread=%d> finalizing sampling...\n", RtsLayer::myNode(), tid); fflush(stdout);
       RtsLayer::LockEnv();
       // check again, someone else might already have finalized by now.
-      if (!finalized) {
-        if(tid == 0) {
-            collectingSamples = 0;
-            /* Disable the signal and cancel all timers now, before any static
-             * locals are destroyed.  Tau_sampling_finalize() below only cancels
-             * the calling thread's timer; worker-thread timers are handled here. */
-            Tau_sampling_disable_signal();
-        }
-        finalized = true;
+      if (!main_finalized) {
+        collectingSamples.store(0, std::memory_order_release);
+        /* Disable the signal and cancel all timers now, before any static
+         * locals are destroyed.  Tau_sampling_finalize() below only cancels
+         * the calling thread's timer; worker-thread timers are handled here. */
+        Tau_sampling_disable_signal();
+        main_finalized = true;
       }
       RtsLayer::UnLockEnv();
     }
 
     RtsLayer::LockEnv();
-    if (!thrFinalized[tid]) {
-        tau_sampling_flags_by_tid(tid)->samplingEnabled = 0;
-        thrFinalized[tid] = true;
+    ensureThrFinalizedSize(&thrFinalized, tid);
+    if (tid >= 0 && !thrFinalized[tid]) {
+        tau_sampling_flags_by_tid(tid)->samplingEnabled.store(0, std::memory_order_release);
+        thrFinalized[tid] = 1;
         Tau_sampling_finalize(tid);
     }
     RtsLayer::UnLockEnv();
 
     // Kevin: should we finalize all threads on this process? I think so.
     if (tid == 0) {
-        checkBVector(&thrFinalized, RtsLayer::getTotalThreads());
-        for (int i = 0; i < RtsLayer::getTotalThreads(); i++) {
+        int totalThreads = RtsLayer::getTotalThreads();
+        for (int i = 0; i < totalThreads; i++) {
             RtsLayer::LockEnv();
+            ensureThrFinalizedSize(&thrFinalized, i);
             if (!thrFinalized[i]) {
-                thrFinalized[i] = true;
+                thrFinalized[i] = 1;
                 Tau_sampling_finalize(i);
             }
             RtsLayer::UnLockEnv();
@@ -2825,7 +2950,7 @@ void Tau_sampling_disable_signal() {
 }
 
 void Tau_sampling_stop_sampling() {
-    collectingSamples = 0;
+    collectingSamples.store(0, std::memory_order_release);
     Tau_sampling_disable_signal();
 }
 
@@ -2841,7 +2966,7 @@ void Tau_sampling_stop_sampling() {
   { (const void *)&replacement, (const void *)&replacee };
 
 static bool Tau_sampling_suspend_itimer_for_exec(struct itimerval * saved) {
-  if (!collectingSamples) return false;
+  if (!collectingSamples.load(std::memory_order_acquire)) return false;
   struct itimerval zero;
   memset(&zero, 0, sizeof(zero));
   return setitimer(TAU_ITIMER_TYPE, &zero, saved) == 0;

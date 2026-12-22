@@ -222,18 +222,33 @@ static std::unordered_set<std::string> g_exclusion_patterns;
 static std::mutex g_exclusion_patterns_mutex;
 static std::mutex g_event_modification_mutex;
 
-static thread_local int local_tid = RtsLayer::myThread();
-static thread_local Tau_thread_status_flags* flag_cache=0;
+static thread_local int flag_cache_tid = -1;
+static thread_local Tau_thread_status_flags* flag_cache = NULL;
+
+/* Non-blocking, allocation-free lookup for async sampling signal handlers. */
+static inline Tau_thread_status_flags* getTauThreadFlagSignalSafe(int tid) {
+    if (tid < 0) {
+        return NULL;
+    }
+    if (flag_cache != NULL && tid == flag_cache_tid) {
+        return flag_cache;
+    }
+    const size_t utid = static_cast<size_t>(tid);
+    std::unique_lock<std::mutex> guard(CAPIVectorMutex, std::try_to_lock);
+    if (!guard.owns_lock() || utid >= TheCAPIThreadList().size()) {
+        return NULL;
+    }
+    return TheCAPIThreadList()[utid];
+}
+
 static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
     if (tid < 0) {
         TAU_ASSERT(tid >= 0, "Negative thread id passed to getTauThreadFlag");
         tid = 0;
     }
 
-    if(tid == local_tid){
-        if(flag_cache!=0){
-            return *flag_cache;
-        }
+    if (flag_cache != NULL && tid == flag_cache_tid) {
+        return *flag_cache;
     }
 
     const size_t utid = static_cast<size_t>(tid);
@@ -242,10 +257,9 @@ static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
         TheCAPIThreadList().push_back(new Tau_thread_status_flags());
     }
     Tau_thread_status_flags* FlagOut=TheCAPIThreadList()[utid];
-    if(tid == local_tid){
-        if(flag_cache==0){
-            flag_cache=FlagOut;
-        }
+    if (tid == RtsLayer::unsafeThreadId()) {
+        flag_cache = FlagOut;
+        flag_cache_tid = tid;
     }
     return *FlagOut;//*TheCAPIThreadList()[tid];
 }
@@ -289,6 +303,15 @@ extern "C" void Tau_global_setLightsOut() {
 
 /* the task API does not have a real thread associated with the tid */
 extern "C" int Tau_is_thread_fake(int tid) {
+  if (flag_cache != NULL && tid == flag_cache_tid) {
+    return flag_cache->Tau_is_thread_fake_for_task_api;
+  }
+#ifndef TAU_WINDOWS
+  if (Tau_sampling_in_handler()) {
+    Tau_thread_status_flags * flags = getTauThreadFlagSignalSafe(tid);
+    return flags ? flags->Tau_is_thread_fake_for_task_api : 0;
+  }
+#endif
   return getTauThreadFlag(tid).Tau_is_thread_fake_for_task_api;
 }
 
@@ -320,6 +343,12 @@ extern "C" int Tau_global_get_insideTAU() {
   return (TauGlobal::getInstance().getValue())->insideTAU;
 #else
   int tid = RtsLayer::unsafeLocalThreadId();
+#ifndef TAU_WINDOWS
+  if (Tau_sampling_in_handler()) {
+    Tau_thread_status_flags * flags = getTauThreadFlagSignalSafe(tid);
+    return flags ? flags->Tau_global_insideTAU : 1;
+  }
+#endif
   return getTauThreadFlag(tid).Tau_global_insideTAU;
 #endif
 }
@@ -331,7 +360,11 @@ extern "C" int Tau_global_incr_insideTAU()
    * malloc/free. Because suppression is a per-thread nesting counter, any
    * interrupting signal handler that also enters insideTAU leaves this frame's
    * suppression intact on return. */
+#if defined(__GNUC__) || defined(__clang__)
+  if (__atomic_load_n(&tau_memory_wrapper_active, __ATOMIC_ACQUIRE)) Tau_memory_wrapper_push_suppress();
+#else
   if (tau_memory_wrapper_active) Tau_memory_wrapper_push_suppress();
+#endif
   std::atomic_signal_fence(std::memory_order_seq_cst);
 #if !defined(TAU_USE_TLS) && !defined(TAU_USE_DTLS)
   Tau_stack_checkInit();
@@ -372,16 +405,31 @@ extern "C" int Tau_global_decr_insideTAU()
 #endif
   TAU_ASSERT(retval >= 0, "Thread has decremented the insideTAU counter past 0");
   std::atomic_signal_fence(std::memory_order_seq_cst);
+#if defined(__GNUC__) || defined(__clang__)
+  if (__atomic_load_n(&tau_memory_wrapper_active, __ATOMIC_ACQUIRE)) Tau_memory_wrapper_pop_suppress();
+#else
   if (tau_memory_wrapper_active) Tau_memory_wrapper_pop_suppress();
+#endif
   return retval;
 }
 
 extern "C" Profiler *TauInternal_CurrentProfiler(int tid) {
-  int pos = getTauThreadFlag(tid).Tau_global_stackpos;
-  if (pos < 0) {
+  Tau_thread_status_flags * flags;
+  if (flag_cache != NULL && tid == flag_cache_tid) {
+    flags = flag_cache;
+  } else {
+#ifndef TAU_WINDOWS
+    flags = Tau_sampling_in_handler()
+        ? getTauThreadFlagSignalSafe(tid)
+        : &getTauThreadFlag(tid);
+#else
+    flags = &getTauThreadFlag(tid);
+#endif
+  }
+  if (flags == NULL || flags->Tau_global_stackpos < 0 || flags->Tau_global_stack == NULL) {
     return NULL;
   }
-  return &(getTauThreadFlag(tid).Tau_global_stack[pos]);
+  return &(flags->Tau_global_stack[flags->Tau_global_stackpos]);
 }
 
 extern "C" Profiler *TauInternal_ParentProfiler(int tid) {

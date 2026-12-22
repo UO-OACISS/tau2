@@ -1643,7 +1643,11 @@ void Tau_memory_wrapper_register(wrapper_enable_handle_t enable_handle, wrapper_
   wrapper_enable_handle = enable_handle;
   wrapper_disable_handle = disable_handle;
   wrapper_registered = true;
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&tau_memory_wrapper_active, 1, __ATOMIC_RELEASE);
+#else
   tau_memory_wrapper_active = 1;
+#endif
   if (wrapper_enable_pending.exchange(false, std::memory_order_acq_rel) &&
       enable_handle && !Tau_global_getLightsOut()) {
     enable_handle();
