@@ -313,6 +313,7 @@ static int GetTaskIdForContextUid(uint32_t contextUid, CUcontext ctx = nullptr)
     }
 
     Tau_create_top_level_timer_if_necessary_task(newTaskId);
+    Tau_global_decr_insideTAU();
     return newTaskId;
 }
 
