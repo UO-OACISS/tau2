@@ -162,6 +162,11 @@ static constexpr size_t kDirectCounterCacheLimit = 16384;
 
 struct PerfettoThreadData {
     // Hot per-event fields grouped together in the leading cache line.
+    // local_gen matches g_perfetto.session_gen once this thread has reset its
+    // per-session flags, registered its track descriptor, and replayed any
+    // pre-init temp_buffers for the current session.
+    uint32_t local_gen = 0;
+    uint32_t synced_gen = 0;
     bool track_defined = false;
     bool buffers_written = false;
     bool thread_closed = false;
@@ -180,6 +185,11 @@ struct PerfettoThreadData {
     std::unordered_map<long, const CachedFuncInfo*> func_cache_overflow;
     std::vector<const PerfettoCounterInfo*> counter_cache_direct;
     std::unordered_map<uint64_t, const PerfettoCounterInfo*> counter_cache_overflow;
+
+    // Cold-path synchronization for pre-init temp_buffers (never touched on
+    // steady-state hot paths once local_gen == g_perfetto.session_gen).
+    std::mutex temp_buf_mutex;
+    uint32_t replayed_gen = 0;
     std::vector<temp_buffer_entry>* temp_buffers = nullptr;
 
     // Explicit 128-byte trailing padding prevents false sharing between
@@ -218,6 +228,9 @@ struct PerfettoGlobal {
     std::atomic<bool> initialized{false};
     std::atomic<bool> finished{false};
     std::atomic<bool> disabled{false};
+    // Monotonically incremented on TauTracePerfettoReinitialize() so worker
+    // threads lazily reset their own per-session flags without cross-thread races.
+    std::atomic<uint32_t> session_gen{1};
     bool debug_enabled = false;
     char read_mostly_pad[128];
 
@@ -226,6 +239,7 @@ struct PerfettoGlobal {
 
     int file_fd = -1;
     int init_rank = -2;   // Rank used when perfetto_do_init was called
+    bool per_rank_path_is_pid_scoped = false;
     std::string per_rank_path;
     std::unique_ptr<perfetto::TracingSession> session;
 
@@ -723,22 +737,44 @@ static void perfetto_do_init(int init_tid) {
         g_perfetto.backend_initialized.store(true);
     }
 
-    // Per-rank file: ${TRACEDIR}/tau.rank_<rank>.perfetto
+    // Per-rank file: ${TRACEDIR}/tau.rank_<rank>.perfetto.
+    // Under MPI, if Perfetto initializes before MPI rank confirmation (e.g.
+    // mpirun_rsh or pre-MPI_Init TAU_PROFILE_SET_NODE(0)), open a PID-scoped
+    // provisional file so ranks that later reinitialize to rank != 0 cannot
+    // truncate or unlink rank 0's live trace file on a shared filesystem.
+    int rank = (int)get_rank();
+    const char* tracedir = TauEnv_get_tracedir() ? TauEnv_get_tracedir() : ".";
     char path_buf[1024];
-    snprintf(path_buf, sizeof(path_buf), "%s/tau.rank_%d.perfetto",
-             TauEnv_get_tracedir() ? TauEnv_get_tracedir() : ".",
-             (int)get_rank());
-    g_perfetto.per_rank_path = path_buf;
+    bool pid_scoped = false;
+#if defined(TAU_MPI)
+    {
+        int mpi_initialized = 0;
+        MPI_Initialized(&mpi_initialized);
+        if (!mpi_initialized || !Tau_get_node_confirmed()) {
+            snprintf(path_buf, sizeof(path_buf), "%s/tau.tmp_pid_%ld.perfetto",
+                     tracedir, (long)getpid());
+            pid_scoped = true;
+        }
+    }
+#endif
+    if (!pid_scoped) {
+        snprintf(path_buf, sizeof(path_buf), "%s/tau.rank_%d.perfetto",
+                 tracedir, rank);
+    }
 
-    g_perfetto.file_fd = open(path_buf, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (g_perfetto.file_fd < 0) {
-        
+    int fd = open(path_buf, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
         TAU_VERBOSE("TAU: Perfetto: Failed to open %s\n", path_buf);
-        
-        g_perfetto.disabled = true;
-        g_perfetto.initialized = true;
-        g_perfetto.finished = true;
+        g_perfetto.disabled.store(true, std::memory_order_release);
+        g_perfetto.finished.store(true, std::memory_order_release);
+        g_perfetto.initialized.store(true, std::memory_order_release);
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
+        g_perfetto.per_rank_path = path_buf;
+        g_perfetto.per_rank_path_is_pid_scoped = pid_scoped;
+        g_perfetto.file_fd = fd;
     }
 
     uint32_t buffer_kb = (uint32_t)TauEnv_get_perfetto_buffer_size();
@@ -783,17 +819,32 @@ static void perfetto_do_init(int init_tid) {
     // Register process and initializing thread descriptors in TrackRegistry
     // BEFORE StartBlocking() so Perfetto's initial ResetIncrementalState emits
     // TAU's rank/thread labels instead of the SDK's default /proc/self/comm.
-    int rank = (int)get_rank();
+    uint32_t cur_gen = g_perfetto.session_gen.load(std::memory_order_acquire);
     emit_process_descriptor(rank);
     if (init_tid >= 0 && !Tau_is_thread_fake(init_tid)) {
-        ensure_thread_metadata(rank, init_tid);
+        PerfettoThreadData* init_td = get_thread_data(init_tid);
+        if (init_td) {
+            // Reset this thread's own per-session flags for cur_gen while
+            // leaving local_gen != cur_gen so pre-init temp_buffers still
+            // replay on its first post-init event.
+            init_td->track_defined = false;
+            init_td->buffers_written = false;
+            init_td->thread_closed = false;
+            init_td->last_ts_ns = 0;
+            init_td->events_emitted.store(0, std::memory_order_relaxed);
+            init_td->synced_gen = cur_gen;
+            ensure_thread_metadata(rank, init_tid, init_td);
+        }
     }
 
-    g_perfetto.session = perfetto::Tracing::NewTrace();
-    g_perfetto.session->Setup(cfg, g_perfetto.file_fd);
-    g_perfetto.session->StartBlocking();
-
-    g_perfetto.init_rank = rank;
+    auto new_session = perfetto::Tracing::NewTrace();
+    new_session->Setup(cfg, fd);
+    new_session->StartBlocking();
+    {
+        std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
+        g_perfetto.session = std::move(new_session);
+        g_perfetto.init_rank = rank;
+    }
 
     // Always print init diagnostic to stderr for every rank
     fprintf(stderr,
@@ -839,7 +890,21 @@ static void perfetto_finalize_locked() {
         close(g_perfetto.file_fd);
         g_perfetto.file_fd = -1;
     }
-	
+
+    // If this process opened a PID-scoped provisional file before MPI rank
+    // confirmation (e.g., rank 0 never reinitialized or a serial -mpi run),
+    // promote it to the canonical per-rank path before emitting the .done
+    // completion marker.
+    if (g_perfetto.per_rank_path_is_pid_scoped && !g_perfetto.per_rank_path.empty()) {
+        const char* tracedir = TauEnv_get_tracedir() ? TauEnv_get_tracedir() : ".";
+        char final_path[1024];
+        snprintf(final_path, sizeof(final_path), "%s/tau.rank_%d.perfetto", tracedir, rank);
+        if (rename(g_perfetto.per_rank_path.c_str(), final_path) == 0) {
+            g_perfetto.per_rank_path = final_path;
+            g_perfetto.per_rank_path_is_pid_scoped = false;
+        }
+    }
+
 	char done_path[1024];
     snprintf(done_path, sizeof(done_path), "%s.done", g_perfetto.per_rank_path.c_str());
     int fd = open(done_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -920,22 +985,61 @@ static TAU_PERFETTO_NOINLINE void ensure_thread_metadata(int rank, int tid, Perf
 }
 
 /* ------------------------------------------------------------------------- *
- * Replay buffered events
+ * Replay buffered events & per-session thread sync
  * ------------------------------------------------------------------------- */
-static void write_temp_buffer(int tid, int node_id) {
-    PerfettoThreadData* td = get_thread_data(tid);
-    td->buffers_written = true;
-    if (!td->temp_buffers) return;
+static void write_temp_buffer(PerfettoThreadData* td, int tid, int node_id, uint32_t cur_gen) {
+    if (!td) return;
+    std::vector<temp_buffer_entry> snapshot;
+    {
+        std::lock_guard<std::mutex> tlk(td->temp_buf_mutex);
+        if (td->replayed_gen == cur_gen) {
+            td->buffers_written = true;
+            return;
+        }
+        td->replayed_gen = cur_gen;
+        td->buffers_written = true;
+        if (td->temp_buffers && !td->temp_buffers->empty()) {
+            // Snapshot under lock so temp_buffers stays intact for potential
+            // rank-reinitialize replay without holding temp_buf_mutex across
+            // recursive event emission.
+            snapshot = *td->temp_buffers;
+        }
+    }
+    if (snapshot.empty()) return;
 
     if (is_rank0()) {
         TAU_VERBOSE("TAU: Perfetto: replaying %zu buffered events on tid=%d (rank=%d)\n",
-                    td->temp_buffers->size(), tid, node_id);
+                    snapshot.size(), tid, node_id);
     }
-    for (const auto& e : *td->temp_buffers) {
+    for (const auto& e : snapshot) {
         TauTracePerfettoEventWithNodeId(e.ev, e.par, tid, e.ts_us, 1, node_id, e.kind);
     }
-    // Keep temp_buffers alive so they can be replayed again after a rank
-    // reinitialize (e.g., mpirun_rsh). Cleanup happens in TauTracePerfettoClose.
+}
+
+// Cold-path per-session synchronization called on the owning thread whenever
+// td->local_gen != g_perfetto.session_gen (startup or post-reinitialize).
+static TAU_PERFETTO_NOINLINE void
+sync_thread_for_session_slow(PerfettoThreadData* td, int tid, int node_id, uint32_t cur_gen) {
+    if (!td) return;
+    if (td->synced_gen != cur_gen) {
+        td->track_defined = false;
+        td->buffers_written = false;
+        td->thread_closed = false;
+        td->last_ts_ns = 0;
+        td->events_emitted.store(0, std::memory_order_relaxed);
+        td->synced_gen = cur_gen;
+    }
+    if (!td->track_defined) {
+        ensure_thread_metadata(node_id, tid, td);
+    }
+    // Publish local_gen before replaying temp_buffers so recursive calls into
+    // TauTracePerfettoEventWithNodeId() take the fast path immediately.
+    if (td->track_defined) {
+        td->local_gen = cur_gen;
+    }
+    if (!td->buffers_written) {
+        write_temp_buffer(td, tid, node_id, cur_gen);
+    }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1072,43 +1176,62 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
     }
 
     TauInternalFunctionGuard guard;
-    std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
 
-    fprintf(stderr,
-        "TAU_PERFETTO_DIAG[pid=%d]: reinitialize: rank %d -> %d (init_rank was %d)\n",
-        (int)getpid(), oldid, newid, g_perfetto.init_rank);
-    fflush(stderr);
-
-    TAU_VERBOSE("TAU: Perfetto: Reinitializing: rank %d -> %d\n", oldid, newid);
-
-    // 1. Stop the current tracing session (data in old file is discarded)
-    if (g_perfetto.session) {
-        g_perfetto.session->StopBlocking();
-        g_perfetto.session.reset();
+    // Serialize against any concurrent TauTracePerfettoInitTS() by claiming
+    // the initializing flag before stopping the session.
+    int spins = 0;
+    bool expected = false;
+    while (!g_perfetto.initializing.compare_exchange_weak(
+               expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+        expected = false;
+        if ((++spins & 0xFF) == 0) sched_yield();
+        if ((spins & 0xFFF) == 0) usleep(100);
     }
 
-    // 2. Close and remove the old per-rank file (tagged with wrong rank)
-    if (g_perfetto.file_fd >= 0) {
-        close(g_perfetto.file_fd);
-        g_perfetto.file_fd = -1;
-    }
-    if (!g_perfetto.per_rank_path.empty()) {
-        unlink(g_perfetto.per_rank_path.c_str());
-        std::string done = g_perfetto.per_rank_path + ".done";
-        unlink(done.c_str());
-        g_perfetto.per_rank_path.clear();
+    if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
+        g_perfetto.initializing.store(false, std::memory_order_release);
+        return;
     }
 
-    // 3. Reset per-thread state so descriptors are re-emitted with the
-    //    correct rank and buffered events are replayed into the new session.
-    for (auto* td : g_perfetto.thread_data) {
-        if (td) {
-            td->track_defined   = false;
-            td->buffers_written = false;
-            td->thread_closed   = false;
-            td->last_ts_ns      = 0;
-            td->events_emitted.store(0, std::memory_order_relaxed);
+    // Suppress new event emission immediately so concurrent threads buffer
+    // into temp_buffers while the old session is torn down.
+    g_perfetto.initialized.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
+
+        fprintf(stderr,
+            "TAU_PERFETTO_DIAG[pid=%d]: reinitialize: rank %d -> %d (init_rank was %d)\n",
+            (int)getpid(), oldid, newid, g_perfetto.init_rank);
+        fflush(stderr);
+
+        TAU_VERBOSE("TAU: Perfetto: Reinitializing: rank %d -> %d\n", oldid, newid);
+
+        // 1. Stop the current tracing session (data in old file is discarded)
+        if (g_perfetto.session) {
+            g_perfetto.session->StopBlocking();
+            g_perfetto.session.reset();
         }
+
+        // 2. Close the old file descriptor and unlink ONLY if it was a
+        //    PID-scoped provisional file owned exclusively by this process.
+        //    Never unlink tau.rank_<oldid>.perfetto since rank oldid may still
+        //    be writing to it on a shared filesystem.
+        if (g_perfetto.file_fd >= 0) {
+            close(g_perfetto.file_fd);
+            g_perfetto.file_fd = -1;
+        }
+        if (!g_perfetto.per_rank_path.empty()) {
+            if (g_perfetto.per_rank_path_is_pid_scoped) {
+                unlink(g_perfetto.per_rank_path.c_str());
+                std::string done = g_perfetto.per_rank_path + ".done";
+                unlink(done.c_str());
+            }
+            g_perfetto.per_rank_path.clear();
+            g_perfetto.per_rank_path_is_pid_scoped = false;
+        }
+
+        g_perfetto.init_rank = -2;
     }
 
     {
@@ -1117,13 +1240,13 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
         g_perfetto.recv_flow_seq.clear();
     }
 
-    // 4. Mark as un-initialized; the next TauTraceInit (called right
-    //    after setMyNode updates TheNode) triggers perfetto_do_init()
-    //    with the correct rank.
-    g_perfetto.init_rank = -2;
-    g_perfetto.initialized.store(false);
-    g_perfetto.finished.store(false);
-    g_perfetto.disabled.store(false);
+    // 3. Bump session_gen rather than mutating other threads' PerfettoThreadData
+    //    fields cross-thread; each thread lazily resets its own per-session
+    //    state and replays temp_buffers on its first event in the new session.
+    g_perfetto.session_gen.fetch_add(1, std::memory_order_release);
+    g_perfetto.finished.store(false, std::memory_order_release);
+    g_perfetto.disabled.store(false, std::memory_order_release);
+    g_perfetto.initializing.store(false, std::memory_order_release);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1256,6 +1379,20 @@ static void emit_mpi_message(PerfettoThreadData* td, bool on_default_track,
 /* ------------------------------------------------------------------------- *
  * Main event dispatcher
  * ------------------------------------------------------------------------- */
+static void append_temp_buffer(int tid, long int ev, x_int64 par,
+                               x_uint64 ts_us, int use_ts, int kind) {
+    PerfettoThreadData* td = get_thread_data(tid);
+    if (!td) return;
+    if (td->os_tid == 0 && !Tau_is_thread_fake(tid)) {
+        td->os_tid = get_current_os_tid_cached();
+    }
+    x_uint64 t_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
+    std::lock_guard<std::mutex> tlk(td->temp_buf_mutex);
+    if (g_perfetto.finished.load(std::memory_order_acquire)) return;
+    if (!td->temp_buffers) td->temp_buffers = new std::vector<temp_buffer_entry>();
+    td->temp_buffers->emplace_back(ev, t_us, par, kind);
+}
+
 static TAU_PERFETTO_NOINLINE bool
 buffer_or_init_before_emit(long int ev, x_int64 par, int tid,
                            x_uint64 ts_us, int use_ts, int kind) {
@@ -1263,14 +1400,7 @@ buffer_or_init_before_emit(long int ev, x_int64 par, int tid,
         // If another thread is already initializing, buffer this event and
         // return immediately. This avoids blocking and preserves the event.
         if (RtsLayer::myNode() <= -1 || g_perfetto.initializing.load(std::memory_order_acquire)) {
-            PerfettoThreadData* td = get_thread_data(tid);
-            if (!td) return false;
-            if (td->os_tid == 0 && !Tau_is_thread_fake(tid)) {
-                td->os_tid = get_current_os_tid_cached();
-            }
-            if (!td->temp_buffers) td->temp_buffers = new std::vector<temp_buffer_entry>();
-            x_uint64 t_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
-            td->temp_buffers->emplace_back(ev, t_us, par, kind);
+            append_temp_buffer(tid, ev, par, ts_us, use_ts, kind);
             return false;
         }
 
@@ -1284,14 +1414,7 @@ buffer_or_init_before_emit(long int ev, x_int64 par, int tid,
         // If initialization is still pending (e.g., MPI not yet initialized),
         // buffer the event instead of dropping it.
         if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
-            PerfettoThreadData* td = get_thread_data(tid);
-            if (!td) return false;
-            if (td->os_tid == 0 && !Tau_is_thread_fake(tid)) {
-                td->os_tid = get_current_os_tid_cached();
-            }
-            if (!td->temp_buffers) td->temp_buffers = new std::vector<temp_buffer_entry>();
-            x_uint64 t_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
-            td->temp_buffers->emplace_back(ev, t_us, par, kind);
+            append_temp_buffer(tid, ev, par, ts_us, use_ts, kind);
             return false;
         }
     }
@@ -1313,21 +1436,20 @@ void TauTracePerfettoEventWithNodeId(long int ev, x_int64 par, int tid,
         kind = TAU_TRACE_EVENT_KIND_USEREVENT;
     }
 
+    uint32_t cur_gen = g_perfetto.session_gen.load(std::memory_order_acquire);
     if (TAU_PERFETTO_UNLIKELY(!g_perfetto.initialized.load(std::memory_order_acquire) ||
                               node_id <= -1)) {
         if (!buffer_or_init_before_emit(ev, par, tid, ts_us, use_ts, kind)) {
             return;
         }
+        cur_gen = g_perfetto.session_gen.load(std::memory_order_acquire);
     }
 
     // ---- Buffer Replay & Thread Metadata ----
     PerfettoThreadData* td = get_thread_data(tid);
     if (TAU_PERFETTO_UNLIKELY(!td)) return;
-    if (TAU_PERFETTO_UNLIKELY(!td->buffers_written)) {
-        write_temp_buffer(tid, node_id);
-    }
-    if (TAU_PERFETTO_UNLIKELY(!td->track_defined)) {
-        ensure_thread_metadata(node_id, tid, td);
+    if (TAU_PERFETTO_UNLIKELY(td->local_gen != cur_gen)) {
+        sync_thread_for_session_slow(td, tid, node_id, cur_gen);
     }
 
     // ---- Normal Event Emission Logic ----
@@ -1391,13 +1513,11 @@ void TauTracePerfettoMsg(int send_or_recv, int type, int other_id, int length,
     }
 
     int my_rank = (int)get_rank();
+    uint32_t cur_gen = g_perfetto.session_gen.load(std::memory_order_acquire);
     PerfettoThreadData* td = get_thread_data(t);
     if (TAU_PERFETTO_UNLIKELY(!td)) return;
-    if (TAU_PERFETTO_UNLIKELY(!td->buffers_written)) {
-        write_temp_buffer(t, my_rank);
-    }
-    if (TAU_PERFETTO_UNLIKELY(!td->track_defined)) {
-        ensure_thread_metadata(my_rank, t, td);
+    if (TAU_PERFETTO_UNLIKELY(td->local_gen != cur_gen)) {
+        sync_thread_for_session_slow(td, t, my_rank, cur_gen);
     }
 
     bool is_send = (send_or_recv == TAU_MESSAGE_SEND);
@@ -1549,17 +1669,43 @@ void TauTracePerfettoFlushBuffer(int tid){
  * ------------------------------------------------------------------------- */
 void TauTracePerfettoShutdownComms(int tid){
     TauInternalFunctionGuard guard;
-    if (!g_perfetto.initialized || g_perfetto.finished) return;
+    if (!g_perfetto.initialized.load(std::memory_order_acquire) ||
+        g_perfetto.finished.load(std::memory_order_acquire)) {
+        return;
+    }
 
-    int threadCount;
+    uint32_t cur_gen = g_perfetto.session_gen.load(std::memory_order_acquire);
+    int my_rank = (int)get_rank();
+    std::vector<PerfettoThreadData*> threads;
     {
         std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
-        threadCount = (int)g_perfetto.thread_data.size();
+        threads = g_perfetto.thread_data;
     }
-    for (int t = 0; t < threadCount; t++) {
-        PerfettoThreadData* tdp = get_thread_data(t);
-        if (tdp && !tdp->buffers_written) {
-            write_temp_buffer(t, RtsLayer::myNode());
+    for (int t = 0; t < (int)threads.size(); t++) {
+        PerfettoThreadData* tdp = threads[t];
+        if (!tdp) continue;
+        // Replay our own thread unconditionally; for other threads, only flush
+        // un-replayed pre-init buffers of threads that never entered normal
+        // post-init emission (e.g. fake/GPU or pre-init helper threads) to avoid
+        // racing with active worker threads.
+        if (t == tid) {
+            if (tdp->local_gen != cur_gen) {
+                sync_thread_for_session_slow(tdp, t, my_rank, cur_gen);
+            }
+        } else if (tdp->is_fake || tdp->thread_closed || tdp->local_gen == 0) {
+            bool needs_replay = false;
+            {
+                std::lock_guard<std::mutex> tlk(tdp->temp_buf_mutex);
+                needs_replay = (tdp->replayed_gen != cur_gen &&
+                                tdp->temp_buffers != nullptr &&
+                                !tdp->temp_buffers->empty());
+            }
+            if (needs_replay) {
+                if (!tdp->track_defined) {
+                    ensure_thread_metadata(my_rank, t, tdp);
+                }
+                write_temp_buffer(tdp, t, my_rank, cur_gen);
+            }
         }
     }
     TauTracePerfettoFlushBuffer(tid);
@@ -2644,14 +2790,17 @@ void TauTracePerfettoClose(int tid){
 
         {
             std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
-            // Clean up temp_buffers kept alive for potential rank-reinitialize.
+            // Publish finished and stop/flush the session BEFORE tearing down
+            // per-thread temp_buffers so late worker threads cannot race with
+            // buffer deletion.
+            perfetto_finalize_locked();
             for (auto* td_iter : g_perfetto.thread_data) {
-                if (td_iter && td_iter->temp_buffers) {
+                if (td_iter) {
+                    std::lock_guard<std::mutex> tlk(td_iter->temp_buf_mutex);
                     delete td_iter->temp_buffers;
                     td_iter->temp_buffers = nullptr;
                 }
             }
-            perfetto_finalize_locked();
         }
 
         // Rank-0: print user-facing info about per-rank files
