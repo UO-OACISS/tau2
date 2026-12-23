@@ -126,6 +126,19 @@ int OpenMPLayer::GetTauThreadId(void)
 #endif /* TAU_OPENMP */
 }
 
+// Side-effect-free TLS read for lock-held, foreign-thread (e.g. GPU callback),
+// and async-signal callers. Unlike GetTauThreadId(), this never lazily invokes
+// RegisterThread() (which acquires tauRegistermutex and creates a top-level
+// timer, re-entering TauCAPI and LockDB).
+int OpenMPLayer::TryGetTauThreadId(void)
+{
+#ifdef TAU_OPENMP
+  return _tau_thread_id;
+#else
+  return 0;
+#endif /* TAU_OPENMP */
+}
+
 int OpenMPLayer::GetThreadId(void)
 {
 #ifdef TAU_OPENMP

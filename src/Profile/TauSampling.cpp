@@ -467,11 +467,10 @@ struct TauSamplingThreadTeardownGuard {
 static thread_local TauSamplingThreadTeardownGuard tau_sampling_teardown_guard;
 
 struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
-    const int myThread = RtsLayer::unsafeThreadId();
-
-    // If asking for my own thread's flags, and we've already cached it locally,
-    // return the cached value.
-    if (tid == myThread && tls_sampling_flags_cache != NULL && tls_sampling_flags_tid == tid) {
+    // Fast path: check this thread's TLS cache before touching RtsLayer or
+    // mutexes. tls_sampling_flags_tid is only populated for this thread's own
+    // registered ID, so a match is safe on both normal and signal paths.
+    if (tls_sampling_flags_cache != NULL && tls_sampling_flags_tid == tid) {
         return tls_sampling_flags_cache;
     }
 
@@ -480,21 +479,23 @@ struct tau_sampling_flags * tau_sampling_flags_by_tid(int tid) {
         return NULL;
     }
 
-    // Otherwise, check the map
-    std::lock_guard<std::mutex> guard(TheSamplingFlagsMapMutex());
-    tau_sampling_flagsMap & flagsMap = tau_sampling_tls_flags_map();
-    auto it = flagsMap.find(tid);
+    // Otherwise, check the map under a tightly scoped lock.
     struct tau_sampling_flags * result;
-    if (it == flagsMap.end()) {
-        // Not in map; create and store
-        result = new struct tau_sampling_flags();
-        flagsMap[tid] = result;
-    } else {
-        // In map
-        result = it->second;
+    {
+        std::lock_guard<std::mutex> guard(TheSamplingFlagsMapMutex());
+        tau_sampling_flagsMap & flagsMap = tau_sampling_tls_flags_map();
+        auto it = flagsMap.find(tid);
+        if (it == flagsMap.end()) {
+            // Not in map; create and store
+            result = new struct tau_sampling_flags();
+            flagsMap[tid] = result;
+        } else {
+            // In map
+            result = it->second;
+        }
     }
 
-    if (tid == myThread) {
+    if (RtsLayer::isCurrentThread(tid)) {
         tls_sampling_flags_cache = result;
         tls_sampling_flags_tid = tid;
     }
@@ -523,7 +524,11 @@ static inline struct tau_sampling_flags *tau_sampling_flags(void)
 { return &tau_sampling_tls_flags; }
 static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid)
 {
-    *out_tid = RtsLayer::unsafeLocalThreadId();
+    int tid = RtsLayer::tryThreadId();
+    if (tid < 0) {
+        return NULL;
+    }
+    *out_tid = tid;
     return &tau_sampling_tls_flags;
 }
 #elif defined(TAU_USE_PGS)
@@ -537,7 +542,11 @@ static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *ou
     if (flags == NULL) {
         return NULL;
     }
-    *out_tid = RtsLayer::unsafeLocalThreadId();
+    int tid = RtsLayer::tryThreadId();
+    if (tid < 0) {
+        return NULL;
+    }
+    *out_tid = tid;
     return flags;
 }
 #else
@@ -560,16 +569,20 @@ static tau_sampling_flagsList & tau_sampling_tls_flags(){
 }
 static inline struct tau_sampling_flags *tau_sampling_flags(void)
 { 
-    int tid = RtsLayer::unsafeLocalThreadId();
-    if (tid < 0) {
-        return NULL;
-    }
     if (tau_in_sampling_handler) {
+        int tid = RtsLayer::tryThreadId();
+        if (tid < 0) {
+            return NULL;
+        }
         std::unique_lock<std::mutex> guard(TheSamplingFlagsListMutex(), std::try_to_lock);
         if (!guard.owns_lock() || (size_t)tid >= tau_sampling_tls_flags().size()) {
             return NULL;
         }
         return tau_sampling_tls_flags()[tid];
+    }
+    int tid = RtsLayer::unsafeLocalThreadId();
+    if (tid < 0) {
+        return NULL;
     }
     std::lock_guard<std::mutex> guard(TheSamplingFlagsListMutex());
     while (tau_sampling_tls_flags().size() <= (size_t)tid) {
@@ -579,7 +592,7 @@ static inline struct tau_sampling_flags *tau_sampling_flags(void)
 }
 static inline struct tau_sampling_flags * tau_sampling_get_handler_flags(int *out_tid)
 {
-    int tid = RtsLayer::unsafeLocalThreadId();
+    int tid = RtsLayer::tryThreadId();
     if (tid < 0) {
         return NULL;
     }
@@ -629,10 +642,13 @@ static inline bool getSamplingThrInitialized(int tid) {
     if (tls_sampling_init_tid == tid && tls_sampling_init_val) {
         return true;
     }
-    std::lock_guard<std::mutex> guard(TheSamplingThrInitMutex());
-    sampThrInit & vec = samplingThrInitialized();
-    bool val = ((size_t)tid < vec.size()) ? (vec[tid] != 0) : false;
-    if (val && tid == RtsLayer::unsafeThreadId()) {
+    bool val;
+    {
+        std::lock_guard<std::mutex> guard(TheSamplingThrInitMutex());
+        sampThrInit & vec = samplingThrInitialized();
+        val = ((size_t)tid < vec.size()) ? (vec[tid] != 0) : false;
+    }
+    if (val && RtsLayer::isCurrentThread(tid)) {
         tls_sampling_init_tid = tid;
         tls_sampling_init_val = 1;
     }
@@ -650,7 +666,7 @@ static inline void setSamplingThrInitialized(int tid, bool value) {
         }
         vec[tid] = value ? 1 : 0;
     }
-    if (tid == RtsLayer::unsafeThreadId()) {
+    if (RtsLayer::isCurrentThread(tid)) {
         tls_sampling_init_tid = tid;
         tls_sampling_init_val = value ? 1 : 0;
     }

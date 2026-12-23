@@ -624,7 +624,7 @@ int PapiLayer::initializeThread(int tid)
        * failed setup nor an async signal interrupting initializeThread() ever
        * exposes a partially initialized EventSet. */
       setThreadValue(tid, tvGuard.release());
-      if (tid == RtsLayer::unsafeThreadId()) {
+      if (RtsLayer::isCurrentThread(tid)) {
         setCachedThreadValue(tid, localThreadValue);
       }
     dmesg(10, "ThreadList[%d] = %p\n", tid, localThreadValue);
@@ -664,7 +664,7 @@ long long *PapiLayer::getAllCounters(int tid, int *numValues) {
 
   *numValues = numCounters;
 
-  const bool is_self = (tid == RtsLayer::unsafeThreadId());
+  const bool is_self = RtsLayer::isCurrentThread(tid);
 
   /* Never initialize or read another thread's PAPI EventSet.
    * PAPI EventSets are bound to the thread that creates and starts them, so

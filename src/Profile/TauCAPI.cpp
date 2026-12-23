@@ -252,12 +252,19 @@ static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
     }
 
     const size_t utid = static_cast<size_t>(tid);
-    std::lock_guard<std::mutex> guard(CAPIVectorMutex);
-    while(TheCAPIThreadList().size()<=utid){
-        TheCAPIThreadList().push_back(new Tau_thread_status_flags());
+    Tau_thread_status_flags* FlagOut;
+    {
+        std::lock_guard<std::mutex> guard(CAPIVectorMutex);
+        while(TheCAPIThreadList().size()<=utid){
+            TheCAPIThreadList().push_back(new Tau_thread_status_flags());
+        }
+        FlagOut = TheCAPIThreadList()[utid];
     }
-    Tau_thread_status_flags* FlagOut=TheCAPIThreadList()[utid];
-    if (tid == RtsLayer::unsafeThreadId()) {
+    // Use a non-registering thread-ID check: under OpenMP without Pthreads,
+    // unsafeThreadId() lazily registers foreign threads (e.g., CUPTI activity
+    // threads) and starts a top-level timer, which re-enters TauCAPI and can
+    // deadlock callers holding outer locks (or CAPIVectorMutex).
+    if (RtsLayer::isCurrentThread(tid)) {
         flag_cache = FlagOut;
         flag_cache_tid = tid;
     }

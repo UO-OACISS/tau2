@@ -96,25 +96,31 @@ inline void checkTMMVector(int tid){
 }
 
 static inline TMMUnit* getMemUnit(int tid, bool allow_alloc) {
-  const bool is_self = (tid >= 0 && tid == RtsLayer::unsafeThreadId());
-  if (is_self && tlsTmmUnit != NULL && tlsTmmTid == tid) {
+  if (tid >= 0 && tlsTmmUnit != NULL && tlsTmmTid == tid) {
     return tlsTmmUnit;
   }
+  const bool is_self = RtsLayer::isCurrentThread(tid);
   if (!allow_alloc) {
-    std::unique_lock<std::mutex> guard(TMMVectorMutex, std::try_to_lock);
-    if (!guard.owns_lock() || tid < 0 || (size_t)tid >= TMMList.size()) {
-      return NULL;
+    TMMUnit *unit = NULL;
+    {
+      std::unique_lock<std::mutex> guard(TMMVectorMutex, std::try_to_lock);
+      if (!guard.owns_lock() || tid < 0 || (size_t)tid >= TMMList.size()) {
+        return NULL;
+      }
+      unit = TMMList[tid];
     }
-    TMMUnit *unit = TMMList[tid];
     if (is_self && unit != NULL) {
       tlsTmmUnit = unit;
       tlsTmmTid = tid;
     }
     return unit;
   }
-  std::lock_guard<std::mutex> guard(TMMVectorMutex);
-  checkTMMVector(tid);
-  TMMUnit *unit = TMMList[tid];
+  TMMUnit *unit = NULL;
+  {
+    std::lock_guard<std::mutex> guard(TMMVectorMutex);
+    checkTMMVector(tid);
+    unit = TMMList[tid];
+  }
   if (is_self && unit != NULL) {
     tlsTmmUnit = unit;
     tlsTmmTid = tid;

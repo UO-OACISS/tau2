@@ -216,6 +216,20 @@ struct TAULocks{
 
   static int unsafeThreadId(void);
 
+  // Side-effect-free query of the calling thread's already-registered TAU
+  // thread ID (-1 if not yet registered by the active thread layer). Unlike
+  // unsafeThreadId(), this never triggers lazy thread registration, locks, or
+  // top-level timer creation under OpenMPLayer, so it is safe to call while
+  // holding mutexes, on foreign runtime/GPU callback threads, and in async
+  // signal handlers.
+  static int tryThreadId(void);
+
+  // Return true iff tid matches the calling thread's already-registered TAU
+  // thread ID, without triggering lazy registration or other side effects.
+  static inline bool isCurrentThread(int tid) {
+    return tid >= 0 && tid == tryThreadId();
+  }
+
  	// Return the local thread id (ignoring tasks) This is a
 	// low-overhead call but DO NOT use this call when
 	// accessing Profiler stack or the FunctionInfo DB.

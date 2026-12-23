@@ -42,6 +42,7 @@ class OpenMPLayer
 	static int numThreads(void); // max number of OpenMP threads.
 	static int GetThreadId(void); 	 // gets 0..N-1 thread id
 	static int GetTauThreadId(void); 	 //gets TAU thread id
+	static int TryGetTauThreadId(void); // non-registering read of TAU thread id (-1 if unregistered)
 	static int TotalThreads(void);   // gets number of threads
 	static int LockDB(void);	 // locks the tauDBMutex
 	static int UnLockDB(void);	 // unlocks the tauDBMutex

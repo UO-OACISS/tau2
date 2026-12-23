@@ -255,6 +255,33 @@ int RtsLayer::unsafeLocalThreadId(void)
 #endif // PTHREADS
 }
 
+int RtsLayer::tryThreadId(void)
+{
+#ifdef TAU_MPC
+  return MPCThreadLayer::GetThreadId();
+#elif PTHREADS
+  return PthreadLayer::GetThreadId();
+#elif  TAU_SPROC
+  return SprocLayer::GetThreadId();
+#elif  TAU_WINDOWS
+  return WindowsThreadLayer::GetThreadId();
+#elif  TULIPTHREADS
+  return TulipThreadLayer::GetThreadId();
+#elif JAVA
+  if (TheUsingJNI() == true) {
+      return JNIThreadLayer::GetThreadId();
+  } else {
+      return JVMTIThreadLayer::GetThreadId();
+  }
+#elif TAU_OPENMP
+  return OpenMPLayer::TryGetTauThreadId();
+#elif TAU_PAPI_THREADS
+  return PapiThreadLayer::GetThreadId();
+#else  // if no other thread package is available
+  return 0;
+#endif // PTHREADS
+}
+
 int RtsLayer::unsafeThreadId(void)
 {
 #ifdef TAU_MPC
