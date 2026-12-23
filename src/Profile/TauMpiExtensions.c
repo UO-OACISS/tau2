@@ -8545,7 +8545,10 @@ int MPI_Init_thread( int * argc, char *** argv, int required, int * provided)
   int retvalue; 
   TAU_PROFILE_TIMER(t, "MPI_Init_thread()", "", TAU_MESSAGE); 
   TAU_PROFILE_START(t); 
+  /* Avoid wrapping internal MPI/PMIx/UCX threads spawned during MPI init. */
+  Tau_disable_pthread_tracking();
   retvalue = PMPI_Init_thread( argc, argv, required, provided) ; 
+  Tau_enable_pthread_tracking();
   TAU_PROFILE_STOP(t); 
   return retvalue; 
 }

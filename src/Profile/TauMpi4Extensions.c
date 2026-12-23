@@ -9416,7 +9416,10 @@ int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session* sess
   int retvalue;
   TAU_PROFILE_TIMER(t, "MPI_Session_init()", "", TAU_MESSAGE);
   TAU_PROFILE_START(t);
+  /* Avoid wrapping internal MPI/PMIx/UCX threads spawned during session init. */
+  Tau_disable_pthread_tracking();
   retvalue = PMPI_Session_init(info, errhandler, session);
+  Tau_enable_pthread_tracking();
   TAU_PROFILE_STOP(t);
   return retvalue;
 }

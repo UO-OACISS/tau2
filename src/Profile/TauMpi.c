@@ -2147,6 +2147,11 @@ int *provided;
 
   tau_mpi_init_predefined_constants();
 
+  /* Disable pthread wrapping during PMPI_Init_thread so internal MPI/PMIx/UCX
+   * progress threads are not wrapped mid-dlopen (avoiding _dl_load_lock vs.
+   * TAU lock/TLS deadlocks and shutdown races with unjoined daemon threads). */
+  Tau_disable_pthread_tracking();
+
   returnVal = PMPI_Init_thread( argc, argv, required, provided );
 
   TAU_PROFILE_STOP(tautimer);
@@ -2160,6 +2165,8 @@ int *provided;
 
   PMPI_Get_processor_name(procname, &procnamelength);
   TAU_METADATA("MPI Processor Name", procname);
+
+  Tau_enable_pthread_tracking();
 
 #ifdef TAU_MPI_T
   returnVal = Tau_MPI_T_initialization();
