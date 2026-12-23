@@ -1992,9 +1992,9 @@ static int parse_tau_cpu_thread_index(const std::string& name) {
 }
 
 /* Rewrite ProcessDescriptor (field 3) or ThreadDescriptor (field 4) submessage:
- *  - Rewrites pid (field 1) to a non-zero rank-unique integer (rank_index + 1)
- *    so cross-node OS PID collisions cannot merge unrelated ranks and rank 0
- *    never collides with Perfetto's reserved kernel swapper (pid=0 / upid=0).
+ *  - Sets pid (field 1) to new_pid (preserving the real OS PID when unique and
+ *    > 2, or using a synthetic PID >= 10000000 on cross-node PID collisions or
+ *    reserved Linux PIDs 0=swapper, 1=init, 2=kthreadd/"Kernel threads").
  *  - Optionally rewrites ThreadDescriptor.tid (field 2) so each rank's main
  *    thread has tid == new_pid (preventing phantom unnamed main threads).
  *  - Replaces/injects process_name (field 6) or thread_name (field 5). */
@@ -2783,11 +2783,11 @@ static void build_event_packet(
  * contiguous CPU Thread indices and sibling_order_rank, then counter/metadata
  * descriptors).
  *
- * Pass 2 streams non-descriptor event and incremental-state packets rank by
- * rank directly to the output writer while mapping sequence IDs densely and
- * salting track UUIDs.  Perfetto's TraceSorter reorders across ranks during
- * ingestion, so rank 0 uses O(num_ranks) memory and O(1) open file descriptors
- * instead of buffering the entire trace in RAM. */
+ * Pass 2 runs a streaming k-way min-heap merge of non-descriptor event and
+ * incremental-state packets ordered by (timestamp, rank) — falling back to
+ * RLIMIT_NOFILE-bounded multi-level batches at high rank counts — while
+ * mapping sequence IDs densely and salting track UUIDs.  Rank 0 keeps memory
+ * bounded to O(num_ranks) rather than buffering the entire trace in RAM. */
 static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
     if (num_ranks <= 0) {
         printf("TAU: Perfetto merge skipped: number of ranks provided was %d.\n", num_ranks);
@@ -2848,6 +2848,14 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
     uint64_t total_events_written = 0;
     int files_merged_count = 0;
     bool wrote_system_info = false;
+
+    // Reserve Linux special PIDs (0=swapper, 1=init, 2=kthreadd) because
+    // Perfetto UI groups pid=2 under "Kernel threads" above all user ranks.
+    // Preserve each rank's genuine OS PID (and main-thread OS TID) when unique
+    // and > 2; fall back to a synthetic int32-safe PID (> Linux PID_MAX_LIMIT)
+    // only on cross-node PID collisions or containerized PID <= 2.
+    std::unordered_set<uint64_t> used_pids = {0, 1, 2};
+    uint64_t next_synthetic_pid = 10000000ULL;
 
     std::vector<uint8_t> pkt_out;
     std::vector<uint8_t> scratch1;
@@ -2967,9 +2975,24 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
         reader.close_file();
 
         uint64_t uuid_salt = rank_uuid_salt(r);
-        // Use 1-based non-zero rank PID so rank 0 never collides with
-        // Perfetto's reserved kernel swapper (pid=0 / upid=0).
-        uint64_t new_pid = (uint64_t)(r + 1);
+        uint64_t rank_orig_pid = orig_process_pid;
+        if (rank_orig_pid == 0) {
+            for (const auto& kv : thread_descs) {
+                if (kv.second.has_orig_pid && kv.second.orig_pid != 0) {
+                    rank_orig_pid = kv.second.orig_pid;
+                    break;
+                }
+            }
+        }
+        uint64_t new_pid = 0;
+        if (rank_orig_pid > 2 && used_pids.insert(rank_orig_pid).second) {
+            new_pid = rank_orig_pid;
+        } else {
+            while (!used_pids.insert(next_synthetic_pid).second) {
+                next_synthetic_pid++;
+            }
+            new_pid = next_synthetic_pid++;
+        }
         char pname_buf[64];
         snprintf(pname_buf, sizeof(pname_buf), "Rank %d", r);
 
