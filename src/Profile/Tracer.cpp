@@ -110,8 +110,10 @@ static TraceThreadData* getTracerVector(int tid){
   // Populate once for this thread's own tid.  Publishing data after tid (with
   // a signal fence) ensures a signal handler on this thread never observes a
   // mismatched (tid, data) pair, and write-once immutability eliminates both
-  // read-side and write-side races under nested signals.
-  if (cache.data == NULL && tid == RtsLayer::myThread()) {
+  // read-side and write-side races under nested signals.  Use isCurrentThread()
+  // so foreign runtime/GPU callback threads do not trigger lazy OpenMP thread
+  // registration.
+  if (cache.data == NULL && RtsLayer::isCurrentThread(tid)) {
     cache.tid = tid;
     std::atomic_signal_fence(std::memory_order_seq_cst);
     cache.data = TVOut;

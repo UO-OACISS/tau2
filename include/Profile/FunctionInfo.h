@@ -230,6 +230,11 @@ static thread_local bool MetricThreadCacheDestroyed;
 // safe to acquire at that point.  volatile ensures the compiler cannot hoist
 // or reorder the flag stores relative to the push_back calls.
 static thread_local volatile bool MetricThreadCacheBeingModified;
+// Registered TAU thread ID that MetricThreadCache currently belongs to (-1
+// until populated on first self-thread miss). Trivial TLS (no init guard or
+// destructor) avoids freezing at 0 on pre-registration accesses and avoids
+// triggering lazy OpenMP thread registration from foreign runtime/GPU threads.
+static thread_local int MetricThreadCacheTid;
 static std::atomic<uint64_t> next_id; // The next available ID; incremented when function_info_id is set.
 uint64_t function_info_id; // This is set in FunctionInfo::FunctionInfoInit()
 // Written once (to false) during shutdown; read on every getFunctionMetric() call by all
@@ -246,8 +251,7 @@ FunctionMetrics* getFunctionMetric(unsigned int tid){
 	    fprintf(stderr,"TAU Warning: getting function from destructed thread!\n");
 	    return MOut;
     }*/
-    static thread_local const unsigned int local_tid = RtsLayer::myThread();
-
+    const int itid = static_cast<int>(tid);
 
     // Use thread-local optimization if the current thread is requesting its own metrics.
     // After the first time a thread requests its own metrics, we no longer have to lock.
@@ -256,7 +260,7 @@ FunctionMetrics* getFunctionMetric(unsigned int tid){
     // torn down and MetricThreadCache may have already been destructed.  The base class
     // ~vector<> frees the buffer without nulling _M_start/_M_finish, so size() can still
     // return a stale non-zero value and operator[] would read freed memory.
-    if(use_metric_tls.load(std::memory_order_relaxed) && tid == local_tid && !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified){
+    if(use_metric_tls.load(std::memory_order_relaxed) && itid == MetricThreadCacheTid && !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified){
         if(MetricThreadCache.size() > function_info_id) {
             MOut = MetricThreadCache.operator[](function_info_id);
             if(MOut != NULL) {
@@ -287,15 +291,26 @@ FunctionMetrics* getFunctionMetric(unsigned int tid){
     // Also skip if MetricThreadCacheBeingModified: a SIGPROF handler may have re-entered
     // getFunctionMetric() while the outer call is mid-push_back; the outer call will
     // finish the update once the signal handler returns.
-    if(use_metric_tls.load(std::memory_order_relaxed) && tid == local_tid && !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified) {
-        MetricThreadCacheBeingModified = true;
-        // Ensure the MetricThreadCache vector is long enough to hold the new entry.
-        while(MetricThreadCache.size() <= function_info_id) {
-            MetricThreadCache.push_back(NULL);
+    if(use_metric_tls.load(std::memory_order_relaxed) && !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified) {
+        const bool same_tid = (itid == MetricThreadCacheTid);
+        if(same_tid || RtsLayer::isCurrentThread(itid)) {
+            MetricThreadCacheBeingModified = true;
+            if(!same_tid) {
+                // Discard any entries cached under a pre-registration tid
+                // (e.g., tid 0 on an untracked pthread before RegisterThread()).
+                if(MetricThreadCacheTid != -1) {
+                    MetricThreadCache.clear();
+                }
+                MetricThreadCacheTid = itid;
+            }
+            // Ensure the MetricThreadCache vector is long enough to hold the new entry.
+            while(MetricThreadCache.size() <= function_info_id) {
+                MetricThreadCache.push_back(NULL);
+            }
+            // Store the FunctionMetrics pointer in the thread-local cache
+            MetricThreadCache.operator[](function_info_id) = MOut;
+            MetricThreadCacheBeingModified = false;
         }
-        // Store the FunctionMetrics pointer in the thread-local cache
-        MetricThreadCache.operator[](function_info_id) = MOut;
-        MetricThreadCacheBeingModified = false;
     }
     if(MOut==NULL){
 	    fprintf(stderr,"TAU Warning: getFunctionMetric returning NULL!\n");
@@ -341,7 +356,7 @@ public:
     // fInfoVectorMutex without growing FMetricList or allocating.
     if (use_metric_tls.load(std::memory_order_relaxed) &&
         !MetricThreadCacheDestroyed && !MetricThreadCacheBeingModified &&
-        tid == (unsigned int)RtsLayer::unsafeThreadId()) {
+        MetricThreadCacheTid == static_cast<int>(tid)) {
       if (MetricThreadCache.size() > function_info_id) {
         FunctionMetrics *m = MetricThreadCache.operator[](function_info_id);
         if (m != NULL) {

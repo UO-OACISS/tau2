@@ -2957,36 +2957,32 @@ static string& gTauApplication()
 // forward declare the function we need to use - it's defined later
 extern void Tau_pure_start_task_string(const string name, int tid);
 
-static inline void expandVector(vector<bool>* bv,int dex){
-    while(bv->size()<=dex){
-        bv->push_back(false);
-    }
-}
-
 /* We need a routine that will create a top level parent profiler and give
  * it a dummy name for the application, if just the MPI wrapper interposition
  * library is used without any instrumentation in main */
 extern "C" void Tau_create_top_level_timer_if_necessary_task(int tid)
 {
 #if ! (defined(TAU_VAMPIRTRACE) || defined(TAU_EPILOG) || defined(TAU_SCOREP))
+  if (tid < 0) return;
+
   TauInternalFunctionGuard protects_this_function;
 
-  /* After creating the ".TAU application" timer, we start it. In the
-   timer start code, it will call this function, so in that case,
-   return right away. */
-  static bool initialized = false;
-  static vector<bool> initializing;//[TAU_MAX_THREADS] = { false }; //TODO: DYNATHREAD
-  static vector<bool> initthread;//[TAU_MAX_THREADS] = { false }; //TODO: DYNATHREAD
-
+  /* Track whether atexit teardown has been registered and which tids are
+   * currently mid-initialization so recursive entry from inside
+   * Tau_pure_start_task_string() for the same tid returns immediately.
+   * Use byte storage (uint8_t) rather than std::vector<bool> so distinct tid
+   * slots do not share bitfield words, and guard all vector access with mtx. */
+  static std::atomic<bool> atexit_registered{false};
+  static vector<uint8_t> initializing;
   static std::mutex mtx;
 
-  /* Declared AFTER initializing/initthread/mtx so that it is destroyed FIRST
+  /* Declared AFTER initializing/mtx so that it is destroyed FIRST
    * (C++ static-local LIFO destruction order).  Its destructor fires
    * Tau_sampling_disable_signal() which sets the signal action to SIG_IGN and
    * cancels all outstanding per-thread POSIX timers.  This ensures no sampling
-   * signal can be delivered — and the handler cannot access the vectors above —
-   * after the vectors start to be destroyed.  The alive flag lets any
-   * concurrently executing signal handler bail out safely. */
+   * signal can be delivered — and the handler cannot access the vector above —
+   * after it starts to be destroyed.  The alive flag lets any concurrently
+   * executing signal handler bail out safely. */
   struct TauTimerStaticsGuard {
     std::atomic<bool> alive;
     TauTimerStaticsGuard() : alive(true) {}
@@ -2999,74 +2995,79 @@ extern "C" void Tau_create_top_level_timer_if_necessary_task(int tid)
   };
   static TauTimerStaticsGuard guard;
 
-  /* If the guard has been destroyed (program exit), the vectors below are
+  /* If the guard has been destroyed (program exit), the vector above is
    * either being destroyed or already gone — bail out. */
   if (!guard.alive.load(std::memory_order_acquire)) return;
 
-  if (!initialized && (initializing.size()<=tid || !initializing[tid])) {
-    std::lock_guard<std::mutex> lck (mtx);
-    if (!guard.alive.load(std::memory_order_acquire)) return;
-    expandVector(&initializing,tid);
-    expandVector(&initthread,tid);
-    if (!initialized) {
-      // whichever thread got here first, has the lock and will create the
-      // FunctionInfo object for the top level timer.
-      if (!TauInternal_CurrentProfiler(tid)) {
-#if defined(PTHREADS) && defined(TAU_GPU)
-        if (tid != 0 && RtsLayer::myNode() == -1) {
-          TAU_VERBOSE("Found node=-1\n");
-        }
-        else {
-          initthread[tid] = true;
-          initializing[tid] = true;
-          Tau_pure_start_task_string(gTauApplication(), tid);
-          atexit(Tau_profile_exit_all_threads);
-          initializing[tid] = false;
-          initialized = true;
-        }
-#else
-        initthread[tid] = true;
-        initializing[tid] = true;
-        Tau_pure_start_task_string(gTauApplication(), tid);
-        atexit(Tau_profile_exit_all_threads);
-        initializing[tid] = false;
-        initialized = true;
-#endif
-      }
-    }
+  /* Fast path: once process-wide atexit teardown is registered and this tid
+   * already has an active profiler on its stack, no top-level timer is needed
+   * (avoids acquiring mtx on every timer start under TAU_TRACK_IDLE_THREADS). */
+  if (atexit_registered.load(std::memory_order_acquire) &&
+      TauInternal_CurrentProfiler(tid) != NULL) {
+    return;
   }
 
-  if (initthread.size()<=tid || !initthread[tid] ||
-      (!TauInternal_CurrentProfiler(tid) && (initializing.size()<=tid || !initializing[tid]))) {
-    std::lock_guard<std::mutex> lck (mtx);
+  bool need_start = false;
+  bool need_atexit = false;
+  const size_t utid = static_cast<size_t>(tid);
+  {
+    std::lock_guard<std::mutex> lck(mtx);
     if (!guard.alive.load(std::memory_order_acquire)) return;
-    expandVector(&initializing,tid);
-    expandVector(&initthread,tid);
-    // if there is no top-level timer, create one - But only create one FunctionInfo object.
-    // that should be handled by the Tau_pure_start_task call.
-    // Also re-enter if the thread had a timer before but no longer does (e.g. between
-    // OPARI parallel regions) and is not currently mid-initialization (to avoid
-    // re-acquiring the non-recursive mutex and deadlocking).
+    if (initializing.size() <= utid) {
+      initializing.resize(utid + 1, 0);
+    }
+    if (initializing[utid]) {
+      return;
+    }
     if (!TauInternal_CurrentProfiler(tid)) {
 #if defined(PTHREADS) && defined(TAU_GPU)
       if (tid != 0 && RtsLayer::myNode() == -1) {
         TAU_VERBOSE("Found node=-1\n");
-      }
-      else {
-        initthread[tid] = true;
-        initializing[tid] = true;
-        Tau_pure_start_task_string(gTauApplication(), tid);
-        initializing[tid] = false;
+      } else {
+        initializing[utid] = 1;
+        need_start = true;
+        if (!atexit_registered.load(std::memory_order_relaxed)) {
+          atexit_registered.store(true, std::memory_order_release);
+          need_atexit = true;
+        }
       }
 #else
-      initthread[tid] = true;
-      initializing[tid] = true;
-      Tau_pure_start_task_string(gTauApplication(), tid);
-      initializing[tid] = false;
+      initializing[utid] = 1;
+      need_start = true;
+      if (!atexit_registered.load(std::memory_order_relaxed)) {
+        atexit_registered.store(true, std::memory_order_release);
+        need_atexit = true;
+      }
 #endif
     }
   }
 
+  if (!need_start) {
+    return;
+  }
+
+  /* Release mtx before starting ".TAU application" so downstream code (e.g.,
+   * OpenMPLayer lazy thread registration on a foreign GPU callback thread)
+   * can safely re-enter for a different tid without self-deadlocking on mtx. */
+  struct InitializingResetGuard {
+    std::mutex &m;
+    vector<uint8_t> &vec;
+    TauTimerStaticsGuard &g;
+    size_t idx;
+    ~InitializingResetGuard() {
+      if (g.alive.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lck(m);
+        if (g.alive.load(std::memory_order_acquire) && idx < vec.size()) {
+          vec[idx] = 0;
+        }
+      }
+    }
+  } resetGuard{mtx, initializing, guard, utid};
+
+  Tau_pure_start_task_string(gTauApplication(), tid);
+  if (need_atexit) {
+    atexit(Tau_profile_exit_all_threads);
+  }
 #endif
 }
 

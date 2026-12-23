@@ -190,25 +190,23 @@ inline void checkProfilerVector(int tid){
 }
 
 
-static thread_local int local_tid = RtsLayer::myThread();
-static thread_local ProfilerData* PD_cache=0;
+static thread_local int pd_cache_tid = -1;
+static thread_local ProfilerData* PD_cache = 0;
 
 static inline ProfilerData& getProfilerData(int tid){
-
-    if(tid == local_tid){
-        if(PD_cache!=0){
-            return *PD_cache;
-        }
+    if (PD_cache != 0 && tid == pd_cache_tid) {
+        return *PD_cache;
     }
 
-    //printf("CACHE MISSED seeking %d on %d!!!\n",tid,local_tid);
-    std::lock_guard<std::mutex> guard(ProfilerVectorMutex);
-    checkProfilerVector(tid);
-    ProfilerData* PDOut=TheProfilerThreadList()[tid];
-    if(tid == local_tid){
-        if(PD_cache==0){
-            PD_cache=PDOut;
-        }
+    ProfilerData* PDOut;
+    {
+        std::lock_guard<std::mutex> guard(ProfilerVectorMutex);
+        checkProfilerVector(tid);
+        PDOut = TheProfilerThreadList()[tid];
+    }
+    if (RtsLayer::isCurrentThread(tid)) {
+        PD_cache = PDOut;
+        pd_cache_tid = tid;
     }
     return *PDOut;
 }

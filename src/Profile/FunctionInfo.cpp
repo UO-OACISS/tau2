@@ -157,6 +157,7 @@ thread_local FunctionInfo::FMetricListVector_local FunctionInfo::MetricThreadCac
 // Trivial type: no destructor, storage valid for the entire thread lifetime.
 thread_local bool FunctionInfo::MetricThreadCacheDestroyed = false;
 thread_local volatile bool FunctionInfo::MetricThreadCacheBeingModified = false;
+thread_local int FunctionInfo::MetricThreadCacheTid = -1;
 std::atomic<bool> FunctionInfo::use_metric_tls{true};
 //bool FunctionInfo::destructed = false;
 //thread_local bool FunctionInfo::destructed_local = false;
