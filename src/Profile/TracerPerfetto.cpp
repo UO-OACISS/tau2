@@ -1993,7 +1993,7 @@ static int parse_tau_cpu_thread_index(const std::string& name) {
 
 /* Rewrite ProcessDescriptor (field 3) or ThreadDescriptor (field 4) submessage:
  *  - Sets pid (field 1) to new_pid (preserving the real OS PID when unique and
- *    > 2, or using a synthetic PID >= 10000000 on cross-node PID collisions or
+ *    > 2, or using a synthetic PID >= 20000000 on cross-node PID collisions or
  *    reserved Linux PIDs 0=swapper, 1=init, 2=kthreadd/"Kernel threads").
  *  - Optionally rewrites ThreadDescriptor.tid (field 2) so each rank's main
  *    thread has tid == new_pid (preventing phantom unnamed main threads).
@@ -2852,10 +2852,11 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
     // Reserve Linux special PIDs (0=swapper, 1=init, 2=kthreadd) because
     // Perfetto UI groups pid=2 under "Kernel threads" above all user ranks.
     // Preserve each rank's genuine OS PID (and main-thread OS TID) when unique
-    // and > 2; fall back to a synthetic int32-safe PID (> Linux PID_MAX_LIMIT)
+    // and > 2; fall back to a synthetic int32-safe PID (starting at 20000000,
+    // disjoint from Linux PIDs <= 4M and fake GPU TIDs starting at 10000000)
     // only on cross-node PID collisions or containerized PID <= 2.
     std::unordered_set<uint64_t> used_pids = {0, 1, 2};
-    uint64_t next_synthetic_pid = 10000000ULL;
+    uint64_t next_synthetic_pid = 20000000ULL;
 
     std::vector<uint8_t> pkt_out;
     std::vector<uint8_t> scratch1;
