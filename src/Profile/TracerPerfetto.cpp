@@ -241,6 +241,7 @@ struct PerfettoGlobal {
 
     int file_fd = -1;
     int init_rank = -2;   // Rank used when perfetto_do_init was called
+    int mpi_world_size = 0; // Captured in ShutdownComms before PMPI_Finalize
     bool per_rank_path_is_pid_scoped = false;
     std::string per_rank_path;
     std::unique_ptr<perfetto::TracingSession> session;
@@ -762,6 +763,11 @@ static void perfetto_do_init(int init_tid) {
     if (!pid_scoped) {
         snprintf(path_buf, sizeof(path_buf), "%s/tau.rank_%d.perfetto",
                  tracedir, rank);
+        // Clear any stale completion sentinel from a prior run before truncating
+        // this rank's trace file.
+        char stale_done[1088];
+        snprintf(stale_done, sizeof(stale_done), "%s.done", path_buf);
+        unlink(stale_done);
     }
 
     int fd = open(path_buf, O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -907,16 +913,47 @@ static void perfetto_finalize_locked() {
         }
     }
 
-	char done_path[1024];
-    snprintf(done_path, sizeof(done_path), "%s.done", g_perfetto.per_rank_path.c_str());
-    int fd = open(done_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (fd >= 0) {
-        if (write(fd, "done\n", 5) < 0) {
-            /* Best-effort completion marker */
-        }
-        close(fd);
+    struct stat st;
+    off_t file_bytes = 0;
+    if (!g_perfetto.per_rank_path.empty() &&
+        stat(g_perfetto.per_rank_path.c_str(), &st) == 0) {
+        file_bytes = st.st_size;
     }
-	
+
+    // Publish completion marker atomically (write size -> fsync -> rename)
+    // only when rank-0 merging is enabled. Including the final byte count lets
+    // rank 0 verify close-to-open metadata visibility on shared filesystems.
+    if (TauEnv_get_perfetto_merge() && !g_perfetto.per_rank_path.empty()) {
+        char tmp_done[1152];
+        char done_path[1088];
+        snprintf(tmp_done, sizeof(tmp_done), "%s.done.tmp.%ld",
+                 g_perfetto.per_rank_path.c_str(), (long)getpid());
+        snprintf(done_path, sizeof(done_path), "%s.done",
+                 g_perfetto.per_rank_path.c_str());
+        int fd = open(tmp_done, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char size_buf[64];
+            int slen = snprintf(size_buf, sizeof(size_buf), "%lld\n", (long long)file_bytes);
+            if (slen > 0) {
+                size_t written = 0;
+                while (written < (size_t)slen) {
+                    ssize_t n = write(fd, size_buf + written, (size_t)slen - written);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    written += (size_t)n;
+                }
+            }
+            fsync(fd);
+            close(fd);
+            if (rename(tmp_done, done_path) != 0) {
+                unlink(tmp_done);
+            }
+        }
+    }
+
     // Check for possible data loss: sum per-thread counters and warn if
     // the output file is unexpectedly small relative to emitted events.
     uint64_t total_events = 0;
@@ -924,12 +961,6 @@ static void perfetto_finalize_locked() {
         if (td_iter) {
             total_events += td_iter->events_emitted.load(std::memory_order_relaxed);
         }
-    }
-    struct stat st;
-    off_t file_bytes = 0;
-    if (!g_perfetto.per_rank_path.empty() &&
-        stat(g_perfetto.per_rank_path.c_str(), &st) == 0) {
-        file_bytes = st.st_size;
     }
     // Heuristic: each trace event typically produces >=10 bytes on disk.
     // If we emitted events but the file is nearly empty, data was lost.
@@ -1710,7 +1741,36 @@ void TauTracePerfettoShutdownComms(int tid){
             }
         }
     }
+    // Flush bulk trace data to disk before PMPI_Finalize so post-MPI close only
+    // writes final timer stops (MPI_Finalize, main, .TAU application) and
+    // TAU Metadata.
     TauTracePerfettoFlushBuffer(tid);
+
+#ifdef TAU_MPI
+    {
+        int mpi_init = 0, mpi_fin = 0;
+        PMPI_Initialized(&mpi_init);
+        PMPI_Finalized(&mpi_fin);
+        if (mpi_init && !mpi_fin) {
+            int comm_size = 1;
+            if (PMPI_Comm_size(MPI_COMM_WORLD, &comm_size) == MPI_SUCCESS && comm_size > 0) {
+                g_perfetto.mpi_world_size = comm_size;
+            }
+            // Remove any stale .done sentinel for this rank before entering the
+            // pre-finalize barrier so rank 0 cannot observe an old sentinel from
+            // a prior run while waiting post-PMPI_Finalize.
+            const char* tracedir = TauEnv_get_tracedir() ? TauEnv_get_tracedir() : ".";
+            char stale_done[1088];
+            snprintf(stale_done, sizeof(stale_done), "%s/tau.rank_%d.perfetto.done",
+                     tracedir, my_rank);
+            unlink(stale_done);
+
+            if (comm_size > 1 && TauEnv_get_set_node() == -1) {
+                PMPI_Barrier(MPI_COMM_WORLD);
+            }
+        }
+    }
+#endif
 }
 
 
@@ -3230,6 +3290,13 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                files_merged_count);
         printf("TAU: Perfetto merge complete (%d of %d expected files merged) in %.2f seconds.\n",
                files_merged_count, num_ranks, merge_elapsed);
+        // Always remove transient .done coordination markers; only remove
+        // per-rank .perfetto trace files when TAU_PERFETTO_KEEP_FILES is 0.
+        for (int i = 0; i < num_ranks; ++i) {
+            char done_path[1088];
+            snprintf(done_path, sizeof(done_path), "%s/tau.rank_%d.perfetto.done", dir, i);
+            unlink(done_path);
+        }
         if (TauEnv_get_perfetto_keep_files()) {
             printf("TAU: Perfetto: Keeping per-rank trace files (TAU_PERFETTO_KEEP_FILES=1).\n");
         } else {
@@ -3238,9 +3305,6 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                 char rank_path[1024];
                 snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, i);
                 unlink(rank_path);
-                char done_path[1024];
-                snprintf(done_path, sizeof(done_path), "%s/tau.rank_%d.perfetto.done", dir, i);
-                unlink(done_path);
             }
         }
     } else {
@@ -3255,11 +3319,37 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
     fflush(stdout);
 }
 
+// Read expected byte size from an atomically published .done sentinel.
+// Returns true if the sentinel exists and is readable (setting *out_expected
+// to >= 0 if a numeric byte count is present, or -1 for legacy "done\n").
+static bool read_sentinel_expected_size(const char* sentinel_path, off_t* out_expected) {
+    int fd = open(sentinel_path, O_RDONLY);
+    if (fd < 0) return false;
+    char buf[64];
+    ssize_t n = 0;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    char* endp = nullptr;
+    long long val = strtoll(buf, &endp, 10);
+    if (endp != buf && val >= 0) {
+        *out_expected = (off_t)val;
+    } else {
+        *out_expected = -1;
+    }
+    return true;
+}
+
+/* Wait for all per-rank .done sentinels and verify close-to-open size
+ * visibility of each rank's trace file.  Tracks only still-pending ranks so
+ * shared-filesystem metadata ops scale as O(N) instead of O(N * polls), with
+ * adaptive backoff (10 ms .. 1000 ms) to avoid hammering Lustre/GPFS/NFS. */
 static bool TauPerfettoWaitForSentinels(const char* dir, int total_ranks) {
     const int max_wait_sec = 120;
-    const int check_interval_ms = 250;
-	
-	if(total_ranks <= 1) {
+    if (total_ranks <= 1) {
         return true;
     }
 
@@ -3267,44 +3357,79 @@ static bool TauPerfettoWaitForSentinels(const char* dir, int total_ranks) {
            total_ranks, max_wait_sec);
     fflush(stdout);
 
-    auto start_time = time(nullptr);
+    std::vector<int> pending;
+    pending.reserve((size_t)total_ranks);
+    for (int i = 0; i < total_ranks; ++i) {
+        pending.push_back(i);
+    }
 
-    while (true) {
-        std::vector<int> missing_ranks;
-        for (int i = 0; i < total_ranks; ++i) {
-            char sentinel_path[1024];
-            snprintf(sentinel_path, sizeof(sentinel_path), "%s/tau.rank_%d.perfetto.done", dir, i);
-            
-            if (!file_exists(sentinel_path)) {
-                missing_ranks.push_back(i);
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    int backoff_ms = 10;
+
+    while (!pending.empty()) {
+        size_t before = pending.size();
+        size_t keep = 0;
+        for (size_t idx = 0; idx < pending.size(); ++idx) {
+            int r = pending[idx];
+            char sentinel_path[1088];
+            snprintf(sentinel_path, sizeof(sentinel_path),
+                     "%s/tau.rank_%d.perfetto.done", dir, r);
+            off_t expected_bytes = -1;
+            bool ready = false;
+            if (read_sentinel_expected_size(sentinel_path, &expected_bytes)) {
+                char rank_path[1024];
+                snprintf(rank_path, sizeof(rank_path),
+                         "%s/tau.rank_%d.perfetto", dir, r);
+                struct stat st;
+                if (stat(rank_path, &st) == 0 &&
+                    (expected_bytes < 0 || st.st_size >= expected_bytes)) {
+                    ready = true;
+                }
+            }
+            if (!ready) {
+                pending[keep++] = r;
             }
         }
+        pending.resize(keep);
 
-        if (missing_ranks.empty()) {
+        if (pending.empty()) {
             printf("TAU: Perfetto: All %d ranks complete.\n", total_ranks);
             fflush(stdout);
             return true;
         }
 
-        if (difftime(time(nullptr), start_time) > max_wait_sec) {
-            fprintf(stderr, "TAU: Perfetto: ERROR: Timed out after %d seconds waiting for sentinel files.\n", max_wait_sec);
-            
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        double elapsed = (now_ts.tv_sec - start_ts.tv_sec)
+            + (now_ts.tv_nsec - start_ts.tv_nsec) / 1.0e9;
+        if (elapsed > (double)max_wait_sec) {
+            fprintf(stderr, "TAU: Perfetto: ERROR: Timed out after %d seconds waiting for sentinel files.\n",
+                    max_wait_sec);
             std::string missing_list_str;
-            for(size_t i = 0; i < missing_ranks.size(); ++i) {
-                if (i >= 5) { // Don't print a huge list
-                    missing_list_str += "and " + std::to_string(missing_ranks.size() - i) + " more...";
+            for (size_t i = 0; i < pending.size(); ++i) {
+                if (i >= 5) {
+                    missing_list_str += "and " + std::to_string(pending.size() - i) + " more...";
                     break;
                 }
-                missing_list_str += std::to_string(missing_ranks[i]) + (i < missing_ranks.size() - 1 ? ", " : "");
+                missing_list_str += std::to_string(pending[i])
+                    + (i + 1 < pending.size() ? ", " : "");
             }
-            fprintf(stderr, "TAU: Perfetto: Missing sentinel files from the following ranks: %s\n", missing_list_str.c_str());
+            fprintf(stderr, "TAU: Perfetto: Missing sentinel files from the following ranks: %s\n",
+                    missing_list_str.c_str());
             fprintf(stderr, "TAU: Perfetto: Aborting merge.\n");
             fflush(stderr);
             return false;
         }
 
-        usleep(check_interval_ms * 1000);
+        if (pending.size() < before) {
+            backoff_ms = 10; // Progress made; poll responsively
+        } else {
+            backoff_ms = std::min(backoff_ms * 2, 1000);
+        }
+        usleep((useconds_t)backoff_ms * 1000U);
     }
+    return true;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -3345,35 +3470,34 @@ void TauTracePerfettoClose(int tid){
             }
         }
 
-        // Rank-0: print user-facing info about per-rank files
+        // Rank-0: merge per-rank traces or report per-rank output location
         if (is_rank0()) {
-			 if (TauEnv_get_perfetto_merge()) { 
-				const char* outdir = TauEnv_get_tracedir();
-				if (!outdir || !*outdir) outdir = ".";
-				int nodes=tau_totalnodes(0,0);
-				/* Fallback: if tau_totalnodes was never set (e.g. MPI_Init
-				 * guard skipped the block because MPI was already initialized),
-				 * scan the trace directory for per-rank files. */
-				if (nodes <= 1) {
-					int scanned = TauPerfettoCountRankFiles(outdir);
-					if (scanned > nodes) {
-						TAU_VERBOSE("TAU: Perfetto: tau_totalnodes=%d but found %d rank files; using scanned count.\n",
-									nodes, scanned);
-						nodes = scanned;
-					}
-				}
-				TauPerfettoWaitForSentinels(outdir, nodes);
-                TauPerfettoMergeAllRanks(outdir, nodes);
-            } else {
             const char* outdir = TauEnv_get_tracedir();
             if (!outdir || !*outdir) outdir = ".";
-            printf("TAU: Perfetto trace files written to %s\n", outdir);
-            printf("TAU: To merge per-rank traces:\n");
-            printf("TAU:   cat tau.rank_*.perfetto > tau.perfetto\n");
-            printf("TAU: To compress the trace:\n");
-            printf("TAU:   gzip -c tau.perfetto > tau.perfetto.gz\n");
-            fflush(stdout);
-			}
+            if (TauEnv_get_perfetto_merge()) {
+                int nodes = g_perfetto.mpi_world_size;
+                if (nodes <= 1) {
+                    nodes = tau_totalnodes(0, 0);
+                }
+                /* Fallback: if neither MPI_Finalize nor tau_totalnodes set the
+                 * rank count, scan the trace directory for per-rank files. */
+                if (nodes <= 1) {
+                    int scanned = TauPerfettoCountRankFiles(outdir);
+                    if (scanned > nodes) {
+                        TAU_VERBOSE("TAU: Perfetto: tau_totalnodes=%d but found %d rank files; using scanned count.\n",
+                                    nodes, scanned);
+                        nodes = scanned;
+                    }
+                }
+                if (TauPerfettoWaitForSentinels(outdir, nodes)) {
+                    TauPerfettoMergeAllRanks(outdir, nodes);
+                }
+            } else {
+                printf("TAU: Perfetto per-rank trace files written to %s/tau.rank_*.perfetto (TAU_PERFETTO_MERGE=0).\n",
+                       outdir);
+                printf("TAU: Open individual rank files directly in Perfetto UI, or re-run with TAU_PERFETTO_MERGE=1 to produce a merged trace.\n");
+                fflush(stdout);
+            }
         }
     }
 }

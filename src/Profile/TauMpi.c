@@ -23,6 +23,7 @@
 #include <Profile/TauRequest.h>
 #include <Profile/TauSampling.h>
 #include <Profile/TauTraceOTF2.h>
+#include <Profile/TauTracePerfetto.h>
 #include <Profile/TauUtil.h>
 #include <Profile/TauPlugin.h>
 #include <Profile/TauPluginInternals.h>
@@ -1887,6 +1888,11 @@ int  MPI_Finalize(  )
 #ifdef TAU_OTF2
    if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_OTF2) {
      TauTraceOTF2ShutdownComms(Tau_get_local_tid());
+   }
+#endif
+#ifdef TAU_PERFETTO
+   if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_PERFETTO) {
+     TauTracePerfettoShutdownComms(Tau_get_local_tid());
    }
 #endif
 
