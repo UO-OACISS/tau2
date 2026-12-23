@@ -29,12 +29,14 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <queue>
 #include <string>
 #include <atomic>
 #include <algorithm>
 #include <functional>
 #include <dirent.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <zlib.h>
 #include <sched.h>
 
@@ -1743,10 +1745,10 @@ static int TauPerfettoCountRankFiles(const char* dir) {
     return count;
 }
 
-/* ---- Protobuf varint helpers for merge-time sequence ID rewriting ---- */
+/* ---- Protobuf wire helpers for streaming merge ---- */
 
-// Encode a uint64 as a protobuf varint into buf. Returns bytes written.
-static int encode_varint(uint64_t value, uint8_t* buf) {
+// Encode a uint64 as a protobuf varint into buf. Returns bytes written (1..10).
+static inline int encode_varint(uint64_t value, uint8_t* buf) {
     int n = 0;
     while (value > 0x7F) {
         buf[n++] = (uint8_t)((value & 0x7F) | 0x80);
@@ -1756,128 +1758,232 @@ static int encode_varint(uint64_t value, uint8_t* buf) {
     return n;
 }
 
-// Decode a protobuf varint from data at *pos. Returns value, advances *pos.
-static uint64_t decode_varint(const uint8_t* data, size_t len, size_t* pos) {
+static inline void append_varint(std::vector<uint8_t>& out, uint64_t value) {
+    uint8_t buf[10];
+    int n = encode_varint(value, buf);
+    out.insert(out.end(), buf, buf + n);
+}
+
+static inline void append_varint_field(std::vector<uint8_t>& out,
+                                       uint32_t field_number, uint64_t value) {
+    append_varint(out, ((uint64_t)field_number << 3) | 0ULL);
+    append_varint(out, value);
+}
+
+static inline void append_bytes_field(std::vector<uint8_t>& out,
+                                      uint32_t field_number,
+                                      const uint8_t* data, size_t len) {
+    append_varint(out, ((uint64_t)field_number << 3) | 2ULL);
+    append_varint(out, (uint64_t)len);
+    if (len > 0) {
+        out.insert(out.end(), data, data + len);
+    }
+}
+
+// Decode a protobuf varint from data at *pos. Returns false if truncated or
+// malformed (>64-bit / >10 bytes).
+static inline bool decode_varint_checked(const uint8_t* data, size_t len,
+                                         size_t* pos, uint64_t* out) {
     uint64_t result = 0;
     int shift = 0;
     while (*pos < len) {
         uint8_t b = data[*pos];
         (*pos)++;
+        if (shift >= 64 || (shift == 63 && (b & 0x7F) > 1)) {
+            return false;
+        }
         result |= (uint64_t)(b & 0x7F) << shift;
-        if (!(b & 0x80)) return result;
+        if (!(b & 0x80)) {
+            *out = result;
+            return true;
+        }
         shift += 7;
-        if (shift >= 64) break;
     }
-    return result; // truncated
+    return false;
 }
 
-// Skip a protobuf field value based on wire type. Returns false if unparseable.
+// Skip a protobuf field value using overflow-safe bounds checks.
 static bool skip_field(const uint8_t* data, size_t len, size_t* pos, int wire_type) {
+    if (*pos > len) return false;
     switch (wire_type) {
-        case 0: // varint
-            while (*pos < len && (data[*pos] & 0x80)) (*pos)++;
-            if (*pos < len) (*pos)++;
-            return true;
+        case 0: { // varint
+            uint64_t dummy = 0;
+            return decode_varint_checked(data, len, pos, &dummy);
+        }
         case 1: // 64-bit
+            if (len - *pos < 8) return false;
             *pos += 8;
-            return *pos <= len;
+            return true;
         case 2: { // length-delimited
-            uint64_t slen = decode_varint(data, len, pos);
-            *pos += slen;
-            return *pos <= len;
+            uint64_t slen = 0;
+            if (!decode_varint_checked(data, len, pos, &slen)) return false;
+            if (slen > (uint64_t)(len - *pos)) return false;
+            *pos += (size_t)slen;
+            return true;
         }
         case 5: // 32-bit
+            if (len - *pos < 4) return false;
             *pos += 4;
-            return *pos <= len;
+            return true;
         default:
             return false;
     }
 }
 
-static std::string extract_thread_name(const uint8_t* data, size_t len) {
+// Per-rank 64-bit non-zero UUID salt. Perfetto's ComputeProcessUuid() hashes
+// (process_start_time, pid), which can collide across identical HPC nodes;
+// XORing a rank-unique salt into non-zero track UUIDs guarantees isolation.
+static inline uint64_t rank_uuid_salt(int rank_index) {
+    uint64_t x = (uint64_t)(rank_index + 1) * 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    return x != 0 ? x : 1ULL;
+}
+
+static inline uint64_t salt_uuid(uint64_t uuid, uint64_t salt) {
+    if (uuid == 0) return 0; // Root track (uuid=0) stays global root
+    uint64_t out = uuid ^ salt;
+    return out != 0 ? out : salt;
+}
+
+static inline uint64_t map_rank_seq_id(
+        uint64_t old_seq,
+        std::unordered_map<uint64_t, uint64_t>& seq_map,
+        uint64_t& next_global_seq) {
+    auto it = seq_map.find(old_seq);
+    if (it != seq_map.end()) return it->second;
+    uint64_t assigned = next_global_seq++;
+    seq_map.emplace(old_seq, assigned);
+    return assigned;
+}
+
+static bool extract_pid_from_submessage(const uint8_t* data, size_t len, uint64_t* out_pid) {
     size_t pos = 0;
     while (pos < len) {
-        uint64_t tag = decode_varint(data, len, &pos);
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) return false;
         uint32_t fn = (uint32_t)(tag >> 3);
         int wt = (int)(tag & 0x07);
-        if (fn == 5 && wt == 2) {
-            uint64_t slen = decode_varint(data, len, &pos);
-            if (pos + slen <= len) {
-                return std::string((const char*)(data + pos), slen);
-            }
-            break;
+        if (fn == 1 && wt == 0) {
+            return decode_varint_checked(data, len, &pos, out_pid);
+        }
+        if (!skip_field(data, len, &pos, wt)) return false;
+    }
+    return false;
+}
+
+static void extract_thread_desc_fields(const uint8_t* data, size_t len,
+                                       uint64_t* out_pid, bool* has_pid,
+                                       uint64_t* out_tid, bool* has_tid,
+                                       std::string* out_name) {
+    *has_pid = false;
+    *has_tid = false;
+    out_name->clear();
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) break;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+        if (fn == 1 && wt == 0) {
+            if (!decode_varint_checked(data, len, &pos, out_pid)) break;
+            *has_pid = true;
+        } else if (fn == 2 && wt == 0) {
+            if (!decode_varint_checked(data, len, &pos, out_tid)) break;
+            *has_tid = true;
+        } else if (fn == 5 && wt == 2) {
+            uint64_t slen = 0;
+            if (!decode_varint_checked(data, len, &pos, &slen)) break;
+            if (slen > (uint64_t)(len - pos)) break;
+            out_name->assign((const char*)(data + pos), (size_t)slen);
+            pos += (size_t)slen;
         } else {
             if (!skip_field(data, len, &pos, wt)) break;
         }
     }
-    return "";
 }
 
-/* Rewrite fields inside a ProcessDescriptor or ThreadDescriptor
- * submessage for merge-time naming.
- * When new_process_name is non-null, replaces field 6 (process_name)
- * with the given string.  The Perfetto UI displays process groups as
- * "{process_name} {pid}", so setting process_name="Rank" with
- * pid=rank gives clean "Rank 0" through "Rank N" labels.
- * When new_thread_name is non-null, replaces field 5 (thread_name)
- * in ThreadDescriptor.  The Perfetto UI displays thread tracks as
- * "{thread_name} {tid}".
- * Numeric PIDs/TIDs are preserved as-is (real OS values, not rewritten).
- * Returns a new submessage with modifications applied. */
-static std::vector<uint8_t> rewrite_pid_in_submessage(
+static bool is_gpu_thread_name(const std::string& name) {
+    return (name.compare(0, 5, "CUDA ") == 0 ||
+            name.compare(0, 3, "GPU") == 0 ||
+            name.compare(0, 5, "NCCL ") == 0);
+}
+
+// Higher priority wins when deduplicating multiple ThreadDescriptors for the
+// same UUID: explicit TAU rank/GPU names override SDK-default /proc/self/comm.
+static int thread_name_priority(const std::string& name) {
+    if (name.empty()) return 0;
+    if (name.compare(0, 5, "Rank ") == 0 || is_gpu_thread_name(name)) return 2;
+    return 1;
+}
+
+// Parse T from "Rank N, CPU Thread T"; returns -1 if not a TAU CPU thread label.
+static int parse_tau_cpu_thread_index(const std::string& name) {
+    const char* marker = ", CPU Thread ";
+    size_t p = name.find(marker);
+    if (p == std::string::npos) return -1;
+    p += strlen(marker);
+    if (p >= name.size() || name[p] < '0' || name[p] > '9') return -1;
+    char* endp = nullptr;
+    long val = strtol(name.c_str() + p, &endp, 10);
+    if (endp == name.c_str() + p || val < 0 || val > 1000000) return -1;
+    return (int)val;
+}
+
+/* Rewrite ProcessDescriptor (field 3) or ThreadDescriptor (field 4) submessage:
+ *  - Rewrites pid (field 1) to a non-zero rank-unique integer (rank_index + 1)
+ *    so cross-node OS PID collisions cannot merge unrelated ranks and rank 0
+ *    never collides with Perfetto's reserved kernel swapper (pid=0 / upid=0).
+ *  - Optionally rewrites ThreadDescriptor.tid (field 2) so each rank's main
+ *    thread has tid == new_pid (preventing phantom unnamed main threads).
+ *  - Replaces/injects process_name (field 6) or thread_name (field 5). */
+static void rewrite_pid_in_submessage(
         const uint8_t* data, size_t len,
-        const char* new_process_name = nullptr,
-        const char* new_thread_name = nullptr) {
-    std::vector<uint8_t> out;
-    out.reserve(len + 40);
-    bool found_process_name = false;
-    bool found_thread_name = false;
+        uint64_t new_pid,
+        bool rewrite_tid, uint64_t new_tid,
+        const char* new_process_name,
+        const char* new_thread_name,
+        std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(len + 48);
+    bool wrote_pid = false;
+    bool wrote_tid = false;
+    bool wrote_process_name = false;
+    bool wrote_thread_name = false;
+
     size_t pos = 0;
     while (pos < len) {
         size_t field_start = pos;
-        uint64_t tag = decode_varint(data, len, &pos);
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) break;
         uint32_t fn = (uint32_t)(tag >> 3);
         int wt = (int)(tag & 0x07);
-        if (fn == 6) {
-            // ProcessDescriptor.process_name (field 6).
-            // If new_process_name is provided, replace it; otherwise strip it
-            // so UI naming is driven by TrackDescriptor.name.
+
+        if (fn == 1 && wt == 0) {
+            uint64_t old_pid = 0;
+            if (!decode_varint_checked(data, len, &pos, &old_pid)) break;
+            append_varint_field(out, 1, new_pid);
+            wrote_pid = true;
+        } else if (fn == 2 && wt == 0 && rewrite_tid) {
+            uint64_t old_tid = 0;
+            if (!decode_varint_checked(data, len, &pos, &old_tid)) break;
+            append_varint_field(out, 2, new_tid);
+            wrote_tid = true;
+        } else if (fn == 6 && new_process_name) {
             size_t field_end = pos;
             if (!skip_field(data, len, &field_end, wt)) break;
-            if (new_process_name) {
-                pos = field_end;
-                size_t name_len = strlen(new_process_name);
-                uint8_t tag_buf[10];
-                int tag_len = encode_varint((6 << 3) | 2, tag_buf);
-                out.insert(out.end(), tag_buf, tag_buf + tag_len);
-                uint8_t len_buf[10];
-                int len_n = encode_varint(name_len, len_buf);
-                out.insert(out.end(), len_buf, len_buf + len_n);
-                out.insert(out.end(),
-                           (const uint8_t*)new_process_name,
-                           (const uint8_t*)new_process_name + name_len);
-                found_process_name = true;
-            } else {
-                pos = field_end; // strip
-            }
+            pos = field_end;
+            append_bytes_field(out, 6, (const uint8_t*)new_process_name,
+                               strlen(new_process_name));
+            wrote_process_name = true;
         } else if (fn == 5 && wt == 2 && new_thread_name) {
-            // Replace thread_name (field 5) with the given label.
-            // The Perfetto UI displays "{thread_name} {tid}".
             size_t field_end = pos;
             if (!skip_field(data, len, &field_end, wt)) break;
             pos = field_end;
-            // Emit replacement field 5
-            size_t name_len = strlen(new_thread_name);
-            uint8_t tag_buf[10];
-            int tag_len = encode_varint((5 << 3) | 2, tag_buf);
-            out.insert(out.end(), tag_buf, tag_buf + tag_len);
-            uint8_t len_buf[10];
-            int len_n = encode_varint(name_len, len_buf);
-            out.insert(out.end(), len_buf, len_buf + len_n);
-            out.insert(out.end(),
-                       (const uint8_t*)new_thread_name,
-                       (const uint8_t*)new_thread_name + name_len);
-            found_thread_name = true;
+            append_bytes_field(out, 5, (const uint8_t*)new_thread_name,
+                               strlen(new_thread_name));
+            wrote_thread_name = true;
         } else {
             size_t field_end = pos;
             if (!skip_field(data, len, &field_end, wt)) break;
@@ -1885,133 +1991,85 @@ static std::vector<uint8_t> rewrite_pid_in_submessage(
             pos = field_end;
         }
     }
-    // If original had no process_name and we need to set one, inject it
-    if (new_process_name && !found_process_name) {
-        size_t name_len = strlen(new_process_name);
-        uint8_t tag_buf[10];
-        int tag_len = encode_varint((6 << 3) | 2, tag_buf);
-        out.insert(out.end(), tag_buf, tag_buf + tag_len);
-        uint8_t len_buf[10];
-        int len_n = encode_varint(name_len, len_buf);
-        out.insert(out.end(), len_buf, len_buf + len_n);
-        out.insert(out.end(),
-                   (const uint8_t*)new_process_name,
-                   (const uint8_t*)new_process_name + name_len);
+
+    if (!wrote_pid) {
+        append_varint_field(out, 1, new_pid);
     }
-    // If original had no thread_name and we need to set one, inject it
-    if (new_thread_name && !found_thread_name) {
-        size_t name_len = strlen(new_thread_name);
-        uint8_t tag_buf[10];
-        int tag_len = encode_varint((5 << 3) | 2, tag_buf);
-        out.insert(out.end(), tag_buf, tag_buf + tag_len);
-        uint8_t len_buf[10];
-        int len_n = encode_varint(name_len, len_buf);
-        out.insert(out.end(), len_buf, len_buf + len_n);
-        out.insert(out.end(),
-                   (const uint8_t*)new_thread_name,
-                   (const uint8_t*)new_thread_name + name_len);
+    if (rewrite_tid && !wrote_tid) {
+        append_varint_field(out, 2, new_tid);
     }
-    return out;
+    if (new_process_name && !wrote_process_name) {
+        append_bytes_field(out, 6, (const uint8_t*)new_process_name,
+                           strlen(new_process_name));
+    }
+    if (new_thread_name && !wrote_thread_name) {
+        append_bytes_field(out, 5, (const uint8_t*)new_thread_name,
+                           strlen(new_thread_name));
+    }
 }
 
-/* Rewrite a TrackDescriptor submessage for merge:
- *  - Rewrite PIDs in ProcessDescriptor (field 3) and ThreadDescriptor
- *    (field 4) to use rank_index as the PID.
- *  - Set ProcessDescriptor.process_name to "Rank" so the Perfetto UI
- *    displays each process group as "Rank {pid}" = "Rank 0", "Rank 1",
- *    etc., matching TAU's 0-indexed rank IDs.
- *  - Set ThreadDescriptor.thread_name to "Rank N, CPU Thread T" where
- *    T is a per-rank thread counter (0 for main thread).  The UI
- *    appends the tid (OS TID) giving "Rank N, CPU Thread T {os_tid}".
- *  - Set TrackDescriptor.name (field 2) to "Rank N" for consistency.
- *  - thread_counter tracks the next thread index per rank. */
-static std::vector<uint8_t> rewrite_track_descriptor(
+/* Rewrite a TrackDescriptor submessage (field 60 of TracePacket):
+ *  - Salts non-zero uuid (field 1) and parent_uuid (field 5) with uuid_salt.
+ *  - Rewrites ProcessDescriptor / ThreadDescriptor PIDs, main-thread TID,
+ *    and names.
+ *  - Sets sibling_order_rank (field 12) when set_sibling_rank is true. */
+static void rewrite_track_descriptor(
         const uint8_t* data, size_t len,
-        int rank_index,
-        std::unordered_map<int,int>& thread_counter,
-        uint64_t* out_uuid = nullptr,
-        bool* out_has_process_desc = nullptr) {
-    char name_buf[64];
-    snprintf(name_buf, sizeof(name_buf), "Rank %d", rank_index);
-    size_t name_slen = strlen(name_buf);
-
-    std::vector<uint8_t> out;
+        uint64_t uuid_salt,
+        uint64_t new_pid,
+        bool is_process_desc,
+        const char* process_name,
+        bool is_thread_desc,
+        bool rewrite_tid, uint64_t new_tid,
+        const char* thread_name,
+        bool set_sibling_rank, int32_t sibling_rank,
+        std::vector<uint8_t>& out,
+        std::vector<uint8_t>& sub_scratch) {
+    out.clear();
     out.reserve(len + 80);
-    bool has_process_desc = false;
-    bool has_thread_desc = false;
-    // Quick scan: detect process/thread descriptors and extract uuid
-    { size_t s = 0;
-      while (s < len) {
-        uint64_t t = decode_varint(data, len, &s);
-        uint32_t f = (uint32_t)(t >> 3); int w = (int)(t & 0x07);
-        if (f == 1 && w == 0) {
-            uint64_t uuid = decode_varint(data, len, &s);
-            if (out_uuid) *out_uuid = uuid;
-            continue; // varint already consumed
-        }
-        if (f == 3 && w == 2) { has_process_desc = true; }
-        if (f == 4 && w == 2) { has_thread_desc = true; }
-        if (!skip_field(data, len, &s, w)) break;
-      }
-    }
-    if (out_has_process_desc) *out_has_process_desc = has_process_desc;
+
     size_t pos = 0;
     while (pos < len) {
         size_t field_start = pos;
-        uint64_t tag = decode_varint(data, len, &pos);
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) break;
         uint32_t fn = (uint32_t)(tag >> 3);
         int wt = (int)(tag & 0x07);
-        if (fn == 2 && wt == 2 && has_process_desc) {
-            // Field 2: name — strip old on process tracks,
-            // will inject new "Rank N" name at end
-            uint64_t slen = decode_varint(data, len, &pos);
-            pos += slen;
-        } else if (fn == 3 && wt == 2) {
-            // ProcessDescriptor — rewrite pid and set process_name="Rank N".
-            uint64_t sub_len = decode_varint(data, len, &pos);
-            size_t sub_end = pos + sub_len;
-            if (sub_end > len) break;
-            std::vector<uint8_t> rewritten =
-                rewrite_pid_in_submessage(data + pos, (size_t)sub_len,
-                                          /*new_process_name=*/name_buf);
-            uint8_t tag_buf[10];
-            int tag_len = encode_varint((3 << 3) | 2, tag_buf);
-            out.insert(out.end(), tag_buf, tag_buf + tag_len);
-            uint8_t len_buf[10];
-            int len_n = encode_varint(rewritten.size(), len_buf);
-            out.insert(out.end(), len_buf, len_buf + len_n);
-            out.insert(out.end(), rewritten.begin(), rewritten.end());
-            pos = sub_end;
-        } else if (fn == 4 && wt == 2) {
-            // ThreadDescriptor — rewrite pid and thread_name.
-            // Assign a per-rank thread index (0 = main, 1+, etc.)
-            uint64_t sub_len = decode_varint(data, len, &pos);
-            size_t sub_end = pos + sub_len;
-            if (sub_end > len) break;
-            
-            std::string old_tname = extract_thread_name(data + pos, (size_t)sub_len);
-            char tname_buf[256];
-            if (old_tname.empty() || old_tname.find("Rank ") == 0) {
-                int tidx = thread_counter[rank_index]++;
-                snprintf(tname_buf, sizeof(tname_buf),
-                         "Rank %d, CPU Thread %d", rank_index, tidx);
-            } else {
-                // Preserve GPU thread names
-                snprintf(tname_buf, sizeof(tname_buf), "%s", old_tname.c_str());
-            }
-            
-            std::vector<uint8_t> rewritten =
-                rewrite_pid_in_submessage(data + pos, (size_t)sub_len,
-                                          /*new_process_name=*/nullptr,
-                                          /*new_thread_name=*/tname_buf);
-            uint8_t tag_buf[10];
-            int tag_len = encode_varint((4 << 3) | 2, tag_buf);
-            out.insert(out.end(), tag_buf, tag_buf + tag_len);
-            uint8_t len_buf[10];
-            int len_n = encode_varint(rewritten.size(), len_buf);
-            out.insert(out.end(), len_buf, len_buf + len_n);
-            out.insert(out.end(), rewritten.begin(), rewritten.end());
-            pos = sub_end;
+
+        if (fn == 1 && wt == 0) {
+            uint64_t uuid = 0;
+            if (!decode_varint_checked(data, len, &pos, &uuid)) break;
+            append_varint_field(out, 1, salt_uuid(uuid, uuid_salt));
+        } else if (fn == 5 && wt == 0) {
+            uint64_t puuid = 0;
+            if (!decode_varint_checked(data, len, &pos, &puuid)) break;
+            append_varint_field(out, 5, salt_uuid(puuid, uuid_salt));
+        } else if (fn == 2 && wt == 2 && is_process_desc && process_name) {
+            // Replaced with canonical "Rank N" at end.
+            if (!skip_field(data, len, &pos, wt)) break;
+        } else if (fn == 12 && set_sibling_rank) {
+            // Replaced with canonical sibling_order_rank at end.
+            if (!skip_field(data, len, &pos, wt)) break;
+        } else if (fn == 3 && wt == 2 && is_process_desc) {
+            uint64_t sub_len = 0;
+            if (!decode_varint_checked(data, len, &pos, &sub_len)) break;
+            if (sub_len > (uint64_t)(len - pos)) break;
+            rewrite_pid_in_submessage(data + pos, (size_t)sub_len,
+                                      new_pid, /*rewrite_tid=*/false, 0,
+                                      process_name, /*new_thread_name=*/nullptr,
+                                      sub_scratch);
+            append_bytes_field(out, 3, sub_scratch.data(), sub_scratch.size());
+            pos += (size_t)sub_len;
+        } else if (fn == 4 && wt == 2 && is_thread_desc) {
+            uint64_t sub_len = 0;
+            if (!decode_varint_checked(data, len, &pos, &sub_len)) break;
+            if (sub_len > (uint64_t)(len - pos)) break;
+            rewrite_pid_in_submessage(data + pos, (size_t)sub_len,
+                                      new_pid, rewrite_tid, new_tid,
+                                      /*new_process_name=*/nullptr, thread_name,
+                                      sub_scratch);
+            append_bytes_field(out, 4, sub_scratch.data(), sub_scratch.size());
+            pos += (size_t)sub_len;
         } else {
             size_t field_end = pos;
             if (!skip_field(data, len, &field_end, wt)) break;
@@ -2019,338 +2077,662 @@ static std::vector<uint8_t> rewrite_track_descriptor(
             pos = field_end;
         }
     }
-    // Inject "Rank N" as field 2 (TrackDescriptor.name) for process tracks.
-    // This is consistent with the API-level name but the Perfetto UI
-    // primarily uses ProcessDescriptor.process_name + pid for the label.
-    if (has_process_desc) {
-        uint8_t name_tag_buf[10];
-        int name_tag_len = encode_varint((2 << 3) | 2, name_tag_buf);
-        out.insert(out.end(), name_tag_buf, name_tag_buf + name_tag_len);
-        uint8_t name_len_buf[10];
-        int name_len_n = encode_varint(name_slen, name_len_buf);
-        out.insert(out.end(), name_len_buf, name_len_buf + name_len_n);
-        out.insert(out.end(), (uint8_t*)name_buf, (uint8_t*)name_buf + name_slen);
+
+    if (is_process_desc && process_name) {
+        append_bytes_field(out, 2, (const uint8_t*)process_name, strlen(process_name));
     }
-    return out;
+    if (set_sibling_rank) {
+        append_varint_field(out, 12, (uint64_t)(int64_t)sibling_rank);
+    }
 }
 
-/* Metadata extracted by rewrite_packet in a single pass. */
-struct PacketRewriteInfo {
-    std::vector<uint8_t> data;  // empty = drop packet
-    uint64_t timestamp;         // final timestamp (rank+1 for descriptors, original for events)
-    bool is_descriptor;
-    bool is_process_desc;
-    uint64_t descriptor_uuid;   // TrackDescriptor.uuid, 0 if not a descriptor
-};
-
-/* Rewrite a TracePacket during merge, extracting all metadata needed
- * by later phases in a single pair of passes.  Performs:
- *
- *   1. Rewrite trusted_packet_sequence_id (field 10): offset by
- *      (rank_index + 1) * SEQ_ID_STRIDE.
- *   2. Strip sequence_flags (field 13) from descriptor packets.
- *   3. Drop clock_snapshot packets (field 6).
- *   4. Rewrite TrackDescriptor (field 60) names/PIDs.
- *   5. Set descriptor timestamps to rank_index+1 for deterministic
- *      ordering (eliminates separate packet_rewrite_timestamp call).
- *   6. Extract TrackDescriptor uuid and ProcessDescriptor presence.
- *
- * Returns PacketRewriteInfo with the rewritten packet and all metadata.
- * An empty data vector signals the packet should be dropped.
- */
-static const uint32_t SEQ_ID_STRIDE = 10000;
-
-static PacketRewriteInfo rewrite_packet(
-        const uint8_t* packet_data, size_t packet_len,
-        int rank_index,
-        std::unordered_map<int,int>& thread_counter) {
-
-    PacketRewriteInfo result = {};
-
-    // ---- First pass: scan for key fields and extract timestamp ----
-    bool has_clock_snapshot = false;
-    bool has_track_descriptor = false;
-    bool has_meta_field = false;
-    uint64_t original_timestamp = 0;
-
+// Rewrite TrackEvent.track_uuid (field 11) if present; returns false when
+// TrackEvent omits track_uuid (the kDefaultTrack fast path), allowing callers
+// to copy the TrackEvent bytes verbatim.
+static bool rewrite_track_event_uuids(
+        const uint8_t* data, size_t len, uint64_t uuid_salt,
+        std::vector<uint8_t>& out) {
+    bool has_track_uuid = false;
     size_t pos = 0;
-    while (pos < packet_len) {
-        uint64_t tag = decode_varint(packet_data, packet_len, &pos);
-        uint32_t field_number = (uint32_t)(tag >> 3);
-        int wire_type = (int)(tag & 0x07);
-
-        if (field_number == 6 && wire_type == 2) {
-            has_clock_snapshot = true;
-        } else if (field_number == 60) {
-            has_track_descriptor = true;
-        } else if (field_number == 33 || field_number == 36 || field_number == 45) {
-            has_meta_field = true;
-        } else if (field_number == 8 && wire_type == 0) {
-            original_timestamp = decode_varint(packet_data, packet_len, &pos);
-            continue; // varint already consumed
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) return false;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+        if (fn == 11 && wt == 0) {
+            has_track_uuid = true;
+            break;
         }
-        if (!skip_field(packet_data, packet_len, &pos, wire_type)) break;
+        if (!skip_field(data, len, &pos, wt)) return false;
     }
+    if (!has_track_uuid) return false;
 
-    // Drop clock_snapshot packets.
-    if (has_clock_snapshot) {
-        return result;
-    }
-
-    // Determine descriptor status and output timestamp
-    result.is_descriptor = has_track_descriptor || has_meta_field
-                           || (original_timestamp == 0);
-    uint64_t output_timestamp = result.is_descriptor
-        ? (uint64_t)(rank_index + 1) : original_timestamp;
-    result.timestamp = output_timestamp;
-
-    // ---- Second pass: rebuild payload, extract event metadata ----
-    std::vector<uint8_t> new_payload;
-    new_payload.reserve(packet_len + 30);
-
-    bool seq_written = false;
-    bool ts_written = false;
-
+    out.clear();
+    out.reserve(len + 12);
     pos = 0;
-    while (pos < packet_len) {
+    while (pos < len) {
         size_t field_start = pos;
-        uint64_t tag = decode_varint(packet_data, packet_len, &pos);
-        uint32_t field_number = (uint32_t)(tag >> 3);
-        int wire_type = (int)(tag & 0x07);
-
-        if (field_number == 8 && wire_type == 0) {
-            // Timestamp — write the (possibly rewritten) output timestamp
-            (void)decode_varint(packet_data, packet_len, &pos);
-            uint8_t tag_buf[10];
-            int tag_len = encode_varint((8 << 3) | 0, tag_buf);
-            new_payload.insert(new_payload.end(), tag_buf, tag_buf + tag_len);
-            uint8_t ts_buf[10];
-            int ts_len = encode_varint(output_timestamp, ts_buf);
-            new_payload.insert(new_payload.end(), ts_buf, ts_buf + ts_len);
-            ts_written = true;
-        } else if (field_number == 10 && wire_type == 0) {
-            // trusted_packet_sequence_id — rewrite
-            uint64_t old_seq = decode_varint(packet_data, packet_len, &pos);
-            uint64_t new_seq = old_seq + (uint64_t)(rank_index + 1) * SEQ_ID_STRIDE;
-            new_payload.push_back(0x50); // tag: field 10, wire type 0
-            uint8_t vbuf[10];
-            int vlen = encode_varint(new_seq, vbuf);
-            new_payload.insert(new_payload.end(), vbuf, vbuf + vlen);
-            seq_written = true;
-        } else if (field_number == 11 && wire_type == 2) {
-            // TrackEvent — copy verbatim (no per-event metadata needed)
-            uint64_t te_len = decode_varint(packet_data, packet_len, &pos);
-            size_t te_end = pos + (size_t)te_len;
-            if (te_end > packet_len) break;
-            new_payload.insert(new_payload.end(),
-                               packet_data + field_start,
-                               packet_data + te_end);
-            pos = te_end;
-        } else if (field_number == 13 && result.is_descriptor) {
-            // sequence_flags — strip from descriptor packets.
-            // Descriptors are re-sorted to appear first in the merged
-            // output.  Keeping SEQ_INCREMENTAL_STATE_CLEARED on them
-            // causes the trace processor to reset incremental state at
-            // the descriptor's synthetic timestamp, breaking track
-            // association for subsequent events before the next SDK
-            // flush re-establishes it.  Event packets keep their flags.
-            if (!skip_field(packet_data, packet_len, &pos, wire_type)) break;
-        } else if (field_number == 60 && wire_type == 2) {
-            // TrackDescriptor — rewrite names/PIDs, extract uuid
-            uint64_t td_len = decode_varint(packet_data, packet_len, &pos);
-            size_t td_end = pos + td_len;
-            if (td_end > packet_len) break;
-
-            uint64_t td_uuid = 0;
-            bool td_has_process = false;
-            std::vector<uint8_t> rewritten_td =
-                rewrite_track_descriptor(
-                    packet_data + pos, (size_t)td_len,
-                    rank_index, thread_counter,
-                    &td_uuid, &td_has_process);
-            result.descriptor_uuid = td_uuid;
-            result.is_process_desc = td_has_process;
-
-            uint8_t tag_buf[10];
-            int tag_len = encode_varint((60 << 3) | 2, tag_buf);
-            new_payload.insert(new_payload.end(), tag_buf, tag_buf + tag_len);
-            uint8_t len_buf[10];
-            int len_n = encode_varint(rewritten_td.size(), len_buf);
-            new_payload.insert(new_payload.end(), len_buf, len_buf + len_n);
-            new_payload.insert(new_payload.end(),
-                               rewritten_td.begin(), rewritten_td.end());
-            pos = td_end;
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) break;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+        if (fn == 11 && wt == 0) {
+            uint64_t tuuid = 0;
+            if (!decode_varint_checked(data, len, &pos, &tuuid)) break;
+            append_varint_field(out, 11, salt_uuid(tuuid, uuid_salt));
         } else {
-            // Copy field as-is
             size_t field_end = pos;
-            if (!skip_field(packet_data, packet_len, &field_end, wire_type)) break;
-            new_payload.insert(new_payload.end(),
-                               packet_data + field_start,
-                               packet_data + field_end);
+            if (!skip_field(data, len, &field_end, wt)) break;
+            out.insert(out.end(), data + field_start, data + field_end);
             pos = field_end;
         }
     }
-
-    // Inject seq_id if not present in original packet
-    if (!seq_written) {
-        uint64_t injected_seq = (uint64_t)(rank_index + 1) * SEQ_ID_STRIDE;
-        new_payload.push_back(0x50);
-        uint8_t vbuf[10];
-        int vlen = encode_varint(injected_seq, vbuf);
-        new_payload.insert(new_payload.end(), vbuf, vbuf + vlen);
-    }
-
-    // Inject timestamp for descriptor packets that had no field 8
-    if (!ts_written && result.is_descriptor) {
-        uint8_t tag_buf[10];
-        int tag_len = encode_varint((8 << 3) | 0, tag_buf);
-        new_payload.insert(new_payload.end(), tag_buf, tag_buf + tag_len);
-        uint8_t ts_buf[10];
-        int ts_len = encode_varint(output_timestamp, ts_buf);
-        new_payload.insert(new_payload.end(), ts_buf, ts_buf + ts_len);
-    }
-
-    // ---- Wrap in outer field-1 tag + length ----
-    uint8_t outer_tag = (1 << 3) | 2; // 0x0A
-    uint8_t outer_len_buf[10];
-    int outer_len_n = encode_varint(new_payload.size(), outer_len_buf);
-
-    result.data.reserve(1 + outer_len_n + new_payload.size());
-    result.data.push_back(outer_tag);
-    result.data.insert(result.data.end(), outer_len_buf, outer_len_buf + outer_len_n);
-    result.data.insert(result.data.end(), new_payload.begin(), new_payload.end());
-    return result;
-}
-
-/* A parsed packet ready for sorted output. */
-struct MergePacket {
-    std::vector<uint8_t> data;  // Serialized outer wrapper (field 1 + payload)
-    uint64_t timestamp;
-    int rank;
-    bool is_descriptor;    // Track/process descriptors go first
-    bool is_process_desc;  // Process descs must come before thread descs
-    uint64_t descriptor_uuid; // TrackDescriptor.uuid, 0 if not a descriptor
-};
-
-/* Read a rank file, parse all packets, rewrite them for merge
- * (seq IDs, sequence_flags on descriptors), and append to the
- * output vector.  thread_counter tracks per-rank thread indices
- * for naming thread descriptors. */
-static bool parse_rank_file_for_merge(
-        const char* rank_path, int rank_index,
-        std::vector<MergePacket>& out_packets,
-    std::unordered_map<int,int>& thread_counter,
-    std::unordered_map<int, std::unordered_set<uint64_t> >& seen_desc_uuids) {
-
-    int fd = open(rank_path, O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "TAU: Perfetto: WARNING: Could not open trace for rank %d at %s. Skipping.\n",
-                rank_index, rank_path);
-        return true;
-    }
-    struct stat st;
-    fstat(fd, &st);
-    size_t file_size = (size_t)st.st_size;
-    if (file_size == 0) {
-        close(fd);
-        fprintf(stderr, "TAU: Perfetto: WARNING: Empty trace for rank %d at %s. Skipping.\n",
-                rank_index, rank_path);
-        return true;
-    }
-
-    uint8_t* file_data = (uint8_t*)malloc(file_size);
-    if (!file_data) {
-        close(fd);
-        fprintf(stderr, "TAU: Perfetto: ERROR: Could not allocate %zu bytes for rank %d.\n",
-                file_size, rank_index);
-        return false;
-    }
-
-    size_t total_read = 0;
-    while (total_read < file_size) {
-        ssize_t n = read(fd, file_data + total_read, file_size - total_read);
-        if (n <= 0) break;
-        total_read += n;
-    }
-    close(fd);
-
-    size_t pos = 0;
-    int packets = 0;
-    while (pos < total_read) {
-        size_t pkt_start = pos;
-        uint64_t tag = decode_varint(file_data, total_read, &pos);
-        uint32_t field_number = (uint32_t)(tag >> 3);
-        int wire_type = (int)(tag & 0x07);
-
-        if (wire_type != 2) {
-            if (!skip_field(file_data, total_read, &pos, wire_type)) break;
-            // Non-length-delimited top-level data — include as-is
-            MergePacket mp;
-            mp.data.assign(file_data + pkt_start, file_data + pos);
-            mp.timestamp = 0;
-            mp.rank = rank_index;
-            mp.is_descriptor = true;
-            mp.is_process_desc = false;
-            mp.descriptor_uuid = 0;
-            out_packets.push_back(std::move(mp));
-            continue;
-        }
-
-        uint64_t pkt_len = decode_varint(file_data, total_read, &pos);
-        if (pos + pkt_len > total_read) break;
-
-        if (field_number == 1) {
-            // TracePacket — rewrite and extract all metadata in one call
-            PacketRewriteInfo info = rewrite_packet(
-                    file_data + pos, (size_t)pkt_len, rank_index,
-                    thread_counter);
-            if (!info.data.empty()) {
-                // Deduplicate TrackDescriptors (same uuid) per rank
-                if (info.is_descriptor && info.descriptor_uuid != 0) {
-                    if (seen_desc_uuids[rank_index].count(info.descriptor_uuid) != 0) {
-                        pos += pkt_len;
-                        continue;
-                    }
-                    seen_desc_uuids[rank_index].insert(info.descriptor_uuid);
-                }
-
-                MergePacket mp;
-                mp.data = std::move(info.data);
-                mp.timestamp = info.timestamp;
-                mp.rank = rank_index;
-                mp.is_descriptor = info.is_descriptor;
-                mp.is_process_desc = info.is_process_desc;
-                mp.descriptor_uuid = info.descriptor_uuid;
-
-                out_packets.push_back(std::move(mp));
-                packets++;
-            }
-        } else {
-            // Non-packet top-level field — include as-is
-            MergePacket mp;
-            mp.data.assign(file_data + pkt_start, file_data + pos + pkt_len);
-            mp.timestamp = 0;
-            mp.rank = rank_index;
-            mp.is_descriptor = true;
-            mp.is_process_desc = false;
-            mp.descriptor_uuid = 0;
-            out_packets.push_back(std::move(mp));
-        }
-        pos += pkt_len;
-    }
-
-    free(file_data);
-    TAU_VERBOSE("TAU: Perfetto: rank %d: parsed %d packets for sorted merge\n",
-                rank_index, packets);
     return true;
 }
 
-static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
+// Rewrite TracePacketDefaults.track_event_defaults.track_uuid (59 -> 11 -> 11).
+static void rewrite_packet_defaults_uuids(
+        const uint8_t* data, size_t len, uint64_t uuid_salt,
+        std::vector<uint8_t>& out, std::vector<uint8_t>& te_def_scratch) {
+    out.clear();
+    out.reserve(len + 16);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t field_start = pos;
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) break;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+        if (fn == 11 && wt == 2) {
+            uint64_t sub_len = 0;
+            if (!decode_varint_checked(data, len, &pos, &sub_len)) break;
+            if (sub_len > (uint64_t)(len - pos)) break;
+            const uint8_t* sd = data + pos;
+            size_t sl = (size_t)sub_len;
+            te_def_scratch.clear();
+            te_def_scratch.reserve(sl + 12);
+            size_t sp = 0;
+            while (sp < sl) {
+                size_t sstart = sp;
+                uint64_t stag = 0;
+                if (!decode_varint_checked(sd, sl, &sp, &stag)) break;
+                uint32_t sfn = (uint32_t)(stag >> 3);
+                int swt = (int)(stag & 0x07);
+                if (sfn == 11 && swt == 0) {
+                    uint64_t tuuid = 0;
+                    if (!decode_varint_checked(sd, sl, &sp, &tuuid)) break;
+                    append_varint_field(te_def_scratch, 11, salt_uuid(tuuid, uuid_salt));
+                } else {
+                    size_t send = sp;
+                    if (!skip_field(sd, sl, &send, swt)) break;
+                    te_def_scratch.insert(te_def_scratch.end(), sd + sstart, sd + send);
+                    sp = send;
+                }
+            }
+            append_bytes_field(out, 11, te_def_scratch.data(), te_def_scratch.size());
+            pos += sl;
+        } else {
+            size_t field_end = pos;
+            if (!skip_field(data, len, &field_end, wt)) break;
+            out.insert(out.end(), data + field_start, data + field_end);
+            pos = field_end;
+        }
+    }
+}
 
+/* Buffered streaming writer supporting both gzip (.gz) and raw file output
+ * with EINTR retry and constant 1 MB buffer footprint. */
+class MergedOutputWriter {
+public:
+    static constexpr size_t kBufSize = 1024 * 1024;
+
+    MergedOutputWriter() { buf_.reserve(kBufSize); }
+    ~MergedOutputWriter() { abort_close(); }
+
+    bool open_file(const std::string& path, bool do_gzip) {
+        do_gzip_ = do_gzip;
+        if (do_gzip_) {
+            gz_ = gzopen(path.c_str(), "wb6");
+            if (!gz_) {
+                fprintf(stderr, "TAU: Perfetto: failed to open %s for gzip output\n", path.c_str());
+                return false;
+            }
+        } else {
+            fd_ = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            if (fd_ < 0) {
+                fprintf(stderr, "TAU: Perfetto: failed to open %s for output\n", path.c_str());
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool write_bytes(const uint8_t* data, size_t len) {
+        if (len == 0) return true;
+        if (buf_.size() + len <= kBufSize) {
+            buf_.insert(buf_.end(), data, data + len);
+            return true;
+        }
+        if (!flush_buf()) return false;
+        if (len >= kBufSize) {
+            return write_raw(data, len);
+        }
+        buf_.insert(buf_.end(), data, data + len);
+        return true;
+    }
+
+    bool write_wrapped_packet(const std::vector<uint8_t>& payload) {
+        uint8_t hdr[11];
+        hdr[0] = (1 << 3) | 2; // Trace.packet (field 1, wire type 2)
+        int n = encode_varint((uint64_t)payload.size(), hdr + 1);
+        if (!write_bytes(hdr, (size_t)(1 + n))) return false;
+        return write_bytes(payload.data(), payload.size());
+    }
+
+    bool finish() {
+        bool ok = flush_buf();
+        if (do_gzip_) {
+            if (gz_) {
+                if (gzclose(gz_) != Z_OK) ok = false;
+                gz_ = nullptr;
+            }
+        } else {
+            if (fd_ >= 0) {
+                if (ok && fsync(fd_) != 0 && errno != EINVAL) {
+                    perror("TAU: Perfetto: fsync error");
+                    ok = false;
+                }
+                if (close(fd_) != 0) ok = false;
+                fd_ = -1;
+            }
+        }
+        return ok;
+    }
+
+    void abort_close() {
+        buf_.clear();
+        if (gz_) { gzclose(gz_); gz_ = nullptr; }
+        if (fd_ >= 0) { close(fd_); fd_ = -1; }
+    }
+
+private:
+    bool write_raw(const uint8_t* data, size_t len) {
+        size_t written = 0;
+        while (written < len) {
+            if (do_gzip_) {
+                unsigned chunk = (unsigned)std::min(len - written, (size_t)(1 << 20));
+                int n = gzwrite(gz_, data + written, chunk);
+                if (n <= 0) {
+                    int errnum = 0;
+                    const char* zerr_msg = gzerror(gz_, &errnum);
+                    fprintf(stderr, "TAU: Perfetto: gzwrite error: %s\n", zerr_msg);
+                    return false;
+                }
+                written += (size_t)n;
+            } else {
+                ssize_t n = write(fd_, data + written, len - written);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    perror("TAU: Perfetto: write error");
+                    return false;
+                }
+                if (n == 0) {
+                    fprintf(stderr, "TAU: Perfetto: short write (0 bytes)\n");
+                    return false;
+                }
+                written += (size_t)n;
+            }
+        }
+        return true;
+    }
+
+    bool flush_buf() {
+        if (buf_.empty()) return true;
+        bool ok = write_raw(buf_.data(), buf_.size());
+        buf_.clear();
+        return ok;
+    }
+
+    bool do_gzip_ = false;
+    gzFile gz_ = nullptr;
+    int fd_ = -1;
+    std::vector<uint8_t> buf_;
+};
+
+/* Streaming chunked reader for per-rank Perfetto trace files.
+ * Reads in configurable fixed-size chunks with EINTR retry and bounds-checked
+ * protobuf framing so merge-time memory stays bounded regardless of trace size. */
+class StreamingRankReader {
+public:
+    static constexpr size_t kDefaultChunkBytes = 2 * 1024 * 1024;
+
+    explicit StreamingRankReader(size_t chunk_bytes = kDefaultChunkBytes)
+        : chunk_bytes_(chunk_bytes > 4096 ? chunk_bytes : 4096),
+          buf_(chunk_bytes_) {}
+    ~StreamingRankReader() { close_file(); }
+
+    StreamingRankReader(const StreamingRankReader&) = delete;
+    StreamingRankReader& operator=(const StreamingRankReader&) = delete;
+    StreamingRankReader(StreamingRankReader&& other) noexcept
+        : chunk_bytes_(other.chunk_bytes_),
+          fd_(other.fd_),
+          file_size_(other.file_size_),
+          bytes_read_from_fd_(other.bytes_read_from_fd_),
+          pos_(other.pos_),
+          avail_(other.avail_),
+          buf_(std::move(other.buf_)),
+          overflow_buf_(std::move(other.overflow_buf_)) {
+        other.fd_ = -1;
+        other.pos_ = 0;
+        other.avail_ = 0;
+        other.file_size_ = 0;
+        other.bytes_read_from_fd_ = 0;
+    }
+
+    enum class Status { Ok, Eof, Corrupt };
+
+    bool open_file(const char* path, uint64_t* out_size = nullptr) {
+        close_file();
+        fd_ = open(path, O_RDONLY);
+        if (fd_ < 0) return false;
+        struct stat st;
+        if (fstat(fd_, &st) != 0 || st.st_size <= 0) {
+            close_file();
+            return false;
+        }
+        file_size_ = (uint64_t)st.st_size;
+        bytes_read_from_fd_ = 0;
+        pos_ = 0;
+        avail_ = 0;
+        if (out_size) *out_size = file_size_;
+        return true;
+    }
+
+    void close_file() {
+        if (fd_ >= 0) {
+            close(fd_);
+            fd_ = -1;
+        }
+        pos_ = 0;
+        avail_ = 0;
+        file_size_ = 0;
+        bytes_read_from_fd_ = 0;
+    }
+
+    // Read the next top-level field from Trace. For field 1 / wire type 2
+    // (TracePacket), *out_payload points to the TracePacket payload bytes.
+    Status next_field(uint32_t* out_field_num, int* out_wire_type,
+                      const uint8_t** out_payload, size_t* out_payload_len) {
+        if (!ensure_bytes(1)) return Status::Eof;
+
+        // Tag + length varints take at most 20 bytes combined.
+        ensure_bytes(20);
+        size_t hdr_pos = pos_;
+        uint64_t tag = 0;
+        if (!decode_varint_checked(buf_.data(), avail_, &hdr_pos, &tag)) {
+            return Status::Corrupt;
+        }
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+        if (fn == 0) return Status::Corrupt;
+
+        if (wt == 2) {
+            uint64_t plen = 0;
+            if (!decode_varint_checked(buf_.data(), avail_, &hdr_pos, &plen)) {
+                return Status::Corrupt;
+            }
+            pos_ = hdr_pos;
+            uint64_t remaining_in_file =
+                (uint64_t)(avail_ - pos_) + (file_size_ - bytes_read_from_fd_);
+            if (plen > remaining_in_file) {
+                return Status::Corrupt;
+            }
+            *out_field_num = fn;
+            *out_wire_type = wt;
+            *out_payload_len = (size_t)plen;
+            if (plen <= chunk_bytes_) {
+                if (!ensure_bytes((size_t)plen)) return Status::Corrupt;
+                *out_payload = buf_.data() + pos_;
+                pos_ += (size_t)plen;
+                return Status::Ok;
+            }
+            // Oversized single packet (>chunk_bytes_): read into overflow_buf_.
+            overflow_buf_.resize((size_t)plen);
+            size_t copied = std::min((size_t)plen, avail_ - pos_);
+            if (copied > 0) {
+                memcpy(overflow_buf_.data(), buf_.data() + pos_, copied);
+                pos_ += copied;
+            }
+            while (copied < (size_t)plen) {
+                ssize_t n = read(fd_, overflow_buf_.data() + copied,
+                                 (size_t)plen - copied);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return Status::Corrupt;
+                }
+                if (n == 0) return Status::Corrupt;
+                copied += (size_t)n;
+                bytes_read_from_fd_ += (uint64_t)n;
+            }
+            *out_payload = overflow_buf_.data();
+            return Status::Ok;
+        }
+
+        // Non-length-delimited top-level field (rare): advance past it safely.
+        size_t skip_pos = hdr_pos;
+        if (!skip_field(buf_.data(), avail_, &skip_pos, wt)) {
+            return Status::Corrupt;
+        }
+        *out_field_num = fn;
+        *out_wire_type = wt;
+        *out_payload = buf_.data() + pos_;
+        *out_payload_len = skip_pos - pos_;
+        pos_ = skip_pos;
+        return Status::Ok;
+    }
+
+private:
+    bool ensure_bytes(size_t needed) {
+        if (avail_ - pos_ >= needed) return true;
+        if (pos_ > 0) {
+            size_t rem = avail_ - pos_;
+            if (rem > 0) memmove(buf_.data(), buf_.data() + pos_, rem);
+            avail_ = rem;
+            pos_ = 0;
+        }
+        while (avail_ < needed && avail_ < buf_.size()) {
+            ssize_t n = read(fd_, buf_.data() + avail_, buf_.size() - avail_);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            avail_ += (size_t)n;
+            bytes_read_from_fd_ += (uint64_t)n;
+        }
+        return (avail_ - pos_) >= needed;
+    }
+
+    size_t chunk_bytes_ = kDefaultChunkBytes;
+    int fd_ = -1;
+    uint64_t file_size_ = 0;
+    uint64_t bytes_read_from_fd_ = 0;
+    size_t pos_ = 0;
+    size_t avail_ = 0;
+    std::vector<uint8_t> buf_;
+    std::vector<uint8_t> overflow_buf_;
+};
+
+struct PacketScanResult {
+    bool drop_packet = false;
+    bool has_track_descriptor = false;
+    bool has_system_info = false;
+    bool has_track_event = false;
+    bool has_interned_data = false;
+    bool has_trace_packet_defaults = false;
+    bool has_seq_id = false;
+    uint64_t seq_id = 0;
+    uint64_t timestamp = 0;
+    // TrackDescriptor sub-slice inside the packet (valid when has_track_descriptor)
+    size_t td_offset = 0;
+    size_t td_len = 0;
+    bool td_is_process = false;
+    bool td_is_thread = false;
+    uint64_t td_uuid = 0;
+    uint64_t td_orig_pid = 0;
+    bool td_has_orig_pid = false;
+    uint64_t td_orig_tid = 0;
+    bool td_has_orig_tid = false;
+    std::string td_thread_name;
+};
+
+static bool scan_trace_packet(const uint8_t* data, size_t len, PacketScanResult& out) {
+    out = PacketScanResult{};
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!decode_varint_checked(data, len, &pos, &tag)) return false;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+
+        if ((fn == 6 || fn == 33 || fn == 35 || fn == 36 || fn == 69) && wt == 2) {
+            // Drop per-rank clock_snapshot (6), trace_config (33),
+            // trace_stats (35), synchronization_marker (36), and service_event
+            // (69) packets. Retaining per-rank flush service_events or
+            // TraceConfig flush periods causes TraceSorter to apply per-rank
+            // flush watermarks prematurely across merged ranks.
+            out.drop_packet = true;
+            if (!skip_field(data, len, &pos, wt)) return false;
+        } else if (fn == 8 && wt == 0) {
+            if (!decode_varint_checked(data, len, &pos, &out.timestamp)) return false;
+        } else if (fn == 10 && wt == 0) {
+            if (!decode_varint_checked(data, len, &pos, &out.seq_id)) return false;
+            out.has_seq_id = true;
+        } else if (fn == 11 && wt == 2) {
+            out.has_track_event = true;
+            if (!skip_field(data, len, &pos, wt)) return false;
+        } else if (fn == 12 && wt == 2) {
+            out.has_interned_data = true;
+            if (!skip_field(data, len, &pos, wt)) return false;
+        } else if (fn == 59 && wt == 2) {
+            out.has_trace_packet_defaults = true;
+            if (!skip_field(data, len, &pos, wt)) return false;
+        } else if (fn == 45 && wt == 2) {
+            out.has_system_info = true;
+            if (!skip_field(data, len, &pos, wt)) return false;
+        } else if (fn == 60 && wt == 2) {
+            uint64_t td_len = 0;
+            if (!decode_varint_checked(data, len, &pos, &td_len)) return false;
+            if (td_len > (uint64_t)(len - pos)) return false;
+            out.has_track_descriptor = true;
+            out.td_offset = pos;
+            out.td_len = (size_t)td_len;
+
+            // Inspect TrackDescriptor fields (uuid, process, thread)
+            const uint8_t* td = data + pos;
+            size_t tdl = (size_t)td_len;
+            size_t tp = 0;
+            while (tp < tdl) {
+                uint64_t ttag = 0;
+                if (!decode_varint_checked(td, tdl, &tp, &ttag)) break;
+                uint32_t tfn = (uint32_t)(ttag >> 3);
+                int twt = (int)(ttag & 0x07);
+                if (tfn == 1 && twt == 0) {
+                    if (!decode_varint_checked(td, tdl, &tp, &out.td_uuid)) break;
+                } else if (tfn == 3 && twt == 2) {
+                    uint64_t slen = 0;
+                    if (!decode_varint_checked(td, tdl, &tp, &slen)) break;
+                    if (slen > (uint64_t)(tdl - tp)) break;
+                    out.td_is_process = true;
+                    out.td_has_orig_pid = extract_pid_from_submessage(
+                        td + tp, (size_t)slen, &out.td_orig_pid);
+                    tp += (size_t)slen;
+                } else if (tfn == 4 && twt == 2) {
+                    uint64_t slen = 0;
+                    if (!decode_varint_checked(td, tdl, &tp, &slen)) break;
+                    if (slen > (uint64_t)(tdl - tp)) break;
+                    out.td_is_thread = true;
+                    extract_thread_desc_fields(
+                        td + tp, (size_t)slen,
+                        &out.td_orig_pid, &out.td_has_orig_pid,
+                        &out.td_orig_tid, &out.td_has_orig_tid,
+                        &out.td_thread_name);
+                    tp += (size_t)slen;
+                } else {
+                    if (!skip_field(td, tdl, &tp, twt)) break;
+                }
+            }
+            pos += (size_t)td_len;
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    return true;
+}
+
+static inline bool is_descriptor_packet(const PacketScanResult& s) {
+    if (s.has_track_event || s.has_interned_data || s.has_trace_packet_defaults) {
+        return false;
+    }
+    return s.has_track_descriptor || s.has_system_info || (s.timestamp == 0);
+}
+
+// Rebuild a descriptor TracePacket (stripping sequence_flags, setting synthetic
+// descriptor timestamp, mapping seq_id, and rewriting TrackDescriptor if present).
+static void build_descriptor_packet(
+        const uint8_t* pkt_data, size_t pkt_len,
+        int rank_index, uint64_t uuid_salt, uint64_t new_pid,
+        bool is_process_desc, const char* process_name,
+        bool is_thread_desc, bool rewrite_tid, uint64_t new_tid,
+        const char* thread_name,
+        bool set_sibling_rank, int32_t sibling_rank,
+        std::unordered_map<uint64_t, uint64_t>& seq_map,
+        uint64_t& next_global_seq,
+        std::vector<uint8_t>& out_payload,
+        std::vector<uint8_t>& td_scratch,
+        std::vector<uint8_t>& sub_scratch) {
+    out_payload.clear();
+    out_payload.reserve(pkt_len + 64);
+    uint64_t desc_ts = (uint64_t)(rank_index + 2);
+    bool seq_written = false;
+    bool ts_written = false;
+
+    size_t pos = 0;
+    while (pos < pkt_len) {
+        size_t field_start = pos;
+        uint64_t tag = 0;
+        if (!decode_varint_checked(pkt_data, pkt_len, &pos, &tag)) break;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+
+        if (fn == 8 && wt == 0) {
+            uint64_t dummy = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &dummy)) break;
+            append_varint_field(out_payload, 8, desc_ts);
+            ts_written = true;
+        } else if (fn == 10 && wt == 0) {
+            uint64_t old_seq = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &old_seq)) break;
+            append_varint_field(out_payload, 10,
+                                map_rank_seq_id(old_seq, seq_map, next_global_seq));
+            seq_written = true;
+        } else if (fn == 13) {
+            // Strip sequence_flags from descriptors placed ahead of events so
+            // incremental state is cleared only at the sequence's real events.
+            if (!skip_field(pkt_data, pkt_len, &pos, wt)) break;
+        } else if (fn == 60 && wt == 2) {
+            uint64_t td_len = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &td_len)) break;
+            if (td_len > (uint64_t)(pkt_len - pos)) break;
+            rewrite_track_descriptor(
+                pkt_data + pos, (size_t)td_len,
+                uuid_salt, new_pid,
+                is_process_desc, process_name,
+                is_thread_desc, rewrite_tid, new_tid, thread_name,
+                set_sibling_rank, sibling_rank,
+                td_scratch, sub_scratch);
+            append_bytes_field(out_payload, 60, td_scratch.data(), td_scratch.size());
+            pos += (size_t)td_len;
+        } else {
+            size_t field_end = pos;
+            if (!skip_field(pkt_data, pkt_len, &field_end, wt)) break;
+            out_payload.insert(out_payload.end(),
+                               pkt_data + field_start, pkt_data + field_end);
+            pos = field_end;
+        }
+    }
+
+    if (!seq_written) {
+        append_varint_field(out_payload, 10,
+                            map_rank_seq_id(0, seq_map, next_global_seq));
+    }
+    if (!ts_written) {
+        append_varint_field(out_payload, 8, desc_ts);
+    }
+}
+
+// Rebuild a non-descriptor event/state TracePacket in-place into reusable
+// buffers, mapping seq_id densely and salting track_uuid references.
+static void build_event_packet(
+        const uint8_t* pkt_data, size_t pkt_len,
+        uint64_t uuid_salt,
+        std::unordered_map<uint64_t, uint64_t>& seq_map,
+        uint64_t& next_global_seq,
+        std::vector<uint8_t>& out_payload,
+        std::vector<uint8_t>& sub_scratch,
+        std::vector<uint8_t>& sub_scratch2) {
+    out_payload.clear();
+    out_payload.reserve(pkt_len + 24);
+    bool seq_written = false;
+
+    size_t pos = 0;
+    while (pos < pkt_len) {
+        size_t field_start = pos;
+        uint64_t tag = 0;
+        if (!decode_varint_checked(pkt_data, pkt_len, &pos, &tag)) break;
+        uint32_t fn = (uint32_t)(tag >> 3);
+        int wt = (int)(tag & 0x07);
+
+        if (fn == 10 && wt == 0) {
+            uint64_t old_seq = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &old_seq)) break;
+            append_varint_field(out_payload, 10,
+                                map_rank_seq_id(old_seq, seq_map, next_global_seq));
+            seq_written = true;
+        } else if (fn == 11 && wt == 2) {
+            uint64_t te_len = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &te_len)) break;
+            if (te_len > (uint64_t)(pkt_len - pos)) break;
+            if (rewrite_track_event_uuids(pkt_data + pos, (size_t)te_len,
+                                          uuid_salt, sub_scratch)) {
+                append_bytes_field(out_payload, 11, sub_scratch.data(), sub_scratch.size());
+            } else {
+                out_payload.insert(out_payload.end(),
+                                   pkt_data + field_start,
+                                   pkt_data + pos + (size_t)te_len);
+            }
+            pos += (size_t)te_len;
+        } else if (fn == 59 && wt == 2) {
+            uint64_t def_len = 0;
+            if (!decode_varint_checked(pkt_data, pkt_len, &pos, &def_len)) break;
+            if (def_len > (uint64_t)(pkt_len - pos)) break;
+            rewrite_packet_defaults_uuids(pkt_data + pos, (size_t)def_len,
+                                          uuid_salt, sub_scratch, sub_scratch2);
+            append_bytes_field(out_payload, 59, sub_scratch.data(), sub_scratch.size());
+            pos += (size_t)def_len;
+        } else {
+            size_t field_end = pos;
+            if (!skip_field(pkt_data, pkt_len, &field_end, wt)) break;
+            out_payload.insert(out_payload.end(),
+                               pkt_data + field_start, pkt_data + field_end);
+            pos = field_end;
+        }
+    }
+
+    if (!seq_written) {
+        append_varint_field(out_payload, 10,
+                            map_rank_seq_id(0, seq_map, next_global_seq));
+    }
+}
+
+/* Two-pass streaming multi-rank Perfetto merge.
+ *
+ * Pass 1 emits the root TrackDescriptor (uuid=0) with explicit process and
+ * thread ordering, then streams each rank file to collect, deduplicate, and
+ * write its descriptors (process descriptor first, then threads ordered with
+ * contiguous CPU Thread indices and sibling_order_rank, then counter/metadata
+ * descriptors).
+ *
+ * Pass 2 streams non-descriptor event and incremental-state packets rank by
+ * rank directly to the output writer while mapping sequence IDs densely and
+ * salting track UUIDs.  Perfetto's TraceSorter reorders across ranks during
+ * ingestion, so rank 0 uses O(num_ranks) memory and O(1) open file descriptors
+ * instead of buffering the entire trace in RAM. */
+static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
     if (num_ranks <= 0) {
         printf("TAU: Perfetto merge skipped: number of ranks provided was %d.\n", num_ranks);
         return;
-    }    
+    }
 
     bool do_gzip = TauEnv_get_perfetto_compress();
     std::string stem = std::string(dir) + "/tau.perfetto";
@@ -2367,325 +2749,485 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                stem.c_str(), ext.c_str(), out_path.c_str());
     }
 
-    printf("TAU: Perfetto: Starting trace merge for %d ranks into %s ...\n",
+    printf("TAU: Perfetto: Starting streaming trace merge for %d ranks into %s ...\n",
            num_ranks, out_path.c_str());
     fflush(stdout);
 
     struct timespec merge_ts_start;
     clock_gettime(CLOCK_MONOTONIC, &merge_ts_start);
 
-    // ---- Phase 1: Read and parse all per-rank files ----
-    std::vector<MergePacket> all_packets;
-    all_packets.reserve(2000000 * num_ranks);  // rough estimate
-    std::unordered_map<int,int> thread_counter;  // per-rank thread index
-    std::unordered_map<int, std::unordered_set<uint64_t> > seen_desc_uuids;
-
-    bool success = true;
-    int files_merged_count = 0;
-
-    for (int i = 0; i < num_ranks; ++i) {
-        char rank_path[1024];
-        snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, i);
-        struct stat st;
-        if (stat(rank_path, &st) == 0) {
-            TAU_VERBOSE("TAU: Perfetto: rank %d: %s (%ld bytes)\n", i, rank_path, (long)st.st_size);
-        } else {
-            fprintf(stderr, "TAU: Perfetto: rank %d: %s (MISSING)\n", i, rank_path);
-            continue;
-        }
-        if (!parse_rank_file_for_merge(rank_path, i, all_packets,
-                                       thread_counter, seen_desc_uuids)) {
-            success = false;
-            break;
-        }
-        files_merged_count++;
-    }
-
-    if (!success) {
-        fprintf(stderr, "TAU: Perfetto merge failed during file parsing.\n");
-        fflush(stdout);
+    MergedOutputWriter writer;
+    if (!writer.open_file(out_path, do_gzip)) {
         return;
     }
 
-    printf("TAU: Perfetto: Parsed %zu total packets from %d ranks. Sorting by timestamp...\n",
-           all_packets.size(), files_merged_count);
-    fflush(stdout);
-
-    // Count event packets (non-descriptor, non-empty) per rank for
-    // adaptive padding in Phase 2.
-    std::vector<int> rank_event_counts(num_ranks, 0);
-    for (size_t i = 0; i < all_packets.size(); ++i) {
-        const MergePacket& mp = all_packets[i];
-        if (!mp.is_descriptor && !mp.data.empty() &&
-            mp.rank >= 0 && mp.rank < num_ranks)
-            rank_event_counts[mp.rank]++;
-    }
-
-    // ---- Phase 2: Padding for deterministic process ordering ----
-    // The Perfetto UI sorts processes primarily by sliceCount DESC.
-    // Without padding, ranks with naturally different event counts
-    // appear in wrong order.  We compute per-rank padding adaptively:
-    //   pad_count[r] = (max_events - events[r])       // equalise
-    //                + (num_ranks - 1 - r) * TIEBREAK  // rank order
-    // This guarantees rank 0 has the most total slices even when
-    // event counts vary widely across ranks.
+    // Emit root TrackDescriptor (uuid=0) enabling explicit process and thread
+    // ordering via sibling_order_rank (TrackDescriptor fields 19 and 20).
+    bool success = true;
     {
-        // Small per-rank tiebreaker: just enough to order equal-count ranks
-        static const int TIEBREAK_STEP = 200;
+        std::vector<uint8_t> root_td;
+        append_varint_field(root_td, 1, 0);   // uuid = 0 (root)
+        append_varint_field(root_td, 19, 1);  // process_ordering = PROCESS_ORDERING_EXPLICIT
+        append_varint_field(root_td, 20, 1);  // thread_ordering  = THREAD_ORDERING_EXPLICIT
 
-        int max_events = *std::max_element(rank_event_counts.begin(),
-                                           rank_event_counts.end());
-
-        // Find global max timestamp and first thread track UUID per rank
-        uint64_t global_max_ts = 0;
-        std::unordered_map<int, uint64_t> rank_thread_uuids;
-
-        for (const auto& mp : all_packets) {
-            if (!mp.is_descriptor && mp.timestamp > global_max_ts)
-                global_max_ts = mp.timestamp;
-            // Collect first non-process descriptor UUID per rank
-            if (mp.is_descriptor && !mp.is_process_desc && mp.descriptor_uuid != 0) {
-                if (rank_thread_uuids.find(mp.rank) == rank_thread_uuids.end()) {
-                    rank_thread_uuids[mp.rank] = mp.descriptor_uuid;
-                }
-            }
-        }
-
-        uint64_t pad_base_ts = global_max_ts + 1000000ULL;  // 1ms after last event
-
-        for (int r = 0; r < num_ranks; ++r) {
-            // Equalise + tiebreak: rank 0 gets the most total slices
-            int equalize = max_events - rank_event_counts[r];
-            int tiebreak = (num_ranks - 1 - r) * TIEBREAK_STEP;
-            int pad_count = equalize + tiebreak;
-            if (pad_count <= 0) continue;
-
-            auto uuid_it = rank_thread_uuids.find(r);
-            if (uuid_it == rank_thread_uuids.end()) continue;
-            uint64_t track_uuid = uuid_it->second;
-
-            // Rank-unique seq_id for padding; BEGIN packets include
-            // SEQ_INCREMENTAL_STATE_CLEARED so any valid id works.
-            uint64_t pad_seq_id = (uint64_t)(r + 1) * SEQ_ID_STRIDE;
-
-            for (int p = 0; p < pad_count; ++p) {
-                // Use stride of 2 so BEGIN (even) sorts before END (odd)
-                // at distinct timestamps.  Same-timestamp BEGIN/END pairs
-                // are not guaranteed to survive std::sort ordering.
-                uint64_t ts_begin = pad_base_ts + (uint64_t)p * 2;
-                uint64_t ts_end   = ts_begin + 1;
-
-                // Build BEGIN packet
-                {
-                    uint64_t ts = ts_begin;
-                    // TrackEvent: type=1 (BEGIN), track_uuid, name=".pad"
-                    std::vector<uint8_t> te;
-                    uint8_t buf[10]; int n;
-                    n = encode_varint((9 << 3) | 0, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint(1, buf);  // TYPE_SLICE_BEGIN
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint((11 << 3) | 0, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint(track_uuid, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    // name = ".pad"
-                    const char* pad_name = ".pad";
-                    size_t nm_len = 4;
-                    n = encode_varint((23 << 3) | 2, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint(nm_len, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    te.insert(te.end(), (const uint8_t*)pad_name,
-                              (const uint8_t*)pad_name + nm_len);
-
-                    // TracePacket payload
-                    std::vector<uint8_t> payload;
-                    n = encode_varint((8 << 3) | 0, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(ts, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint((10 << 3) | 0, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(pad_seq_id, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint((11 << 3) | 2, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(te.size(), buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    payload.insert(payload.end(), te.begin(), te.end());
-                    n = encode_varint((13 << 3) | 0, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(1, buf);  // SEQ_INCREMENTAL_STATE_CLEARED
-                    payload.insert(payload.end(), buf, buf + n);
-
-                    // Outer wrapper
-                    std::vector<uint8_t> pkt;
-                    pkt.push_back(0x0A);  // field 1, wire type 2
-                    n = encode_varint(payload.size(), buf);
-                    pkt.insert(pkt.end(), buf, buf + n);
-                    pkt.insert(pkt.end(), payload.begin(), payload.end());
-
-                    MergePacket mp;
-                    mp.data = std::move(pkt);
-                    mp.timestamp = ts_begin;
-                    mp.rank = r;
-                    mp.is_descriptor = false;
-                    mp.is_process_desc = false;
-                    mp.descriptor_uuid = 0;
-                    all_packets.push_back(std::move(mp));
-                }
-
-                // Build END packet (ts_end = ts_begin + 1 → ~zero duration)
-                {
-                    std::vector<uint8_t> te;
-                    uint8_t buf[10]; int n;
-                    n = encode_varint((9 << 3) | 0, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint(2, buf);  // TYPE_SLICE_END
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint((11 << 3) | 0, buf);
-                    te.insert(te.end(), buf, buf + n);
-                    n = encode_varint(track_uuid, buf);
-                    te.insert(te.end(), buf, buf + n);
-
-                    std::vector<uint8_t> payload;
-                    n = encode_varint((8 << 3) | 0, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(ts_end, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint((10 << 3) | 0, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(pad_seq_id, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint((11 << 3) | 2, buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    n = encode_varint(te.size(), buf);
-                    payload.insert(payload.end(), buf, buf + n);
-                    payload.insert(payload.end(), te.begin(), te.end());
-
-                    std::vector<uint8_t> pkt;
-                    pkt.push_back(0x0A);
-                    n = encode_varint(payload.size(), buf);
-                    pkt.insert(pkt.end(), buf, buf + n);
-                    pkt.insert(pkt.end(), payload.begin(), payload.end());
-
-                    MergePacket mp;
-                    mp.data = std::move(pkt);
-                    mp.timestamp = ts_end;
-                    mp.rank = r;
-                    mp.is_descriptor = false;
-                    mp.is_process_desc = false;
-                    mp.descriptor_uuid = 0;
-                    all_packets.push_back(std::move(mp));
-                }
-            }
-        }
-
-        if (num_ranks > 1) {
-            printf("TAU: Perfetto: Added adaptive ordering padding "
-                   "(tiebreak=%d/step, max_events=%d, %d ranks)\n",
-                   TIEBREAK_STEP, max_events, num_ranks);
+        std::vector<uint8_t> root_pkt;
+        append_varint_field(root_pkt, 8, 1);  // timestamp = 1
+        append_varint_field(root_pkt, 10, 1); // trusted_packet_sequence_id = 1
+        append_bytes_field(root_pkt, 60, root_td.data(), root_td.size());
+        if (!writer.write_wrapped_packet(root_pkt)) {
+            success = false;
         }
     }
 
-    // ---- Phase 3: Sort — descriptors then events ----
-    // Two-tier sort:
-    //   Tier 1: Descriptors (is_descriptor=true) — sorted by rank, then
-    //           process descriptors before thread descriptors within rank
-    //   Tier 2: Events — sorted by timestamp, then rank
-    //
-    // Process descriptors MUST appear before thread descriptors for the
-    // same rank so the trace processor creates the process entry first.
-    //
-    // Remove any packets with empty data (safety — none expected).
-    all_packets.erase(
-        std::remove_if(all_packets.begin(), all_packets.end(),
-                       [](const MergePacket& mp) { return mp.data.empty(); }),
-        all_packets.end());
+    StreamingRankReader reader;
+    std::vector<std::unordered_map<uint64_t, uint64_t>> rank_seq_maps((size_t)num_ranks);
+    std::vector<int> valid_ranks;
+    valid_ranks.reserve((size_t)num_ranks);
+    uint64_t next_global_seq = 2;
+    uint64_t total_descriptors_written = 1; // root TrackDescriptor
+    uint64_t total_events_written = 0;
+    int files_merged_count = 0;
+    bool wrote_system_info = false;
 
-    // Preserve intra-rank packet ordering on equal timestamps so
-    // SEQ_INCREMENTAL_STATE_CLEARED / TracePacketDefaults packets always
-    // precede TrackEvent and InternedData packets emitted at the same ts.
-    std::stable_sort(all_packets.begin(), all_packets.end(),
-        [](const MergePacket& a, const MergePacket& b) {
-            if (a.is_descriptor != b.is_descriptor)
-                return a.is_descriptor;  // descriptors first
-            if (a.is_descriptor) {
-                // Within descriptors: first by rank
-                if (a.rank != b.rank)
-                    return a.rank < b.rank;
-                // Within same rank: process desc before thread desc
-                if (a.is_process_desc != b.is_process_desc)
-                    return a.is_process_desc;
-                return false; // stable
+    std::vector<uint8_t> pkt_out;
+    std::vector<uint8_t> scratch1;
+    std::vector<uint8_t> scratch2;
+
+    struct RawThreadDesc {
+        uint64_t uuid = 0;
+        uint64_t orig_pid = 0;
+        bool has_orig_pid = false;
+        uint64_t orig_tid = 0;
+        bool has_orig_tid = false;
+        std::string name;
+        int name_priority = -1;
+        size_t first_seen_order = 0;
+        std::vector<uint8_t> packet_bytes;
+    };
+
+    // ---- Pass 1: Stream descriptors per rank, deduplicate, and write first ----
+    for (int r = 0; r < num_ranks && success; ++r) {
+        char rank_path[1024];
+        snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, r);
+        uint64_t file_size = 0;
+        if (!reader.open_file(rank_path, &file_size)) {
+            struct stat st;
+            if (stat(rank_path, &st) != 0) {
+                fprintf(stderr, "TAU: Perfetto: rank %d: %s (MISSING)\n", r, rank_path);
+            } else {
+                fprintf(stderr, "TAU: Perfetto: WARNING: Empty or unreadable trace for rank %d at %s. Skipping.\n",
+                        r, rank_path);
             }
-            // Events: order by timestamp, then rank
-            if (a.timestamp != b.timestamp)
-                return a.timestamp < b.timestamp;
-            return a.rank < b.rank;
-        });
-
-    printf("TAU: Perfetto: Sort complete. Writing merged output...\n");
-    fflush(stdout);
-
-    // ---- Phase 3: Write sorted packets ----
-
-    if (do_gzip) {
-        gzFile out = gzopen(out_path.c_str(), "wb6");
-        if (!out) {
-            fprintf(stderr, "TAU: Perfetto: failed to open %s for gzip output\n", out_path.c_str());
-            success = false;
-        } else {
-            for (size_t i = 0; i < all_packets.size() && success; ++i) {
-                const auto& pkt = all_packets[i];
-                size_t written = 0;
-                while (written < pkt.data.size()) {
-                    unsigned chunk = (unsigned)std::min(
-                        pkt.data.size() - written, (size_t)(1 << 20));
-                    int n = gzwrite(out, pkt.data.data() + written, chunk);
-                    if (n <= 0) {
-                        int errnum = 0;
-                        const char* zerr_msg = gzerror(out, &errnum);
-                        fprintf(stderr, "TAU: Perfetto: gzwrite error: %s\n", zerr_msg);
-                        success = false;
-                        break;
-                    }
-                    written += n;
-                }
-            }
-            gzclose(out);
+            continue;
         }
-    } else {
-        int out_fd = open(out_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-        if (out_fd < 0) {
-            fprintf(stderr, "TAU: Perfetto: failed to open %s for output\n", out_path.c_str());
-            success = false;
-        } else {
-            for (size_t i = 0; i < all_packets.size() && success; ++i) {
-                const auto& pkt = all_packets[i];
-                size_t written = 0;
-                while (written < pkt.data.size()) {
-                    ssize_t n = write(out_fd, pkt.data.data() + written,
-                                      pkt.data.size() - written);
-                    if (n <= 0) {
-                        perror("TAU: Perfetto: write error");
-                        success = false;
-                        break;
-                    }
-                    written += n;
-                }
+        TAU_VERBOSE("TAU: Perfetto: rank %d: %s (%" PRIu64 " bytes)\n", r, rank_path, file_size);
+        valid_ranks.push_back(r);
+        files_merged_count++;
+
+        bool has_process_desc = false;
+        uint64_t orig_process_pid = 0;
+        std::vector<uint8_t> process_desc_pkt;
+
+        std::unordered_map<uint64_t, RawThreadDesc> thread_descs;
+        std::unordered_set<uint64_t> seen_other_uuids;
+        std::vector<std::vector<uint8_t>> other_desc_pkts;
+        std::vector<std::vector<uint8_t>> raw_toplevel_fields;
+        size_t thread_order_seq = 0;
+
+        uint32_t fn = 0;
+        int wt = 0;
+        const uint8_t* payload = nullptr;
+        size_t plen = 0;
+        PacketScanResult scan;
+
+        while (true) {
+            auto st = reader.next_field(&fn, &wt, &payload, &plen);
+            if (st == StreamingRankReader::Status::Eof) break;
+            if (st == StreamingRankReader::Status::Corrupt) {
+                fprintf(stderr, "TAU: Perfetto: WARNING: Truncated/malformed record in rank %d trace; stopping pass 1.\n", r);
+                break;
             }
-            fsync(out_fd);
-            close(out_fd);
+            if (wt != 2 || fn != 1) {
+                // Preserve non-TracePacket top-level fields verbatim in pass 1.
+                if (wt == 2) {
+                    std::vector<uint8_t> raw;
+                    append_bytes_field(raw, fn, payload, plen);
+                    raw_toplevel_fields.push_back(std::move(raw));
+                } else {
+                    raw_toplevel_fields.emplace_back(payload, payload + plen);
+                }
+                continue;
+            }
+            if (!scan_trace_packet(payload, plen, scan)) continue;
+            if (scan.drop_packet || !is_descriptor_packet(scan)) continue;
+
+            if (scan.has_track_descriptor && scan.td_is_process) {
+                // Keep first (or PID-carrying) ProcessDescriptor for this rank.
+                if (!has_process_desc || (orig_process_pid == 0 && scan.td_has_orig_pid)) {
+                    has_process_desc = true;
+                    if (scan.td_has_orig_pid) orig_process_pid = scan.td_orig_pid;
+                    process_desc_pkt.assign(payload, payload + plen);
+                }
+            } else if (scan.has_track_descriptor && scan.td_is_thread && scan.td_uuid != 0) {
+                int prio = thread_name_priority(scan.td_thread_name);
+                auto it = thread_descs.find(scan.td_uuid);
+                if (it == thread_descs.end()) {
+                    RawThreadDesc entry;
+                    entry.uuid = scan.td_uuid;
+                    entry.orig_pid = scan.td_orig_pid;
+                    entry.has_orig_pid = scan.td_has_orig_pid;
+                    entry.orig_tid = scan.td_orig_tid;
+                    entry.has_orig_tid = scan.td_has_orig_tid;
+                    entry.name = std::move(scan.td_thread_name);
+                    entry.name_priority = prio;
+                    entry.first_seen_order = thread_order_seq++;
+                    entry.packet_bytes.assign(payload, payload + plen);
+                    thread_descs.emplace(scan.td_uuid, std::move(entry));
+                } else if (prio > it->second.name_priority) {
+                    // Upgrade SDK-default /proc/self/comm descriptor to TAU label.
+                    it->second.orig_pid = scan.td_orig_pid;
+                    it->second.has_orig_pid = scan.td_has_orig_pid;
+                    it->second.orig_tid = scan.td_orig_tid;
+                    it->second.has_orig_tid = scan.td_has_orig_tid;
+                    it->second.name = std::move(scan.td_thread_name);
+                    it->second.name_priority = prio;
+                    it->second.packet_bytes.assign(payload, payload + plen);
+                }
+            } else {
+                if (scan.has_system_info) {
+                    if (wrote_system_info) continue;
+                    wrote_system_info = true;
+                }
+                if (scan.has_track_descriptor && scan.td_uuid != 0) {
+                    if (!seen_other_uuids.insert(scan.td_uuid).second) continue;
+                }
+                other_desc_pkts.emplace_back(payload, payload + plen);
+            }
+        }
+        reader.close_file();
+
+        uint64_t uuid_salt = rank_uuid_salt(r);
+        // Use 1-based non-zero rank PID so rank 0 never collides with
+        // Perfetto's reserved kernel swapper (pid=0 / upid=0).
+        uint64_t new_pid = (uint64_t)(r + 1);
+        char pname_buf[64];
+        snprintf(pname_buf, sizeof(pname_buf), "Rank %d", r);
+
+        // Emit ProcessDescriptor first for this rank.
+        if (has_process_desc) {
+            build_descriptor_packet(
+                process_desc_pkt.data(), process_desc_pkt.size(),
+                r, uuid_salt, new_pid,
+                /*is_process_desc=*/true, pname_buf,
+                /*is_thread_desc=*/false, false, 0, nullptr,
+                /*set_sibling_rank=*/true, (int32_t)r,
+                rank_seq_maps[(size_t)r], next_global_seq,
+                pkt_out, scratch1, scratch2);
+            if (!writer.write_wrapped_packet(pkt_out)) { success = false; break; }
+            total_descriptors_written++;
+        }
+
+        // Order unique threads deterministically: main thread / CPU Thread 0
+        // first, then CPU threads by TAU index, then GPU threads.
+        std::vector<const RawThreadDesc*> ordered_threads;
+        ordered_threads.reserve(thread_descs.size());
+        for (const auto& kv : thread_descs) {
+            ordered_threads.push_back(&kv.second);
+        }
+        auto is_main_thread = [&](const RawThreadDesc* t) -> bool {
+            uint64_t ref_pid = orig_process_pid != 0 ? orig_process_pid
+                                                     : (t->has_orig_pid ? t->orig_pid : 0);
+            if (ref_pid != 0 && t->has_orig_tid && t->orig_tid == ref_pid) return true;
+            return parse_tau_cpu_thread_index(t->name) == 0;
+        };
+        std::sort(ordered_threads.begin(), ordered_threads.end(),
+            [&](const RawThreadDesc* a, const RawThreadDesc* b) {
+                bool am = is_main_thread(a), bm = is_main_thread(b);
+                if (am != bm) return am;
+                bool ag = is_gpu_thread_name(a->name), bg = is_gpu_thread_name(b->name);
+                if (ag != bg) return !ag; // CPU threads before GPU threads
+                int ai = parse_tau_cpu_thread_index(a->name);
+                int bi = parse_tau_cpu_thread_index(b->name);
+                if ((ai >= 0) != (bi >= 0)) return ai >= 0;
+                if (ai != bi) return ai < bi;
+                return a->first_seen_order < b->first_seen_order;
+            });
+
+        int cpu_tidx = 0;
+        int32_t sibling_rank = 0;
+        for (const RawThreadDesc* t : ordered_threads) {
+            char tname_buf[256];
+            if (is_gpu_thread_name(t->name)) {
+                snprintf(tname_buf, sizeof(tname_buf), "%s", t->name.c_str());
+            } else {
+                snprintf(tname_buf, sizeof(tname_buf),
+                         "Rank %d, CPU Thread %d", r, cpu_tidx++);
+            }
+
+            uint64_t ref_pid = orig_process_pid != 0 ? orig_process_pid
+                                                     : (t->has_orig_pid ? t->orig_pid : 0);
+            bool rewrite_tid = false;
+            uint64_t new_tid = 0;
+            if (ref_pid != 0 && t->has_orig_tid && t->orig_tid == ref_pid) {
+                rewrite_tid = true;
+                new_tid = new_pid;
+            } else if (t->has_orig_tid && t->orig_tid == new_pid) {
+                rewrite_tid = true;
+                new_tid = 100000000ULL + (uint64_t)sibling_rank;
+            }
+
+            build_descriptor_packet(
+                t->packet_bytes.data(), t->packet_bytes.size(),
+                r, uuid_salt, new_pid,
+                /*is_process_desc=*/false, nullptr,
+                /*is_thread_desc=*/true, rewrite_tid, new_tid, tname_buf,
+                /*set_sibling_rank=*/true, sibling_rank++,
+                rank_seq_maps[(size_t)r], next_global_seq,
+                pkt_out, scratch1, scratch2);
+            if (!writer.write_wrapped_packet(pkt_out)) { success = false; break; }
+            total_descriptors_written++;
+        }
+
+        // Emit counter/custom/metadata descriptors for this rank.
+        for (const auto& opkt : other_desc_pkts) {
+            if (!success) break;
+            build_descriptor_packet(
+                opkt.data(), opkt.size(),
+                r, uuid_salt, new_pid,
+                /*is_process_desc=*/false, nullptr,
+                /*is_thread_desc=*/false, false, 0, nullptr,
+                /*set_sibling_rank=*/false, 0,
+                rank_seq_maps[(size_t)r], next_global_seq,
+                pkt_out, scratch1, scratch2);
+            if (!writer.write_wrapped_packet(pkt_out)) { success = false; break; }
+            total_descriptors_written++;
+        }
+
+        for (const auto& raw : raw_toplevel_fields) {
+            if (!success) break;
+            if (!writer.write_bytes(raw.data(), raw.size())) { success = false; break; }
         }
     }
 
-	if (success) {
+    // ---- Pass 2: Streaming k-way min-heap merge of non-descriptor events ----
+    // Interleaving event packets across ranks by timestamp avoids exceeding
+    // TraceSorter's out-of-order window while keeping only one active packet
+    // and one 64 KB read buffer per open rank stream (preserving exact
+    // intra-rank packet order on equal timestamps). When valid_ranks exceeds
+    // the safe open-FD cap, merge in RLIMIT_NOFILE-bounded batches via
+    // temporary pre-rewritten stream files.
+    if (success && !valid_ranks.empty()) {
+        size_t max_open = 256;
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            size_t half = (size_t)(rl.rlim_cur / 2);
+            if (half < max_open) max_open = std::max<size_t>(16, half);
+        }
+
+        struct StreamState {
+            int stream_id = 0;        // rank index (raw mode) or batch index (pre-rewritten)
+            bool pre_rewritten = false;
+            StreamingRankReader reader;
+            uint64_t cur_ts = 0;
+            std::vector<uint8_t> cur_payload;
+            bool has_packet = false;
+            explicit StreamState(size_t chunk_sz) : reader(chunk_sz) {}
+        };
+
+        auto advance_stream = [&](StreamState& st) -> bool {
+            uint32_t fn = 0;
+            int wt = 0;
+            const uint8_t* payload = nullptr;
+            size_t plen = 0;
+            PacketScanResult scan;
+
+            while (true) {
+                auto rstat = st.reader.next_field(&fn, &wt, &payload, &plen);
+                if (rstat == StreamingRankReader::Status::Eof) {
+                    st.has_packet = false;
+                    return true;
+                }
+                if (rstat == StreamingRankReader::Status::Corrupt) {
+                    fprintf(stderr, "TAU: Perfetto: WARNING: Truncated/malformed record in stream %d; stopping.\n",
+                            st.stream_id);
+                    st.has_packet = false;
+                    return true;
+                }
+                if (wt != 2 || fn != 1) continue;
+                if (!scan_trace_packet(payload, plen, scan)) continue;
+
+                if (st.pre_rewritten) {
+                    st.cur_ts = scan.timestamp;
+                    st.cur_payload.assign(payload, payload + plen);
+                    st.has_packet = true;
+                    return true;
+                }
+
+                if (scan.drop_packet || is_descriptor_packet(scan)) continue;
+                uint64_t uuid_salt = rank_uuid_salt(st.stream_id);
+                build_event_packet(
+                    payload, plen, uuid_salt,
+                    rank_seq_maps[(size_t)st.stream_id], next_global_seq,
+                    st.cur_payload, scratch1, scratch2);
+                st.cur_ts = scan.timestamp;
+                st.has_packet = true;
+                return true;
+            }
+        };
+
+        struct HeapItem {
+            uint64_t ts;
+            int order_key;
+            size_t idx;
+            bool operator>(const HeapItem& o) const {
+                if (ts != o.ts) return ts > o.ts;
+                return order_key > o.order_key;
+            }
+        };
+
+        auto kway_merge_into = [&](std::vector<StreamState>& streams,
+                                   MergedOutputWriter& target,
+                                   uint64_t* out_count) -> bool {
+            std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> heap;
+            for (size_t i = 0; i < streams.size(); ++i) {
+                advance_stream(streams[i]);
+                if (streams[i].has_packet) {
+                    heap.push(HeapItem{streams[i].cur_ts, streams[i].stream_id, i});
+                }
+            }
+            while (!heap.empty()) {
+                HeapItem top = heap.top();
+                heap.pop();
+                StreamState& st = streams[top.idx];
+                if (!target.write_wrapped_packet(st.cur_payload)) {
+                    return false;
+                }
+                if (out_count) (*out_count)++;
+                advance_stream(st);
+                if (st.has_packet) {
+                    heap.push(HeapItem{st.cur_ts, st.stream_id, top.idx});
+                }
+            }
+            return true;
+        };
+
+        const size_t stream_chunk_bytes =
+            (valid_ranks.size() <= 16) ? (256 * 1024) : (64 * 1024);
+
+        if (valid_ranks.size() <= max_open) {
+            std::vector<StreamState> streams;
+            streams.reserve(valid_ranks.size());
+            for (int r : valid_ranks) {
+                char rank_path[1024];
+                snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, r);
+                StreamState st(stream_chunk_bytes);
+                st.stream_id = r;
+                st.pre_rewritten = false;
+                if (!st.reader.open_file(rank_path)) {
+                    fprintf(stderr, "TAU: Perfetto: ERROR: Failed to reopen rank %d trace for pass 2.\n", r);
+                    success = false;
+                    break;
+                }
+                streams.push_back(std::move(st));
+            }
+            if (success) {
+                success = kway_merge_into(streams, writer, &total_events_written);
+            }
+        } else {
+            // Multi-level external k-way merge when rank count exceeds open-FD cap.
+            std::vector<std::string> current_files;
+            std::vector<std::string> all_tmp_files;
+            int batch_seq = 0;
+            bool inputs_are_raw = true;
+
+            size_t total_inputs = valid_ranks.size();
+            while (success) {
+                std::vector<std::string> next_files;
+                size_t num_batches = (total_inputs + max_open - 1) / max_open;
+                bool final_level = (num_batches == 1);
+
+                for (size_t b = 0; b < num_batches && success; ++b) {
+                    size_t start = b * max_open;
+                    size_t end = std::min(start + max_open, total_inputs);
+                    std::vector<StreamState> streams;
+                    streams.reserve(end - start);
+
+                    for (size_t k = start; k < end; ++k) {
+                        StreamState st(64 * 1024);
+                        if (inputs_are_raw) {
+                            int r = valid_ranks[k];
+                            char rank_path[1024];
+                            snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, r);
+                            st.stream_id = r;
+                            st.pre_rewritten = false;
+                            if (!st.reader.open_file(rank_path)) {
+                                fprintf(stderr, "TAU: Perfetto: ERROR: Failed to reopen rank %d trace.\n", r);
+                                success = false;
+                                break;
+                            }
+                        } else {
+                            st.stream_id = (int)k;
+                            st.pre_rewritten = true;
+                            if (!st.reader.open_file(current_files[k].c_str())) {
+                                fprintf(stderr, "TAU: Perfetto: ERROR: Failed to open merge batch %s.\n",
+                                        current_files[k].c_str());
+                                success = false;
+                                break;
+                            }
+                        }
+                        streams.push_back(std::move(st));
+                    }
+                    if (!success) break;
+
+                    if (final_level) {
+                        success = kway_merge_into(streams, writer, &total_events_written);
+                    } else {
+                        char tmp_path[1024];
+                        snprintf(tmp_path, sizeof(tmp_path), "%s/tau.merge_tmp_%ld_%d.perfetto",
+                                 dir, (long)getpid(), batch_seq++);
+                        MergedOutputWriter batch_writer;
+                        if (!batch_writer.open_file(tmp_path, /*do_gzip=*/false)) {
+                            success = false;
+                            break;
+                        }
+                        all_tmp_files.emplace_back(tmp_path);
+                        if (!kway_merge_into(streams, batch_writer, nullptr) ||
+                            !batch_writer.finish()) {
+                            success = false;
+                            break;
+                        }
+                        next_files.emplace_back(tmp_path);
+                    }
+                }
+
+                // Remove previous level's temporary batch files immediately.
+                if (!inputs_are_raw) {
+                    for (const auto& f : current_files) unlink(f.c_str());
+                }
+                if (final_level) break;
+                current_files = std::move(next_files);
+                total_inputs = current_files.size();
+                inputs_are_raw = false;
+            }
+            for (const auto& f : all_tmp_files) unlink(f.c_str());
+        }
+    }
+
+    if (success && !writer.finish()) {
+        success = false;
+    } else if (!success) {
+        writer.abort_close();
+    }
+
+    if (success) {
         struct timespec merge_ts_end;
         clock_gettime(CLOCK_MONOTONIC, &merge_ts_end);
         double merge_elapsed = (merge_ts_end.tv_sec - merge_ts_start.tv_sec)
             + (merge_ts_end.tv_nsec - merge_ts_start.tv_nsec) / 1.0e9;
+        printf("TAU: Perfetto: Parsed %" PRIu64 " total packets (%" PRIu64 " descriptors, %" PRIu64 " events) from %d ranks.\n",
+               total_descriptors_written + total_events_written,
+               total_descriptors_written, total_events_written,
+               files_merged_count);
         printf("TAU: Perfetto merge complete (%d of %d expected files merged) in %.2f seconds.\n",
                files_merged_count, num_ranks, merge_elapsed);
         if (TauEnv_get_perfetto_keep_files()) {
@@ -2696,7 +3238,7 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                 char rank_path[1024];
                 snprintf(rank_path, sizeof(rank_path), "%s/tau.rank_%d.perfetto", dir, i);
                 unlink(rank_path);
-	    		char done_path[1024];
+                char done_path[1024];
                 snprintf(done_path, sizeof(done_path), "%s/tau.rank_%d.perfetto.done", dir, i);
                 unlink(done_path);
             }
