@@ -953,6 +953,7 @@ extern "C" void TauTraceMsg(int send_or_recv, int type, int other_id, int length
 #ifdef TAU_PERFETTO
   if(TauEnv_get_trace_format() == TAU_TRACE_FORMAT_PERFETTO) {
       TauTracePerfettoMsg(send_or_recv, type, other_id, length, ts, use_ts, node_id);
+      return;
   }
 #endif
 
