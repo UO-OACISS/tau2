@@ -642,8 +642,23 @@ case $1 in
         else
           echo "Found Python library: $pythonlib_full"
 	fi
+	# Do not add standard system library directories to DT_RPATH: on linkers
+	# defaulting to DT_RPATH (e.g. RHEL/SLES), -Wl,-rpath,/usr/lib64 takes
+	# precedence over LD_LIBRARY_PATH and forces module/custom compilers
+	# (such as newer GCC or Intel oneAPI) to load an older system libstdc++.
+	pythonlib_resolved=`(cd "$pythonlib" 2>/dev/null && (pwd -P 2>/dev/null || pwd)) || echo "$pythonlib"`
+	pythonlib_resolved=`echo "$pythonlib_resolved" | sed -e 's:/*$::'`
+	case "$pythonlib_resolved" in
+	  /lib|/lib32|/lib64|/usr/lib|/usr/lib32|/usr/lib64|/lib/*-linux-gnu*|/usr/lib/*-linux-gnu*)
+	    python_rpath=""
+	    ;;
+	  *)
+	    python_rpath='-Wl,-rpath,$(PYTHON_LIBDIR)'
+	    ;;
+	esac
 	echo "s,^PYTHON_LIBDIR=.*$,PYTHON_LIBDIR=$pythonlib,g" >> $sedout
 	echo "s,^PYTHON_LIB_SO=.*$,PYTHON_LIB_SO=$pythonso,g" >> $sedout
+	echo "s@^PYTHON_RPATH=.*\$@PYTHON_RPATH=$python_rpath@g" >> $sedout
 	;;
 
      stffdir=*)

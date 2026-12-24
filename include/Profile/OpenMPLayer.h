@@ -24,12 +24,10 @@
 //////////////////////////////////////////////////////////////////////
 
 #ifdef TAU_OPENMP
-extern "C" {
 #include <omp.h>
 #ifndef _OPENMP
 #define _OPENMP
 #endif /* _OPENMP */
-}
 #include <mutex>
 class OpenMPLayer
 { // Layer for RtsLayer to interact with OpenMP

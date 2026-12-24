@@ -165,6 +165,7 @@ KTAU_KALLSYMS_PATH=
 PYTHON_INCDIR=
 PYTHON_LIBDIR=
 PYTHON_LIB_SO=
+PYTHON_RPATH=
 PYTHON_BIN=
 JULIA_BIN=julia
 TAU_BFD_DIR=
@@ -1185,7 +1186,7 @@ TAU_LINKER_OPT4 = $(LEXTRA1)
 # Reset so including a non-Python stub after a Python-enabled Makefile cannot
 # inherit stale -L/-l/-rpath flags when PYTHON_LIBDIR/PYTHON_LIB_SO are empty.
 TAU_PYTHON_LINKER_OPTS=
-#PYTHON#TAU_PYTHON_LINKER_OPTS= -L$(PYTHON_LIBDIR) -l$(PYTHON_LIB_SO) -Wl,-rpath,$(PYTHON_LIBDIR)#ENDIF#
+#PYTHON#TAU_PYTHON_LINKER_OPTS= -L$(PYTHON_LIBDIR) -l$(PYTHON_LIB_SO) $(PYTHON_RPATH)#ENDIF#
 
 
 ##############################################
