@@ -123,6 +123,10 @@ posix_memalign_t posix_memalign_system;
 valloc_t valloc_system;
 pvalloc_t pvalloc_system;
 puts_t puts_system;
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+static cxa_atexit_t cxa_atexit_system = NULL;
+static on_exit_t on_exit_system = NULL;
+#endif
 
 // Memory for bootstrapping.  Must not be static.
 char bootstrap_heap[BOOTSTRAP_HEAP_SIZE];
@@ -421,6 +425,13 @@ int memory_wrapper_init(void)
   if (!Tau_init_check_dl_initialized()) {
     return 1;
   }
+#ifdef __GLIBC__
+  /* Eagerly resolve glibc exit-registration symbols while the thread is still
+   * unarmed so later multithreaded dlopen() initializers calling __cxa_atexit
+   * never need to acquire resolve_mutex while ld.so holds _dl_load_lock. */
+  TAU_RESOLVE_SYSTEM_FN(cxa_atexit_t, cxa_atexit_system, get_system_cxa_atexit);
+  TAU_RESOLVE_SYSTEM_FN(on_exit_t, on_exit_system, get_system_on_exit);
+#endif
 #endif
 
 #ifdef TAU_MULTITHREAD
@@ -872,6 +883,76 @@ int puts_wrapper(const char *s)
     }
   }
 }
+
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+/*********************************************************************
+ * __cxa_atexit / on_exit
+ * glibc's __internal_atexit() holds the non-recursive __exit_funcs_lock
+ * across __new_exitfn()'s calloc() when growing the 32-entry exit list.
+ * Suppress memory wrapping across exit-handler registration so:
+ *   1. Intercepted calloc() cannot re-enter __cxa_atexit (via lazy C++
+ *      statics in TAU, tracers, or plugins) and self-deadlock on
+ *      __exit_funcs_lock.
+ *   2. glibc's never-freed exit_function_list chunks are not reported
+ *      as false-positive user memory leaks.
+ * Uses allocation-free memory_wrapper_tls_peek() so early startup calls
+ * before TAU arms a thread pass straight through.
+ ********************************************************************/
+
+int cxa_atexit_wrapper(void (*func)(void *), void * arg, void * dso_handle)
+{
+  memory_wrapper_tls_t * tls = memory_wrapper_tls_peek();
+  int suppress = (tls != NULL && !memory_wrapper_is_suppressed(tls));
+  cxa_atexit_t fn;
+  int ret;
+
+  if (suppress) {
+    ++tls->suppress_depth;
+    TAU_MEMWRAP_SIGNAL_FENCE();
+  }
+
+  fn = TAU_MEMWRAP_LOAD_ACQ(&cxa_atexit_system);
+  if (!fn) {
+    TAU_RESOLVE_SYSTEM_FN(cxa_atexit_t, cxa_atexit_system, get_system_cxa_atexit);
+    fn = TAU_MEMWRAP_LOAD_ACQ(&cxa_atexit_system);
+  }
+
+  ret = fn ? fn(func, arg, dso_handle) : -1;
+
+  if (suppress) {
+    TAU_MEMWRAP_SIGNAL_FENCE();
+    --tls->suppress_depth;
+  }
+  return ret;
+}
+
+int on_exit_wrapper(void (*func)(int, void *), void * arg)
+{
+  memory_wrapper_tls_t * tls = memory_wrapper_tls_peek();
+  int suppress = (tls != NULL && !memory_wrapper_is_suppressed(tls));
+  on_exit_t fn;
+  int ret;
+
+  if (suppress) {
+    ++tls->suppress_depth;
+    TAU_MEMWRAP_SIGNAL_FENCE();
+  }
+
+  fn = TAU_MEMWRAP_LOAD_ACQ(&on_exit_system);
+  if (!fn) {
+    TAU_RESOLVE_SYSTEM_FN(on_exit_t, on_exit_system, get_system_on_exit);
+    fn = TAU_MEMWRAP_LOAD_ACQ(&on_exit_system);
+  }
+
+  ret = fn ? fn(func, arg) : -1;
+
+  if (suppress) {
+    TAU_MEMWRAP_SIGNAL_FENCE();
+    --tls->suppress_depth;
+  }
+  return ret;
+}
+#endif
 
 /*********************************************************************
  * EOF

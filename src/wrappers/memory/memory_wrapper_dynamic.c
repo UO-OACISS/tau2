@@ -138,6 +138,18 @@ int puts(const char *s)
 }
 #endif
 
+#ifdef __GLIBC__
+int __cxa_atexit(void (*func)(void *), void * arg, void * dso_handle)
+{
+  return cxa_atexit_wrapper(func, arg, dso_handle);
+}
+
+int on_exit(void (*func)(int, void *), void * arg)
+{
+  return on_exit_wrapper(func, arg);
+}
+#endif
+
 
 /******************************************************************************
  *
@@ -219,6 +231,24 @@ malloc_usable_size_t get_system_malloc_usable_size()
 {
 #ifdef __GLIBC__
   return (malloc_usable_size_t)get_system_function_handle("malloc_usable_size");
+#else
+  return NULL;
+#endif
+}
+
+cxa_atexit_t get_system_cxa_atexit()
+{
+#ifdef __GLIBC__
+  return (cxa_atexit_t)get_system_function_handle("__cxa_atexit");
+#else
+  return NULL;
+#endif
+}
+
+on_exit_t get_system_on_exit()
+{
+#ifdef __GLIBC__
+  return (on_exit_t)get_system_function_handle("on_exit");
 #else
   return NULL;
 #endif

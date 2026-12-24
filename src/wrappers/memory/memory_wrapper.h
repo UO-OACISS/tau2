@@ -54,6 +54,8 @@ typedef void * (*pvalloc_t)(size_t);
 typedef int    (*puts_t)(const char *);
 typedef void   (*free_t)(void *);
 typedef size_t (*malloc_usable_size_t)(void *);
+typedef int    (*cxa_atexit_t)(void (*)(void *), void *, void *);
+typedef int    (*on_exit_t)(void (*)(int, void *), void *);
 
 
 // Returns a handle to the system's implementation of the routine
@@ -67,6 +69,8 @@ pvalloc_t get_system_pvalloc();
 puts_t get_system_puts();
 free_t get_system_free();
 malloc_usable_size_t get_system_malloc_usable_size();
+cxa_atexit_t get_system_cxa_atexit();
+on_exit_t get_system_on_exit();
 
 void * malloc_wrapper(size_t size);
 void * calloc_wrapper(size_t count, size_t size);
@@ -79,6 +83,8 @@ void * valloc_wrapper(size_t size);
 void * pvalloc_wrapper(size_t size);
 int puts_wrapper(const char *s);
 size_t malloc_usable_size_wrapper(void * ptr);
+int cxa_atexit_wrapper(void (*func)(void *), void * arg, void * dso_handle);
+int on_exit_wrapper(void (*func)(int, void *), void * arg);
 
 #ifdef __cplusplus
 } /* extern "C" */
