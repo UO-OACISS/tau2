@@ -24,6 +24,7 @@ Routing index for developing and maintaining TAU. Paths are repository-relative;
 
 ## Invariants to preserve
 
+- **Measurement accuracy**: Accurate attribution of application timing, hardware counters, callpaths, I/O, memory, and traces is a primary priority. Never drop, silence, or distort real application measurements to work around bugs or reduce overhead. Keep TAU bookkeeping out of measured regions (e.g., perform post-stop memory/headroom work after `Profiler::Stop()`), and only suppress/exclude strictly non-application runtime or libc bookkeeping (such as glibc's internal `exit_function_list`, `dtor_list`, or stdio buffers) when verified not to omit user work.
 - **Hot paths**: `Profiler::Start_impl` / `Profiler::Stop` and callees must stay allocation-, I/O-, env-parse-, and unnecessary-lock-free. Reuse `TauEnv_get_*` and cached/guarded state.
 - **Signal/sampling safety**: Code reachable from `Tau_sampling_handler` or PAPI overflow handlers is asynchronous and reentrant. Do not allocate, lock, log, or call non-async-safe routines there.
 - **Additive compatibility**: Preserve compile-time feature guards, configure probes, and established platform, compiler, and GPU paths. New support must not raise global minimum versions or regress existing supported stacks.
