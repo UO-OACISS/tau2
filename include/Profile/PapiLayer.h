@@ -76,15 +76,24 @@ public:
   static int counterList[TAU_MAX_COUNTERS];
   static bool destroyed;
   inline static void setThreadValue(int tid, PapiThreadValue* tv){
-	    checkPAPIVector(tid);
-        ThePapiThreadList()[tid]=tv;
+    if (tid < 0) return;
+    std::lock_guard<std::mutex> guard(papiVectorMutex);
+    PapiThreadList &list = ThePapiThreadList();
+    size_t tidSiz = (size_t)tid;
+    if (list.size() <= tidSiz) {
+      list.resize(tidSiz + 1, NULL);
+    }
+    list[tidSiz] = tv;
   }
 
   inline static PapiThreadValue* getThreadValue(int tid){
-	  if(destroyed)return NULL;
-		checkPAPIVector(tid);
-        return ThePapiThreadList()[tid];
-  }   
+    if (destroyed || tid < 0) return NULL;
+    std::lock_guard<std::mutex> guard(papiVectorMutex);
+    PapiThreadList &list = ThePapiThreadList();
+    size_t tidSiz = (size_t)tid;
+    if (tidSiz >= list.size()) return NULL;
+    return list[tidSiz];
+  }
 
   static PapiThreadValue* getCachedThreadValue(int tid);
   static void setCachedThreadValue(int tid, PapiThreadValue* tv);
@@ -117,15 +126,6 @@ private:
   
   static PapiThreadList & ThePapiThreadList();
   static std::mutex papiVectorMutex;
-  static inline void checkPAPIVector(int tid){
-	//RtsLayer::LockDB();
-	std::lock_guard<std::mutex> guard(papiVectorMutex);  
-	size_t tidSiz = (size_t)tid;
-	while(ThePapiThreadList().size()<=tidSiz){
-	    ThePapiThreadList().push_back(NULL);
-	}
-	//RtsLayer::UnLockDB();
-}
 };
 
 #endif /* TAU_PAPI */

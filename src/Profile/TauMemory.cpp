@@ -2723,16 +2723,27 @@ static inline alloc_stack_t  * tau_alloc_stack(void)
   if(stack_cache!=0){
     return stack_cache;
   }
-  std::lock_guard<std::mutex> guard(allocStackVectorMutex);
+  // Query local thread ID before acquiring allocStackVectorMutex: under
+  // OpenMP without Pthreads, Tau_get_local_tid() may lazily register the
+  // thread and start a top-level timer.
   int tid = Tau_get_local_tid();
-  while(alloc_stack_vec.size()<=tid){
+  if (tid < 0) {
+    tid = 0;
+  }
+  alloc_stack_t *stack = NULL;
+  {
+    std::lock_guard<std::mutex> guard(allocStackVectorMutex);
+    size_t utid = static_cast<size_t>(tid);
+    while (alloc_stack_vec.size() <= utid) {
       alloc_stack_vec.push_back(NULL);
+    }
+    if (alloc_stack_vec[utid] == NULL) {
+      alloc_stack_vec[utid] = new alloc_stack_t();
+    }
+    stack = alloc_stack_vec[utid];
   }
-  if(alloc_stack_vec[tid] == NULL) {
-    alloc_stack_vec[tid] = new alloc_stack_t();
-  }
-  stack_cache=alloc_stack_vec[tid];
-  return alloc_stack_vec[tid];
+  stack_cache = stack;
+  return stack;
 }
 #endif
 

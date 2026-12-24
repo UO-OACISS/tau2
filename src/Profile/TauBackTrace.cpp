@@ -1,6 +1,7 @@
 #include <TAU.h>
 #include <Profile/TauBfd.h>
 #include <Profile/TauBacktrace.h>
+#include <mutex>
 #include <vector>
 #include <cstdarg>
 
@@ -60,16 +61,15 @@ struct BacktraceFrame
 };
 
 static vector<int> iteration;//[TAU_MAX_THREADS] = { 0 };
-std::mutex ItVectorMutex;
-inline void checkItVector(int tid){
-      std::lock_guard<std::mutex> guard(ItVectorMutex);
-      while (iteration.size()<=tid){
-          iteration.push_back(0);
-      }
-}
-static inline int& getIterationRef(int tid){
-    checkItVector(tid);
-    return iteration[tid];
+static std::mutex ItVectorMutex;
+static inline int incrementIteration(int tid){
+  if (tid < 0) tid = 0;
+  std::lock_guard<std::mutex> guard(ItVectorMutex);
+  size_t utid = static_cast<size_t>(tid);
+  if (iteration.size() <= utid) {
+    iteration.resize(utid + 1, 0);
+  }
+  return ++iteration[utid];
 }
 
 static int getBacktraceFromExecinfo(int trim, BacktraceFrame ** oframes)
@@ -218,8 +218,7 @@ int Tau_backtrace_record_backtrace(int trim)
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
-  int & iter = getIterationRef(RtsLayer::myThread());
-  ++iter;
+  int iter = incrementIteration(RtsLayer::myThread());
 
   BacktraceFrame * frames;
   int nframes;

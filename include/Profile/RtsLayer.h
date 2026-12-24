@@ -121,72 +121,76 @@ struct TAULocks{
   //static thread_local TAULocks* TL_cache=0;
   static std::atomic<int> maxLockTid;
 
-  static inline void checkLockVector(unsigned int tid){
-    if(maxLockTid>=0 && (unsigned int)maxLockTid>=tid){
-        //printf("Tid: %d vs max: %d. No check needed?\n",tid,maxLockTid);
-        return;
-    }
-
-      if(TheLockList().size()<=tid){
-      std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-      maxLockTid=tid;
-      while(TheLockList().size()<=tid){
-          TheLockList().push_back(new TAULocks());
-
+  static inline void ensureLockVectorLocked(size_t tid){
+      LockList &list = TheLockList();
+      while (list.size() <= tid) {
+          list.push_back(new TAULocks());
       }
+      int prev = maxLockTid.load(std::memory_order_relaxed);
+      if ((int)tid > prev) {
+          maxLockTid.store((int)tid, std::memory_order_release);
       }
   }
 
   inline static int getLockVecSize(){
-      return TheLockList().size();
+      std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
+      return (int)TheLockList().size();
   }
 
   static int getDBLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return 0;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    return TheLockList()[tid]->lockDBCount;
+      ensureLockVectorLocked((size_t)tid);
+      return TheLockList()[tid]->lockDBCount;
   }
 
   inline static void setDBLock(int tid, int value){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockDBCount=value;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockDBCount = value;
   }
 
   inline static void incrementDBLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockDBCount++;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockDBCount++;
   }
 
   inline static void decrementDBLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockDBCount--;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockDBCount--;
   }
 
   inline static int getEnvLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return 0;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    return TheLockList()[tid]->lockEnvCount;
+      ensureLockVectorLocked((size_t)tid);
+      return TheLockList()[tid]->lockEnvCount;
   }
 
   inline static void setEnvLock(int tid, int value){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockEnvCount=value;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockEnvCount = value;
   }
 
   inline static void incrementEnvLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockEnvCount++;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockEnvCount++;
   }
 
   inline static void decrementEnvLock(int tid){
-      checkLockVector(tid);
+      if (tid < 0) return;
       std::lock_guard<std::mutex> guard(RtsLayer::DBVectorMutex);
-    TheLockList()[tid]->lockEnvCount--;
+      ensureLockVectorLocked((size_t)tid);
+      TheLockList()[tid]->lockEnvCount--;
   }
 
   static void Initialize(void);

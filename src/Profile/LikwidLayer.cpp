@@ -27,6 +27,7 @@ using namespace std;
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <atomic>
 
 #ifdef TAU_AT_FORK
 #include <pthread.h>
@@ -45,10 +46,17 @@ extern "C" {
 #define dmesg(level, fmt, ...)
 
 bool LikwidLayer::likwidInitialized = false;
+std::mutex LikwidLayer::likwidVectorMutex;
 vector<LikwidThreadValue *> & LikwidLayer::TheThreadList() {
     static vector<LikwidThreadValue *> threadList;
     return threadList;
 }
+
+struct LikwidThreadCache {
+    int tid;
+    LikwidThreadValue* value;
+};
+static thread_local LikwidThreadCache tlsLikwidCache = { -1, NULL };
 //string LikwidLayer::eventString;//[] = "L2_LINES_IN_ALL:PMC0,L2_TRANS_L2_WB:PMC1";
 int* LikwidLayer::cpus;
 int* LikwidLayer::cpu_to_likwid_tid = NULL;  /* reverse map: Linux CPU# -> LIKWID thread index */
@@ -169,12 +177,15 @@ int LikwidLayer::initializeThread(int tid) {
 			if (Tau_is_thread_fake(tid) == 1)
 				tid = 0;
 
-			SetThreadList(tid, new LikwidThreadValue);
-			GetThreadList(tid)->ThreadID = tid;
-
-			GetThreadList(tid)->CounterValues = new long long[numCounters];
-			memset(GetThreadList(tid)->CounterValues, 0,
-					numCounters * sizeof(long long));
+			if (!GetThreadList(tid)) {
+				LikwidThreadValue *localThreadValue = new LikwidThreadValue;
+				localThreadValue->ThreadID = tid;
+				localThreadValue->CounterValues = new long long[numCounters];
+				memset(localThreadValue->CounterValues, 0,
+						numCounters * sizeof(long long));
+				/* Publish only after CounterValues is allocated and initialized. */
+				SetThreadList(tid, localThreadValue);
+			}
 
 		} /*if (!ThreadList[tid]) */
 		RtsLayer::UnLockDB();
@@ -205,9 +216,26 @@ long long *LikwidLayer::getAllCounters(int tid, int *numValues) {
 		return NULL;
 	}
 
-	if (GetThreadList(tid) == NULL) {
-		if (initializeThread(tid)) {
-			return NULL;
+	LikwidThreadValue *localThreadValue = NULL;
+	if (tlsLikwidCache.value != NULL && tlsLikwidCache.tid == tid) {
+		localThreadValue = tlsLikwidCache.value;
+	} else {
+		localThreadValue = GetThreadList(tid);
+		if (localThreadValue == NULL) {
+			if (initializeThread(tid)) {
+				return NULL;
+			}
+			localThreadValue = GetThreadList(tid);
+			if (localThreadValue == NULL) {
+				return NULL;
+			}
+		}
+		if (RtsLayer::isCurrentThread(tid)) {
+			tlsLikwidCache.value = NULL;
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			tlsLikwidCache.tid = tid;
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			tlsLikwidCache.value = localThreadValue;
 		}
 	}
 
@@ -226,10 +254,10 @@ long long *LikwidLayer::getAllCounters(int tid, int *numValues) {
 
 	for (int comp = 0; comp < numCounters; comp++) {
 		double dblval = perfmon_getLastResult(LikwidLayer::gid, comp, likwid_tid);
-		GetThreadList(tid)->CounterValues[comp] += static_cast<long long>(dblval);
+		localThreadValue->CounterValues[comp] += static_cast<long long>(dblval);
 	}
 
-	return GetThreadList(tid)->CounterValues;
+	return localThreadValue->CounterValues;
 }
 
 

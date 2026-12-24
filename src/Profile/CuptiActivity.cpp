@@ -847,13 +847,17 @@ int get_vthread_for_cupti_context(const CUpti_ResourceData *handle, bool stream)
         cupti_mtx.unlock();
     }
     // save the context Id for the current device
-    while (deviceId >= deviceContextVector.size()) {
-        deviceContextVector.push_back(0);
+    {
+        std::lock_guard<std::mutex> lk(cupti_mtx);
+        while (deviceId >= deviceContextVector.size()) {
+            deviceContextVector.push_back(0);
+        }
+        deviceContextVector[deviceId] = contextId;
     }
-    deviceContextVector[deviceId] = contextId;
 
     int tmp = insert_context_into_map(deviceId, contextId, streamId);
     if (!stream) {
+        std::lock_guard<std::mutex> lk(cupti_mtx);
         while (contextId >= deviceContextThreadVector.size()) {
             deviceContextThreadVector.push_back(0);
         }
@@ -1805,7 +1809,11 @@ void Tau_openacc_process_cupti_activity(CUpti_Activity *record);
                                 direction = MESSAGE_SEND;
                                 deviceId = umemcpy->srcId;
                             }
-                            contextId = deviceContextVector[deviceId];
+                            {
+                                std::lock_guard<std::mutex> lk(cupti_mtx);
+                                contextId = (deviceId < deviceContextVector.size())
+                                    ? deviceContextVector[deviceId] : 0;
+                            }
                             int taskId = get_taskid_from_context_id(contextId,0);
                             //printf("UM thread: %d from device %d, context %d, stream %d\n",
                             //taskId, deviceId, contextId, streamId);
@@ -3332,9 +3340,13 @@ int output_instruction_map_to_csv(uint32_t taskId, uint32_t correlationId) {
     }
 
     void record_gpu_counters_at_sync() {
-        int count_iter;
-        for(int i=0; i<deviceContextThreadVector.size(); i++) {
-            record_gpu_counters_at_sync(i, deviceContextThreadVector[i]);
+        std::vector<int> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(cupti_mtx);
+            snapshot = deviceContextThreadVector;
+        }
+        for (size_t i = 0; i < snapshot.size(); i++) {
+            record_gpu_counters_at_sync((int)i, snapshot[i]);
         }
     }
 

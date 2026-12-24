@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #ifdef TAU_OPENMP
@@ -141,22 +142,37 @@ static Tau_ignore_list & Tau_ignore_vector(){
     static Tau_ignore_list TIInstance;
     return TIInstance;
 }
-inline void checkTau_ignore_vector(int tid){
-        while(Tau_ignore_vector().size()<=tid){
-        RtsLayer::LockDB();
-                Tau_ignore_vector().push_back(new Tau_thread_ignore_flag());
-        RtsLayer::UnLockDB();
-        }
-}
+static std::mutex ignoreVectorMutex;
 
-/*static inline void Tau_ignore_inc(int tid){
-	checkTau_ignore_vector(tid);
-        (Tau_ignore_vector()[tid])->count++;
-}*/
+struct PgiIgnoreCache {
+    int tid;
+    Tau_thread_ignore_flag *data;
+};
+static thread_local PgiIgnoreCache tls_pgi_ignore = { -1, NULL };
 
 static inline int& Tau_ignore_count(int tid){
-	checkTau_ignore_vector(tid);
-	return Tau_ignore_vector()[tid]->count;
+    if (tid < 0) {
+        tid = 0;
+    }
+    if (tls_pgi_ignore.data != NULL && tls_pgi_ignore.tid == tid) {
+        return tls_pgi_ignore.data->count;
+    }
+    Tau_thread_ignore_flag *flag = NULL;
+    {
+        std::lock_guard<std::mutex> guard(ignoreVectorMutex);
+        Tau_ignore_list &list = Tau_ignore_vector();
+        size_t utid = static_cast<size_t>(tid);
+        while (list.size() <= utid) {
+            list.push_back(new Tau_thread_ignore_flag());
+        }
+        flag = list[utid];
+    }
+    tls_pgi_ignore.data = NULL;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tls_pgi_ignore.tid = tid;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tls_pgi_ignore.data = flag;
+    return flag->count;
 }
 
 

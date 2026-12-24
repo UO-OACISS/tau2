@@ -18,8 +18,12 @@
 ****************************************************************************/
 
 #include <TAU.h>
+#include <Profile/TauSampling.h>
 
+#include <atomic>
 #include <iostream>
+#include <mutex>
+#include <string.h>
 
 extern "C" int Tau_is_thread_fake(int t);
 extern "C" int Tau_is_fake_thread_use_cpu_metric(int tid);
@@ -98,6 +102,9 @@ struct clockStamp{//TAU_MAX_THREADS of these
     double userClock=0;//[TAU_MAX_THREADS];
     double gpu_timestamp=0;//[TAU_MAX_THREADS];
     double gpu_counterstamp[TAU_MAX_COUNTERS];//[TAU_MAX_THREADS]
+    clockStamp() : userClock(0), gpu_timestamp(0) {
+        memset(gpu_counterstamp, 0, sizeof(gpu_counterstamp));
+    }
 };
 
 struct TRMThreadList : vector<clockStamp*>{
@@ -114,16 +121,55 @@ static TRMThreadList & clockStampV(){
     static TRMThreadList TRMThreads;
     return TRMThreads;
 }
-inline void checkTRMVector(int tid){
-	while(clockStampV().size()<=tid){
-        RtsLayer::LockDB();
-		clockStampV().push_back(new clockStamp());
-        RtsLayer::UnLockDB();
-	}
+
+static std::mutex trmVectorMutex;
+
+struct TrmThreadCache {
+    int tid;
+    clockStamp *data;
+};
+static thread_local TrmThreadCache tls_trm_cache = { -1, NULL };
+
+static inline clockStamp * getClockStamp(int tid, bool allow_alloc) {
+    if (tid < 0) {
+        return NULL;
+    }
+    if (tls_trm_cache.data != NULL && tls_trm_cache.tid == tid) {
+        return tls_trm_cache.data;
+    }
+    clockStamp *cs = NULL;
+    const size_t utid = static_cast<size_t>(tid);
+    if (!allow_alloc) {
+        std::unique_lock<std::mutex> guard(trmVectorMutex, std::try_to_lock);
+        if (!guard.owns_lock()) {
+            return NULL;
+        }
+        TRMThreadList &list = clockStampV();
+        if (utid >= list.size()) {
+            return NULL;
+        }
+        cs = list[utid];
+    } else {
+        std::lock_guard<std::mutex> guard(trmVectorMutex);
+        TRMThreadList &list = clockStampV();
+        while (list.size() <= utid) {
+            list.push_back(new clockStamp());
+        }
+        cs = list[utid];
+    }
+    if (cs != NULL && allow_alloc) {
+        tls_trm_cache.data = NULL;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tls_trm_cache.tid = tid;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tls_trm_cache.data = cs;
+    }
+    return cs;
 }
 
 int metric_get_num_clocks(){
-    return clockStampV().size();
+    std::lock_guard<std::mutex> guard(trmVectorMutex);
+    return (int)clockStampV().size();
 }
 
 
@@ -158,12 +204,14 @@ double TauWindowsUsecD(void);
 
 
 static inline double getUserClock(int tid){
-    checkTRMVector(tid);
-    return clockStampV()[tid]->userClock;
+    clockStamp *cs = getClockStamp(tid, Tau_sampling_in_handler() == 0);
+    return cs ? cs->userClock : 0.0;
 }
 static inline void setUserClock(int tid, double value){
-    checkTRMVector(tid);
-    clockStampV()[tid]->userClock=value;
+    clockStamp *cs = getClockStamp(tid, true);
+    if (cs) {
+        cs->userClock = value;
+    }
 }
 
 void metric_write_userClock(int tid, double value) {
@@ -385,22 +433,26 @@ void metric_read_ktau(int tid, int idx, double values[]) {
 
 
 inline double getGpuTimestamp(int tid){
-    checkTRMVector(tid);
-    return clockStampV()[tid]->gpu_timestamp;
+    clockStamp *cs = getClockStamp(tid, Tau_sampling_in_handler() == 0);
+    return cs ? cs->gpu_timestamp : 0.0;
 }
 inline void setGpuTimestamp(int tid, double value){
-    checkTRMVector(tid);
-    clockStampV()[tid]->gpu_timestamp=value;
+    clockStamp *cs = getClockStamp(tid, true);
+    if (cs) {
+        cs->gpu_timestamp = value;
+    }
 }
 
 inline double getGpuCounterstamp(int tid,int idx){
-    checkTRMVector(tid);
-    return clockStampV()[tid]->gpu_counterstamp[idx];
+    clockStamp *cs = getClockStamp(tid, Tau_sampling_in_handler() == 0);
+    return cs ? cs->gpu_counterstamp[idx] : 0.0;
 }
 
 inline void setGpuCounterstamp(int tid,int idx,double value){
-    checkTRMVector(tid);
-    clockStampV()[tid]->gpu_counterstamp[idx] = value;
+    clockStamp *cs = getClockStamp(tid, true);
+    if (cs) {
+        cs->gpu_counterstamp[idx] = value;
+    }
 }
 
 extern "C" void metric_set_gpu_timestamp(int tid, double value)

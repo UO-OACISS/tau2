@@ -17,6 +17,7 @@
 #define _LIKWID_LAYER_H_
 
 #ifdef TAU_LIKWID
+#include <mutex>
 #include <vector>
 
 struct LikwidThreadValue {
@@ -39,25 +40,29 @@ public:
   static int err;
   static bool likwidInitialized;
   static inline void SetThreadList(int tid, LikwidThreadValue* tv){
-    checkLikwidVector(tid);
-    TheThreadList()[tid]=tv;
+    if (tid < 0) return;
+    std::lock_guard<std::mutex> guard(likwidVectorMutex);
+    vector<LikwidThreadValue *> &list = TheThreadList();
+    size_t utid = (size_t)tid;
+    if (list.size() <= utid) {
+      list.resize(utid + 1, NULL);
+    }
+    list[utid] = tv;
   }
   static inline LikwidThreadValue* GetThreadList(int tid){
-    checkLikwidVector(tid);
-    return TheThreadList()[tid];
+    if (tid < 0) return NULL;
+    std::lock_guard<std::mutex> guard(likwidVectorMutex);
+    vector<LikwidThreadValue *> &list = TheThreadList();
+    size_t utid = (size_t)tid;
+    if (utid >= list.size()) return NULL;
+    return list[utid];
   }
 private:
   static int initializeSingleCounter();
   static int initializeThread(int tid);
   static double scalingFactor;
   static vector<LikwidThreadValue *> & TheThreadList();
-  static inline void checkLikwidVector(int tid){
-        while(TheThreadList().size()<=tid){
-        RtsLayer::LockDB();
-            TheThreadList().push_back(NULL);
-        RtsLayer::UnLockDB();
-        }
-}
+  static std::mutex likwidVectorMutex;
 
 };
 

@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <ctype.h>
@@ -43,9 +45,9 @@ int TheFlag[TAU_MAX_THREADS] ;
 #define TAU_MONITOR_ENTER(tid) if (TheFlag[tid] == 0) {TheFlag[tid] = 1;}  else {return; }
 #define TAU_MONITOR_EXIT(tid) TheFlag[tid] = 0
 #else // FOR IA64 */
-vector<int> TheFlag;//(TAU_MAX_THREADS)
-#define TAU_MONITOR_ENTER(tid)  while(TheFlag.size()<=tid){TheFlag.push_back(0);} if (TheFlag[tid] == 0) {TheFlag[tid] = 1;}  else {return; }
-#define TAU_MONITOR_EXIT(tid) TheFlag[tid] = 0
+static thread_local int tau_hooks_monitor_flag = 0;
+#define TAU_MONITOR_ENTER(tid)  do { (void)(tid); if (tau_hooks_monitor_flag == 0) { tau_hooks_monitor_flag = 1; } else { return; } } while (0)
+#define TAU_MONITOR_EXIT(tid)   do { (void)(tid); tau_hooks_monitor_flag = 0; } while (0)
 //#endif /* IA64 */
 
 
@@ -291,26 +293,48 @@ int TauRenameTimer(char *oldName, char *newName)
 }
 
 
-static int tauFiniID = -1; 
-static vector <int> tauDyninstEnabled;//[TAU_MAX_THREADS];
-static int defaultDyEn=0;
-std::mutex DyEnVectorMutex;
-static inline void checkDyEnVector(int tid){
-    if(tauDyninstEnabled.size()<=tid){
-      std::lock_guard<std::mutex> guard(DyEnVectorMutex);
-      while(tauDyninstEnabled.size()<=tid){
-        tauDyninstEnabled.push_back(defaultDyEn);
-      }
+static int tauFiniID = -1;
+static vector<std::atomic<int>*> tauDyninstEnabled;//[TAU_MAX_THREADS];
+static int defaultDyEn = 0;
+static std::mutex DyEnVectorMutex;
+
+struct DyEnThreadCache {
+    int tid;
+    std::atomic<int> *slot;
+};
+static thread_local DyEnThreadCache tls_dyen_cache = { -1, NULL };
+
+static inline std::atomic<int>* getTauDyninstEnabledSlot(int tid){
+    if (tid < 0) {
+        tid = 0;
     }
- }
+    if (tls_dyen_cache.slot != NULL && tls_dyen_cache.tid == tid) {
+        return tls_dyen_cache.slot;
+    }
+    std::atomic<int> *slot = NULL;
+    {
+        std::lock_guard<std::mutex> guard(DyEnVectorMutex);
+        size_t utid = static_cast<size_t>(tid);
+        while (tauDyninstEnabled.size() <= utid) {
+            tauDyninstEnabled.push_back(new std::atomic<int>(defaultDyEn));
+        }
+        slot = tauDyninstEnabled[utid];
+    }
+    if (RtsLayer::isCurrentThread(tid)) {
+        tls_dyen_cache.slot = NULL;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tls_dyen_cache.tid = tid;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tls_dyen_cache.slot = slot;
+    }
+    return slot;
+}
 static inline void setTauDyninstEnabled(int tid, int val){
-    checkDyEnVector(tid);
-    tauDyninstEnabled[tid]=val;
+    getTauDyninstEnabledSlot(tid)->store(val, std::memory_order_relaxed);
 }
 
 static inline int getTauDyninstEnabled(int tid){
-    checkDyEnVector(tid);
-    return tauDyninstEnabled[tid];
+    return getTauDyninstEnabledSlot(tid)->load(std::memory_order_relaxed);
 }
 
 void trace_register_func(char *origname, int id)
@@ -555,12 +579,11 @@ void tau_dyninst_init(int isMPI)
   }
   int tid = RtsLayer::myThread();
   if (!getTauDyninstEnabled(tid)) {
-    defaultDyEn=1;
-    RtsLayer::LockDB();
-    int vecSize=tauDyninstEnabled.size();
-    for (int i = 0; i < vecSize; i++)
-      setTauDyninstEnabled(i,1);
-    RtsLayer::UnLockDB();
+    std::lock_guard<std::mutex> guard(DyEnVectorMutex);
+    defaultDyEn = 1;
+    for (size_t i = 0; i < tauDyninstEnabled.size(); i++) {
+      tauDyninstEnabled[i]->store(1, std::memory_order_relaxed);
+    }
   }
 }
 

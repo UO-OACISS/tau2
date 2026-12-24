@@ -193,7 +193,7 @@ void PapiLayer::acquireWriteLock(void) {
   papiReadMostly.writerPending.store(1, std::memory_order_seq_cst);
 
   /* Snapshot registered PapiThreadValue* under papiVectorMutex so concurrent
-   * vector growth in checkPAPIVector() cannot invalidate iteration. No new
+   * vector growth in setThreadValue() cannot invalidate iteration. No new
    * reader entry can be published by initializeThread() while papiWriterMutex
    * is held, and entries are never freed except in single-threaded post-fork
    * reinitializePAPI(). */
@@ -836,12 +836,17 @@ int PapiLayer::reinitializePAPI() {
       TAU_VERBOSE("Reinitializing papi...");
       invalidateThreadCaches();
       resetLockAfterFork();
-      for(size_t i=0; i<ThePapiThreadList().size(); i++){
-	    PapiThreadValue* localThreadValue=getThreadValue(i);
+      size_t numThreads = 0;
+      {
+        std::lock_guard<std::mutex> guard(papiVectorMutex);
+        numThreads = ThePapiThreadList().size();
+      }
+      for (size_t i = 0; i < numThreads; i++) {
+        PapiThreadValue* localThreadValue = getThreadValue((int)i);
         if (localThreadValue != NULL) {
           delete localThreadValue;
         }
-        setThreadValue(i,NULL);
+        setThreadValue((int)i, NULL);
       }
       TauMetrics_init();
       rc = initializePAPI();

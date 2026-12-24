@@ -1124,7 +1124,12 @@ extern "C" void Tau_stop_current_timer()
 
 extern "C" int Tau_show_profiles()
 {
-  for (int tid = 0; tid < TheCAPIThreadList().size(); ++tid) {
+  int num_threads = 0;
+  {
+    std::lock_guard<std::mutex> guard(CAPIVectorMutex);
+    num_threads = (int)TheCAPIThreadList().size();
+  }
+  for (int tid = 0; tid < num_threads; ++tid) {
     int pos = getTauThreadFlag(tid).Tau_global_stackpos;
     while (pos >= 0) {
       Profiler * p = &(getTauThreadFlag(tid).Tau_global_stack[pos]);
@@ -1213,7 +1218,12 @@ inline void Tau_profile_exit_threads(int begin_index)
   bool su = JNIThreadLayer::IsMgmtThread();
 #endif
 
-   for(int tid = TheCAPIThreadList().size() - 1; tid >= begin_index; --tid) {
+   int num_threads = 0;
+   {
+     std::lock_guard<std::mutex> guard(CAPIVectorMutex);
+     num_threads = (int)TheCAPIThreadList().size();
+   }
+   for (int tid = num_threads - 1; tid >= begin_index; --tid) {
 #ifdef TAU_ANDROID
     if (su) {
       JNIThreadLayer::SuThread(tid);

@@ -10,8 +10,11 @@
 #endif /* __APPLE__ */
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <ctype.h>
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <vector>
 
 #include <Profile/TauSampling.h>
@@ -135,17 +138,31 @@ struct callsiteKey2IdMap_t : public map<TAU_CALLSITE_KEY_ID_MAP_TYPE>
   }
 };
 static std::mutex KeyVectorMutex;
+static thread_local int tls_cs_key_tid = -1;
+static thread_local callsiteKey2IdMap_t *tls_cs_key_map = NULL;
 static callsiteKey2IdMap_t& TheCallSiteKey2IdMap(void)
 {
   static vector<callsiteKey2IdMap_t*> callsiteKey2IdMap;//[TAU_MAX_THREADS];
   int tid = RtsLayer::myThread();
-  if(callsiteKey2IdMap.size()<=tid){
-      std::lock_guard<std::mutex> guard(KeyVectorMutex);
-      while(callsiteKey2IdMap.size()<=tid){
-        callsiteKey2IdMap.push_back(new callsiteKey2IdMap_t());
-      }
+  if (tid < 0) tid = 0;
+  if (tls_cs_key_map != NULL && tls_cs_key_tid == tid) {
+    return *tls_cs_key_map;
+  }
+  callsiteKey2IdMap_t *entry = NULL;
+  {
+    std::lock_guard<std::mutex> guard(KeyVectorMutex);
+    size_t utid = static_cast<size_t>(tid);
+    while (callsiteKey2IdMap.size() <= utid) {
+      callsiteKey2IdMap.push_back(new callsiteKey2IdMap_t());
     }
-  return *callsiteKey2IdMap[tid];
+    entry = callsiteKey2IdMap[utid];
+  }
+  tls_cs_key_map = NULL;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_key_tid = tid;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_key_map = entry;
+  return *entry;
 }
 
 struct callsiteId2KeyVec_t : public vector<tau_cs_info_t *>
@@ -159,17 +176,31 @@ struct callsiteId2KeyVec_t : public vector<tau_cs_info_t *>
 };
 
 static std::mutex IDVectorMutex;
+static thread_local int tls_cs_id_tid = -1;
+static thread_local callsiteId2KeyVec_t *tls_cs_id_vec = NULL;
 static callsiteId2KeyVec_t& TheCallSiteIdVector(void)
 {
   static vector<callsiteId2KeyVec_t*> callsiteId2KeyVec;//[TAU_MAX_THREADS];
   int tid = RtsLayer::myThread();
-  if(callsiteId2KeyVec.size()<=tid){
-      std::lock_guard<std::mutex> guard(IDVectorMutex);
-      while(callsiteId2KeyVec.size()<=tid){
-        callsiteId2KeyVec.push_back(new callsiteId2KeyVec_t());
-      }
+  if (tid < 0) tid = 0;
+  if (tls_cs_id_vec != NULL && tls_cs_id_tid == tid) {
+    return *tls_cs_id_vec;
+  }
+  callsiteId2KeyVec_t *entry = NULL;
+  {
+    std::lock_guard<std::mutex> guard(IDVectorMutex);
+    size_t utid = static_cast<size_t>(tid);
+    while (callsiteId2KeyVec.size() <= utid) {
+      callsiteId2KeyVec.push_back(new callsiteId2KeyVec_t());
     }
-  return *callsiteId2KeyVec[tid];
+    entry = callsiteId2KeyVec[utid];
+  }
+  tls_cs_id_vec = NULL;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_id_tid = tid;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_id_vec = entry;
+  return *entry;
 }
 
 struct callsiteFirstKeyMap_t : public map<TAU_CALLSITE_FIRSTKEY_MAP_TYPE>
@@ -202,52 +233,75 @@ struct callsitePathMap_t : public map<TAU_CALLSITE_PATH_MAP_TYPE>
 };
 
 static std::mutex PathMapVectorMutex;
+static thread_local int tls_cs_path_tid = -1;
+static thread_local callsitePathMap_t *tls_cs_path_map = NULL;
 static callsitePathMap_t& TheCallSitePathMap(void)
 {
   // to avoid initialization problems of non-local static variables
   static vector<callsitePathMap_t*> callsitePathMap;//[TAU_MAX_THREADS];
   int tid = RtsLayer::myThread();
-  if(callsitePathMap.size()<=tid){
-      std::lock_guard<std::mutex> guard(PathMapVectorMutex);
-      while(callsitePathMap.size()<=tid){
-        callsitePathMap.push_back(new callsitePathMap_t());
-      }
+  if (tid < 0) tid = 0;
+  if (tls_cs_path_map != NULL && tls_cs_path_tid == tid) {
+    return *tls_cs_path_map;
+  }
+  callsitePathMap_t *entry = NULL;
+  {
+    std::lock_guard<std::mutex> guard(PathMapVectorMutex);
+    size_t utid = static_cast<size_t>(tid);
+    while (callsitePathMap.size() <= utid) {
+      callsitePathMap.push_back(new callsitePathMap_t());
     }
-  return *callsitePathMap[tid];
+    entry = callsitePathMap[utid];
+  }
+  tls_cs_path_map = NULL;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_path_tid = tid;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  tls_cs_path_map = entry;
+  return *entry;
 }
 
 static vector<unsigned long> callSiteId;//[TAU_MAX_THREADS];
 static std::mutex CallSiteVectorMutex;
-static inline void checkCallSiteVector(int tid){
-    if(callSiteId.size()<=tid){
-      std::lock_guard<std::mutex> guard(CallSiteVectorMutex);
-      while(callSiteId.size()<=tid){
-        callSiteId.push_back(0);
-      }
-    }
-}
 static inline unsigned long getCallSiteId(int tid){
-    checkCallSiteVector(tid);
-    return callSiteId[tid];
+  if (tid < 0) return 0;
+  std::lock_guard<std::mutex> guard(CallSiteVectorMutex);
+  size_t utid = static_cast<size_t>(tid);
+  if (utid >= callSiteId.size()) {
+    return 0;
+  }
+  return callSiteId[utid];
 }
 static inline void setCallSiteId(int tid, unsigned long value){
-    checkCallSiteVector(tid);
-    callSiteId[tid]=value;
+  if (tid < 0) return;
+  std::lock_guard<std::mutex> guard(CallSiteVectorMutex);
+  size_t utid = static_cast<size_t>(tid);
+  if (callSiteId.size() <= utid) {
+    callSiteId.resize(utid + 1, 0);
+  }
+  callSiteId[utid] = value;
 }
 static inline void incrementCallSiteId(int tid){
-    checkCallSiteVector(tid);
-    callSiteId[tid]++;
+  if (tid < 0) return;
+  std::lock_guard<std::mutex> guard(CallSiteVectorMutex);
+  size_t utid = static_cast<size_t>(tid);
+  if (callSiteId.size() <= utid) {
+    callSiteId.resize(utid + 1, 0);
+  }
+  callSiteId[utid]++;
 }
 
 void initializeCallSiteDiscoveryIfNecessary()
 {
-  static bool initialized = false;
-  if (!initialized) {
-    int vecSize=callSiteId.size();
-    for (int i = 0; i < vecSize; i++) {
-      setCallSiteId(i, 0);
+  static std::atomic<bool> initialized{false};
+  if (!initialized.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> guard(CallSiteVectorMutex);
+    if (!initialized.load(std::memory_order_relaxed)) {
+      for (size_t i = 0; i < callSiteId.size(); i++) {
+        callSiteId[i] = 0;
+      }
+      initialized.store(true, std::memory_order_release);
     }
-    initialized = true;
   }
 }
 
@@ -865,7 +919,7 @@ static string getNameAndType(FunctionInfo *fi)
 }
 */
 
- struct CallsiteFinalThreadList : vector<bool>{
+ struct CallsiteFinalThreadList : vector<uint8_t>{
       CallsiteFinalThreadList(){
          //printf("Creating CallsiteFinalThreadList at %p\n", this);
       }
@@ -877,23 +931,20 @@ static string getNameAndType(FunctionInfo *fi)
 
 extern "C" void finalizeCallSites_if_necessary()
 {
-  //static std::mutex FinCaSiVectorMutex;
-  static bool callsiteFinalizationSetup = false;
+  static std::mutex FinCaSiVectorMutex;
   static CallsiteFinalThreadList callsiteThreadFinalized;//[TAU_MAX_THREADS];
-  if (!callsiteFinalizationSetup) {
-    int vecSize=RtsLayer::getTotalThreads();
-    //std::lock_guard<std::mutex> guard(FinCaSiVectorMutex);
-    while(callsiteThreadFinalized.size()<=vecSize){
-      callsiteThreadFinalized.push_back(false);
-    }
-
-    callsiteFinalizationSetup = true;
-  }
   int tid = RtsLayer::myThread();
-  if (!callsiteThreadFinalized[tid]) {
-    callsiteThreadFinalized[tid] = true;
-  } else {
-    return;
+  if (tid < 0) return;
+  {
+    std::lock_guard<std::mutex> guard(FinCaSiVectorMutex);
+    size_t utid = static_cast<size_t>(tid);
+    if (callsiteThreadFinalized.size() <= utid) {
+      callsiteThreadFinalized.resize(utid + 1, 0);
+    }
+    if (callsiteThreadFinalized[utid]) {
+      return;
+    }
+    callsiteThreadFinalized[utid] = 1;
   }
 
   // First pass: Identify and resolve callsites into name strings.

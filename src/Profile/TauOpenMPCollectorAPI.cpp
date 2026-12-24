@@ -52,6 +52,8 @@
 #include <stdio.h> 
 #include <string.h> 
 #include <stdbool.h> 
+#include <atomic>
+#include <mutex>
 #include "dlfcn.h" // for dynamic loading of symbols
 #ifdef MERCURIUM_EXTRA
 # define RTLD_DEFAULT   ((void *) 0)
@@ -117,19 +119,37 @@ static struct Tau_collector_status_flags Tau_collector_flags[TAU_MAX_THREADS] = 
 */
 
 static vector<Tau_collector_status_flags*> Tau_collector_flags;
+static std::mutex tcfVectorMutex;
 
-inline void checkTCFVector(int tid){
-	while(Tau_collector_flags.size()<=tid){
-        RtsLayer::LockDB();
-		Tau_collector_flags.push_back(new Tau_collector_status_flags());
-        RtsLayer::UnLockDB();
-	}
-}
+struct TcfThreadCache {
+    int tid;
+    Tau_collector_status_flags *data;
+};
+static thread_local TcfThreadCache tls_tcf_cache = { -1, NULL };
 
 static inline Tau_collector_status_flags& getTauCollectorFlags(int tid)
 {
-    checkTCFVector(tid);
-    return *Tau_collector_flags[tid];
+    if (tid < 0) {
+        tid = 0;
+    }
+    if (tls_tcf_cache.data != NULL && tls_tcf_cache.tid == tid) {
+        return *tls_tcf_cache.data;
+    }
+    Tau_collector_status_flags *flags = NULL;
+    {
+        std::lock_guard<std::mutex> guard(tcfVectorMutex);
+        size_t utid = static_cast<size_t>(tid);
+        while (Tau_collector_flags.size() <= utid) {
+            Tau_collector_flags.push_back(new Tau_collector_status_flags());
+        }
+        flags = Tau_collector_flags[utid];
+    }
+    tls_tcf_cache.data = NULL;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tls_tcf_cache.tid = tid;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tls_tcf_cache.data = flags;
+    return *flags;
 }
 
 // this is map of region names, indexed by region id.
