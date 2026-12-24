@@ -586,6 +586,7 @@ void pomp_finalize() {
 }
 
 void pomp_init() {
+  TauInternalFunctionGuard protects_this_function;
   int i;
 
   atexit(pomp_finalize);

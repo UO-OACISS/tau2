@@ -140,7 +140,10 @@ extern "C" {
     reg( starpu_prof_tool_event_start_transfer, &myfunction_cb, info );
     reg( starpu_prof_tool_event_end_transfer, &myfunction_cb, info );
 
-    atexit( runOnExitStarPU );
+    {
+        TauInternalFunctionGuard protects_this_function;
+        atexit( runOnExitStarPU );
+    }
 }
 }
 

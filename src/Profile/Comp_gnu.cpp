@@ -177,23 +177,29 @@ void runOnExit()
   executionFinished = 1;
   Tau_profile_exit_all_threads();
 
-  // clear the hash map to eliminate memory leaks
-  HashTable & mytab = TheHashTable();
-  for ( TAU_HASH_MAP<unsigned long, HashNode*>::iterator it = mytab.begin(); it != mytab.end(); ++it ) {
-  	HashNode * node = it->second;
-    if (node != NULL && node->fi) {
+  // Guard internal hash-table and BFD cleanup without holding insideTAU
+  // across Tau_destructor_trigger(), which asserts insideTAU == 0 on entry.
+  {
+    TauInternalFunctionGuard protects_this_function;
+
+    // clear the hash map to eliminate memory leaks
+    HashTable & mytab = TheHashTable();
+    for ( TAU_HASH_MAP<unsigned long, HashNode*>::iterator it = mytab.begin(); it != mytab.end(); ++it ) {
+      HashNode * node = it->second;
+      if (node != NULL && node->fi) {
 #ifndef TAU_TBB_SUPPORT
 // At the end of a TBB program, it crashes here.
-		//delete node->fi;
+        //delete node->fi;
 #endif /* TAU_TBB_SUPPORT */
-	}
-    delete node;
-  }
-  mytab.clear();
+      }
+      delete node;
+    }
+    mytab.clear();
 
 #ifdef TAU_BFD
-  Tau_delete_bfd_units();
+    Tau_delete_bfd_units();
 #endif
+  }
   Tau_destructor_trigger();
 }
 

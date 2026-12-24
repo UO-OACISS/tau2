@@ -82,6 +82,7 @@ extern "C" void __rouexit(void) {
 // called during program initialization
 #pragma save_all_regs
 extern "C" void __rouinit(void) {
+  TauInternalFunctionGuard protects_this_function;
   Tau_init_initializeTAU();
   TheUsingCompInst() = 1;
 #if (defined (TAU_MPI) && defined(TAU_CRAYCNL))

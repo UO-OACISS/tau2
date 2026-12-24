@@ -658,7 +658,10 @@ acc_register_library(acc_prof_reg reg, acc_prof_reg unreg, acc_prof_lookup looku
        }
        */
 #endif //TAU_CUPTI
-    atexit(finalize);
+    {
+        TauInternalFunctionGuard protects_this_function;
+        atexit(finalize);
+    }
 
 } // acc_register_library
 

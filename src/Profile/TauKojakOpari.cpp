@@ -837,6 +837,7 @@ void POMP_Finalize() {
 }
 
 void POMP_Init() {
+  TauInternalFunctionGuard protects_this_function;
   int i;
 
   atexit(POMP_Finalize);
