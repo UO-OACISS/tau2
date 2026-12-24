@@ -148,6 +148,13 @@ int on_exit(void (*func)(int, void *), void * arg)
 {
   return on_exit_wrapper(func, arg);
 }
+
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
+int __cxa_thread_atexit_impl(void (*func)(void *), void * obj, void * dso_symbol)
+{
+  return cxa_thread_atexit_impl_wrapper(func, obj, dso_symbol);
+}
+#endif
 #endif
 
 
@@ -249,6 +256,16 @@ on_exit_t get_system_on_exit()
 {
 #ifdef __GLIBC__
   return (on_exit_t)get_system_function_handle("on_exit");
+#else
+  return NULL;
+#endif
+}
+
+cxa_thread_atexit_impl_t get_system_cxa_thread_atexit_impl()
+{
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
+  dlerror();
+  return (cxa_thread_atexit_impl_t)dlsym(RTLD_NEXT, "__cxa_thread_atexit_impl");
 #else
   return NULL;
 #endif

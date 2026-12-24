@@ -126,6 +126,9 @@ puts_t puts_system;
 #if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
 static cxa_atexit_t cxa_atexit_system = NULL;
 static on_exit_t on_exit_system = NULL;
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
+static cxa_thread_atexit_impl_t cxa_thread_atexit_impl_system = NULL;
+#endif
 #endif
 
 // Memory for bootstrapping.  Must not be static.
@@ -431,6 +434,10 @@ int memory_wrapper_init(void)
    * never need to acquire resolve_mutex while ld.so holds _dl_load_lock. */
   TAU_RESOLVE_SYSTEM_FN(cxa_atexit_t, cxa_atexit_system, get_system_cxa_atexit);
   TAU_RESOLVE_SYSTEM_FN(on_exit_t, on_exit_system, get_system_on_exit);
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
+  TAU_RESOLVE_SYSTEM_FN(cxa_thread_atexit_impl_t, cxa_thread_atexit_impl_system,
+      get_system_cxa_thread_atexit_impl);
+#endif
 #endif
 #endif
 
@@ -952,6 +959,42 @@ int on_exit_wrapper(void (*func)(int, void *), void * arg)
   }
   return ret;
 }
+
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
+/* glibc's __cxa_thread_atexit_impl() allocates a libc-internal dtor_list node
+ * via calloc() to register a C++ thread_local destructor (distinct from the
+ * user object's own constructor allocations, which run before this call).
+ * Suppress wrapping across registration so libc TLS-dtor bookkeeping neither
+ * inflates user Heap Allocate/Free counts nor produces false leaks if the
+ * thread's TLS destructors run after Tau_memory_wrapper_disable(). */
+int cxa_thread_atexit_impl_wrapper(void (*func)(void *), void * obj, void * dso_symbol)
+{
+  memory_wrapper_tls_t * tls = memory_wrapper_tls_peek();
+  int suppress = (tls != NULL && !memory_wrapper_is_suppressed(tls));
+  cxa_thread_atexit_impl_t fn;
+  int ret;
+
+  if (suppress) {
+    ++tls->suppress_depth;
+    TAU_MEMWRAP_SIGNAL_FENCE();
+  }
+
+  fn = TAU_MEMWRAP_LOAD_ACQ(&cxa_thread_atexit_impl_system);
+  if (!fn) {
+    TAU_RESOLVE_SYSTEM_FN(cxa_thread_atexit_impl_t, cxa_thread_atexit_impl_system,
+        get_system_cxa_thread_atexit_impl);
+    fn = TAU_MEMWRAP_LOAD_ACQ(&cxa_thread_atexit_impl_system);
+  }
+
+  ret = fn ? fn(func, obj, dso_symbol) : -1;
+
+  if (suppress) {
+    TAU_MEMWRAP_SIGNAL_FENCE();
+    --tls->suppress_depth;
+  }
+  return ret;
+}
+#endif
 #endif
 
 /*********************************************************************
