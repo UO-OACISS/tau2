@@ -943,16 +943,22 @@ bool Tau_bfd_resolveBfdInfo(tau_bfd_handle_t handle, unsigned long probeAddr, Ta
       module = Tau_bfd_internal_getModuleFromIdx(unit, matchingIdx);
 
       // Calculate search addresses for module search
-#if defined(TAU_WINDOWS) && defined(TAU_MINGW)
+#if (defined(TAU_WINDOWS) && defined(TAU_MINGW)) || defined(TAU_BGP) || defined(TAU_BGQ)
       addr0 = probeAddr;
       addr1 = probeAddr - unit->addressMaps[matchingIdx]->start;
       addr2 = addr1 + module->textOffset;
 #else
       addr0 = probeAddr;
-      // Module-relative address (link-time VMA). A PT_LOAD segment maps file offset
-      // p_offset at p_vaddr, so the load base of this mapping is start - offset.
-      addr1 = probeAddr - (unit->addressMaps[matchingIdx]->start - unit->addressMaps[matchingIdx]->offset);
-      addr2 = addr1 + module->textOffset;
+      // Compute the link-time VMA from /proc/self/maps. A PT_LOAD segment maps
+      // file offset p_offset at load_bias + p_vaddr, so:
+      //   start - offset = load_bias + (p_vaddr - p_offset) = load_bias + textOffset.
+      // Try the textOffset-adjusted VMA first; when p_vaddr != p_offset (e.g.,
+      // lld / amdclang++ shared libraries), trying the unadjusted address first
+      // matches an earlier instruction in .text and masks the true symbol.
+      unsigned long fileRelAddr =
+          probeAddr - (unit->addressMaps[matchingIdx]->start - unit->addressMaps[matchingIdx]->offset);
+      addr1 = fileRelAddr + module->textOffset;
+      addr2 = fileRelAddr;
 #endif
     } else {
       if (!Tau_bfd_internal_loadExecSymTab(unit)) {
