@@ -2687,18 +2687,22 @@ return 1; // SUCCESS
 // Handle the tracking of a class of memory event
 //////////////////////////////////////////////////////////////////////
 extern "C" void Tau_track_mem_event_always(const char * name, const char * prefix, size_t size) {
-  const size_t event_len = strlen(name) + strlen(prefix) + 2;
+  const size_t prefix_len = strlen(prefix);
+  const size_t name_len = strlen(name);
+  const size_t event_len = prefix_len + name_len + 2;
   char stack_buf[512];
   std::string heap_buf;
   const char * event_name;
   if (event_len <= sizeof(stack_buf)) {
-    snprintf(stack_buf, sizeof(stack_buf), "%s %s", prefix, name);
+    memcpy(stack_buf, prefix, prefix_len);
+    stack_buf[prefix_len] = ' ';
+    memcpy(stack_buf + prefix_len + 1, name, name_len + 1);
     event_name = stack_buf;
   } else {
     heap_buf.reserve(event_len);
-    heap_buf.append(prefix);
+    heap_buf.append(prefix, prefix_len);
     heap_buf.push_back(' ');
-    heap_buf.append(name);
+    heap_buf.append(name, name_len);
     event_name = heap_buf.c_str();
   }
   if(TauEnv_get_mem_callpath()) {
