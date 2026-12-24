@@ -272,21 +272,16 @@ void TauUserEvent::TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double timesta
 #ifdef TAU_USE_EVENT_THRESHOLDS
       if ((TauEnv_get_evt_threshold() > 0.0) && (d.nEvents > 1) && data <= (1.0 - TauEnv_get_evt_threshold()) * d.minVal) {
         if (name[0] != '[') { //re-entrant
-#if !(defined(TAU_WINDOWS) || defined(TAU_NEC_SX))
-          char ename[20 + name.length()];
-#else /* TAU_WINDOWS || TAU_NEC_SX */
-	  char ename[2048];
-#endif /* TAU_WINDOWS || TAU_NEC_SX */
-          snprintf(ename, sizeof(ename),  "[GROUP=MIN_MARKER] %s", name.c_str());
           if (name.find("=>") == std::string::npos) {
+            std::string ename = "[GROUP=MIN_MARKER] " + name;
             //DEBUGPROFMSG("Marker: "<<ename<<"  d.minVal = "<<d.minVal<<" data = "<<data<<" d.nEvents = "<<d.nEvents<<endl;);
 #ifdef TAU_SCOREP
-            TAU_TRIGGER_EVENT(ename, data);
+            TAU_TRIGGER_EVENT(ename.c_str(), data);
 #else /* TAU_SCOREP */
-            TAU_TRIGGER_CONTEXT_EVENT_THREAD(ename, data, tid);
+            TAU_TRIGGER_CONTEXT_EVENT_THREAD(ename.c_str(), data, tid);
 #endif /* TAU_SCOREP */
 #ifdef TAU_BEACON
-            TauBeaconPublish(data,"counts", "MIN_MARKER", ename);
+            TauBeaconPublish(data,"counts", "MIN_MARKER", ename.c_str());
 #endif /* TAU_BEACON */
           }
         }
@@ -299,22 +294,16 @@ void TauUserEvent::TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double timesta
 #ifdef TAU_USE_EVENT_THRESHOLDS
       if ((TauEnv_get_evt_threshold() > 0.0) && (d.nEvents > 1) && data >= (1.0 + TauEnv_get_evt_threshold()) * d.maxVal) {
         if (name[0] != '[') { //re-entrant
-#if !(defined(TAU_WINDOWS) || defined(TAU_NEC_SX))
-          char ename[20 + name.length()];
-#else /* TAU_WINDOWS || TAU_NEC_SX */
-          char ename[2048];
-#endif /* TAU_WINDOWS || TAU_NEC_SX */
-
-          snprintf(ename, sizeof(ename),  "[GROUP=MAX_MARKER] %s", name.c_str());
           if (name.find("=>") == std::string::npos) {
+            std::string ename = "[GROUP=MAX_MARKER] " + name;
             //DEBUGPROFMSG("Marker: "<<ename<<"  d.maxVal = "<<d.maxVal<<" data = "<<data<<" d.nEvents = "<<d.nEvents<<endl;);
 #ifdef TAU_SCOREP
-            TAU_TRIGGER_EVENT(ename, data);
+            TAU_TRIGGER_EVENT(ename.c_str(), data);
 #else /* TAU_SCOREP */
-            TAU_TRIGGER_CONTEXT_EVENT_THREAD(ename, data, tid);
+            TAU_TRIGGER_CONTEXT_EVENT_THREAD(ename.c_str(), data, tid);
 #endif /* TAU_SCOREP */
 #ifdef TAU_BEACON
-            TauBeaconPublish(data,"counts", "MAX_MARKER", ename);
+            TauBeaconPublish(data,"counts", "MAX_MARKER", ename.c_str());
 #endif /* TAU_BEACON */
           }
         }

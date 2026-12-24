@@ -2688,12 +2688,19 @@ return 1; // SUCCESS
 //////////////////////////////////////////////////////////////////////
 extern "C" void Tau_track_mem_event_always(const char * name, const char * prefix, size_t size) {
   const size_t event_len = strlen(name) + strlen(prefix) + 2;
-#if  defined TAU_NEC_SX || defined TAU_WINDOWS
-  char event_name[16384];
-#else
-  char event_name[event_len];
-#endif /* TAU_NEC_SX */
-  snprintf(event_name, sizeof(event_name),  "%s %s", prefix, name);
+  char stack_buf[512];
+  std::string heap_buf;
+  const char * event_name;
+  if (event_len <= sizeof(stack_buf)) {
+    snprintf(stack_buf, sizeof(stack_buf), "%s %s", prefix, name);
+    event_name = stack_buf;
+  } else {
+    heap_buf.reserve(event_len);
+    heap_buf.append(prefix);
+    heap_buf.push_back(' ');
+    heap_buf.append(name);
+    event_name = heap_buf.c_str();
+  }
   if(TauEnv_get_mem_callpath()) {
     TAU_TRIGGER_CONTEXT_EVENT(event_name, (double)size);
   } else {
