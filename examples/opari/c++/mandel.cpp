@@ -28,9 +28,7 @@ extern "C" void mytimer_(int *);
 #endif
 
 #ifdef _OPENMP
-extern "C" {
 #  include <omp.h>
-}
 #endif
 
 

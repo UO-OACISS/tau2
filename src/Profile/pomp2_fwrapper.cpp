@@ -42,8 +42,6 @@
 #include <stdlib.h>
 #endif /* TAU_NEC_SX */
 
- extern "C"{
-
 #include <config.h>
 
 #include <stdio.h>
@@ -52,6 +50,8 @@
 #include <opari2/pomp2_lib.h>
 #include "pomp2_fwrapper_def.h"
 #include <omp.h>
+
+extern "C" {
 
 #ifdef TAU_OPEN64ORC
 #undef FSUB
