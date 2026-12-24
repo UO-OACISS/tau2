@@ -4242,6 +4242,7 @@ TauUserEvent & PvarName(const int current_pvar_index, const int current_pvar_sub
 
 /*Allocate events to track PVARs*/
 extern "C" void Tau_allocate_pvar_event(int num_pvars, const int *tau_pvar_count) {
+    TauInternalFunctionGuard protects_this_function;
     static int tau_previous_pvar_count = 0;
     int i,j;
 
@@ -4394,6 +4395,7 @@ static void ModifyFunctionExclusionState(void* ptr, bool do_exclude) {
 
 static void UpdateExclusionForPattern(const char* pattern_str, bool do_exclude) {
     if (pattern_str == NULL) return;
+    TauInternalFunctionGuard protects_this_function;
     std::string pattern(pattern_str);
 
     // 1. Handle already-existing functions
@@ -4428,6 +4430,7 @@ extern "C" void Tau_include_function_by_name(const char *event_name) {
 }
 
 extern "C" void Tau_enable_function_exclusion(){
+  TauInternalFunctionGuard protects_this_function;
   TauEnv_set_active_profiling(1);
   if (RtsLayer::TheProfileBlackMask() == 0) {
     RtsLayer::LockDB();
@@ -4440,6 +4443,7 @@ extern "C" void Tau_enable_function_exclusion(){
 }
 
 extern "C" void Tau_disable_function_exclusion(){
+  TauInternalFunctionGuard protects_this_function;
   TauEnv_set_active_profiling(1);
   if (RtsLayer::TheProfileBlackMask() == TAU_EXCLUDE) {
     RtsLayer::LockDB();
@@ -4509,6 +4513,7 @@ void Tau_ignore_rank_list() {
 
 
 extern "C" void Tau_set_rank_exclusion_list(const char* rank_list_str) {
+    TauInternalFunctionGuard protects_this_function;
     //std::lock_guard<std::mutex> lock(g_spatial_api_mutex);
 
    std::unordered_set<int>& rank_set = RtsLayer::TheRankExclusionSet();

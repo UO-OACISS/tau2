@@ -2622,6 +2622,7 @@ extern "C" int Tau_close_status(int fd) {
 // mark events
 //////////////////////////////////////////////////////////////////////
 extern "C" int Tau_trigger_memory_rss_hwm(bool use_context, const char * prefix) {
+  TauInternalFunctionGuard protects_this_function;
   int fd = Tau_open_status();
   if (fd == -1) return 0; // failure
   //printf("***** %d,%d,%s\n", RtsLayer::myNode(), __LINE__, __func__); fflush(stdout);
@@ -2691,6 +2692,7 @@ extern "C" void Tau_track_mem_event_always(const char * name, const char * prefi
   const size_t name_len = strlen(name);
   const size_t event_len = prefix_len + name_len + 2;
   char stack_buf[512];
+  TauInternalFunctionGuard protects_this_function(event_len > sizeof(stack_buf));
   std::string heap_buf;
   const char * event_name;
   if (event_len <= sizeof(stack_buf)) {
@@ -2792,6 +2794,7 @@ static inline alloc_stack_t  * tau_alloc_stack(void)
 // Start an object allocation region
 //////////////////////////////////////////////////////////////////////
 extern "C" void Tau_start_class_allocation(const char * name, size_t size, int include_in_parent) {
+  TauInternalFunctionGuard protects_this_function;
   alloc_stack_t * alloc_stack = tau_alloc_stack();
   if(include_in_parent) {
     for(alloc_stack_t::iterator it = alloc_stack->begin(); it != alloc_stack->end(); it++) {
@@ -2806,6 +2809,7 @@ extern "C" void Tau_start_class_allocation(const char * name, size_t size, int i
 // Stop an object allocation region
 //////////////////////////////////////////////////////////////////////
 extern "C" void Tau_stop_class_allocation(const char * name, int record) {
+  TauInternalFunctionGuard protects_this_function;
   alloc_stack_t * alloc_stack = tau_alloc_stack();
   const alloc_entry_t p = alloc_stack->back();
   std::string name_str(name);

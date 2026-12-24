@@ -237,6 +237,7 @@ int Tau_open_system_file(const char *filename) {
 }
 
 void TauTriggerCrayPowerEvent(int fd, const char *event_name)  {
+  TauInternalFunctionGuard protects_this_function;
   long long int value;
   int tid = 0;
   if (TauEnv_get_thread_per_gpu_stream()) {
@@ -297,6 +298,7 @@ void * TauTriggerLoadEvent_helper(const char * prefix) {
 }
 
 void TauTriggerLoadEvent(bool use_context, const char * prefix = nullptr) {
+  TauInternalFunctionGuard protects_this_function;
   double value;
   /* maintain this from call-to-call so we don't have to
    * allocate during a signal handler */
