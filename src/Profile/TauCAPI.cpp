@@ -1241,16 +1241,18 @@ extern "C" void Tau_profile_exit_most_threads()
 
 extern "C" void Tau_profile_exit_all_threads()
 {
-  /* Set up a static flag to make sure we only do this once,
+  /* Set up an atomic flag to make sure we only do this once,
    * as it gets called from many, many destructors. */
-  static bool done = false;
-  if (done) { return; }
+  static std::atomic<bool> done{false};
+  if (done.exchange(true, std::memory_order_acq_rel)) { return; }
+  // Guard teardown work (GPU flush, timer exit, shutdown) when entered
+  // directly from atexit or Comp_gnu::runOnExit outside Tau_destructor_trigger.
+  TauInternalFunctionGuard protects_this_function;
   // because this function gets called from the preload shutdown (static
   // global destructor) make sure CUPTI processing is finished.
   Tau_flush_gpu_activity();
   Tau_profile_exit_threads(0);
   Tau_shutdown();
-  done = true;
 }
 
 
@@ -3961,11 +3963,19 @@ void TauL0DisableProfiling(void);
 // ensuring that the profiles are written out while the objects are still valid
 void Tau_destructor_trigger() {
   //TAU_VERBOSE("calling Tau_destructor_trigger\n");
-  /* Set up a static flag to make sure we only do this once,
+  /* Set up an atomic flag to make sure we only do this once,
    * as it gets called from many, many destructors. */
-  static bool once = false;
-  if (once) { return; }
-  once = true;
+  static std::atomic<bool> once{false};
+  if (once.exchange(true, std::memory_order_acq_rel)) { return; }
+
+  // Normal teardown must enter with insideTAU == 0; abrupt exits (e.g. crash backtrace)
+  // set lightsOut before calling exit().
+  TAU_ASSERT(Tau_global_getLightsOut() || Tau_global_get_insideTAU() == 0,
+             "Thread entered Tau_destructor_trigger with leaked insideTAU > 0");
+  // Protect all teardown work (sampling stop, GPU flush, profile dump, and I/O)
+  // from re-entering TAU instrumentation or memory/IO wrappers.
+  Tau_global_incr_insideTAU();
+  Tau_memory_wrapper_disable();
 
   FunctionInfo::disable_metric_cache(); //TODO: This may not be needed with fixes to object locking!
   TauUserEvent::disable_data_cache();
@@ -3979,12 +3989,6 @@ void Tau_destructor_trigger() {
   TauTraceOTF2ToggleFlushAtExit(true);
 #endif
   Tau_flush_gpu_activity();
-  // Normal teardown must enter with insideTAU == 0; abrupt exits (e.g. crash backtrace)
-  // set lightsOut before calling exit().
-  TAU_ASSERT(Tau_global_getLightsOut() || Tau_global_get_insideTAU() == 0,
-             "Thread entered Tau_destructor_trigger with leaked insideTAU > 0");
-  // make sure TAU doesn't profile the IO
-  Tau_global_incr_insideTAU();
 #ifdef TAU_USE_OMPT_5_0
   Tau_ompt_finalize();
 #endif
@@ -3995,7 +3999,6 @@ void Tau_destructor_trigger() {
   tauIsDestroyed = true;
 // First, make sure all thread timers have stopped
   Tau_profile_exit_all_threads();
-  Tau_memory_wrapper_disable();
 //#ifndef JAVA
   Tau_stop_top_level_timer_if_necessary();
   Tau_global_setLightsOut();

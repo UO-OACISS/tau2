@@ -311,7 +311,14 @@ struct CallSiteCacheMap : public TAU_HASH_MAP<unsigned long, CallSiteCacheNode*>
   }
 };
 
+/* Tracks whether TAU installed a sampling signal handler or created per-thread
+ * POSIX timers so teardown skips sigaction/setitimer and avoids lazily
+ * constructing TheThreadTimerMap() when sampling was never active. */
+static std::atomic<bool> tau_sampling_signal_installed{false};
+
 #if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
+static std::atomic<bool> tau_thread_timer_map_initialized{false};
+
 struct ThreadTimerMap : public TAU_HASH_MAP<int, timer_t> {
   ThreadTimerMap() {};
   virtual ~ThreadTimerMap() {
@@ -822,6 +829,9 @@ extern "C" void Tau_sampling_resume(int tid)
 
 extern "C" void Tau_sampling_timer_pause() {
 #if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
+  if (!tau_thread_timer_map_initialized.load(std::memory_order_acquire)) {
+    return;
+  }
   std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
   auto it = TheThreadTimerMap().find(RtsLayer::getTid());
   if(it != TheThreadTimerMap().end()) {
@@ -839,6 +849,9 @@ extern "C" void Tau_sampling_timer_pause() {
 
 extern "C" void Tau_sampling_timer_resume() {
 #if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
+  if (!tau_thread_timer_map_initialized.load(std::memory_order_acquire)) {
+    return;
+  }
   std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
   auto it = TheThreadTimerMap().find(RtsLayer::getTid());
   if(it != TheThreadTimerMap().end()) {
@@ -2459,6 +2472,7 @@ int Tau_sampling_init(int tid, pid_t pid)
         //DEBUGMSG("sigaction called");
         }
     }
+    tau_sampling_signal_installed.store(true, std::memory_order_release);
     // Since we've now initialized sigaction, we can start the timer on any deferred threads
     for(DeferredInitVector::iterator it = TheDeferredInitVector().begin(); it != TheDeferredInitVector().end(); ++it) {
         if(!getSamplingThrInitialized(it->tid)) {
@@ -2525,6 +2539,7 @@ int Tau_sampling_init(int tid, pid_t pid)
    {
      std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
      TheThreadTimerMap()[pid == 0 ? RtsLayer::getTid() : pid] = timerid;
+     tau_thread_timer_map_initialized.store(true, std::memory_order_release);
    }
 
    TAU_VERBOSE("Created sampling timer for TAU tid = %d, kernel TID = %jd, timer id = %jd\n", tid, (intmax_t)sev.sigev_notify_thread_id, (intmax_t)timerid);
@@ -2597,7 +2612,8 @@ int Tau_sampling_finalize(int tid)
    * We can only look up the kernel-TID keyed entry when called from the thread
    * being finalized; external calls (e.g. tid==0 finalizing all threads) skip
    * this because the target thread has already exited. */
-  if (tid == RtsLayer::myThread()) {
+  if (tid == RtsLayer::myThread() &&
+      tau_thread_timer_map_initialized.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
     auto it = TheThreadTimerMap().find(RtsLayer::getTid());
     if (it != TheThreadTimerMap().end()) {
@@ -2941,27 +2957,49 @@ void Tau_sampling_finalize_if_necessary(int tid)
  * are destroyed, so that in-flight or pending SIGPROF/SIGALRM signals cannot
  * race against the destructors and cause use-after-free crashes. */
 void Tau_sampling_disable_signal() {
-    /* Reset the signal action to SIG_IGN.  Pending signals to any thread are
-     * discarded immediately; no future delivery will invoke the handler. */
-    struct sigaction ign;
-    memset(&ign, 0, sizeof(struct sigaction));
-    ign.sa_handler = SIG_IGN;
-    sigaction(TAU_ALARM_TYPE, &ign, NULL);
+    const bool sig_installed = tau_sampling_signal_installed.load(std::memory_order_acquire);
+#if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
+    const bool map_initialized = tau_thread_timer_map_initialized.load(std::memory_order_acquire);
+    if (!sig_installed && !map_initialized) {
+        return;
+    }
+#else
+    if (!sig_installed) {
+        return;
+    }
+#endif
+
+    // Guard signal/timer teardown when invoked from static destructors
+    // (such as ~TauTimerStaticsGuard) outside an enclosing TAU scope.
+    TauInternalFunctionGuard protects_this_function;
+
+    if (sig_installed) {
+        /* Reset the signal action to SIG_IGN.  Pending signals to any thread are
+         * discarded immediately; no future delivery will invoke the handler. */
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(struct sigaction));
+        ign.sa_handler = SIG_IGN;
+        sigaction(TAU_ALARM_TYPE, &ign, NULL);
+    }
 
 #if defined(SIGEV_THREAD_ID) && !defined(TAU_BGQ) && !defined(TAU_FUJITSU)
-    /* Cancel all per-thread POSIX timers that were not already removed.
-     * Tau_sampling_finalize() only cancels the timer for the calling thread,
-     * so worker-thread timers remain live after finalization from thread 0. */
-    std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
-    for (auto& kv : TheThreadTimerMap()) {
-        timer_delete(kv.second);
+    if (map_initialized) {
+        /* Cancel all per-thread POSIX timers that were not already removed.
+         * Tau_sampling_finalize() only cancels the timer for the calling thread,
+         * so worker-thread timers remain live after finalization from thread 0. */
+        std::lock_guard<std::mutex> guard(TheThreadTimerMapMutex());
+        for (auto& kv : TheThreadTimerMap()) {
+            timer_delete(kv.second);
+        }
+        TheThreadTimerMap().clear();
     }
-    TheThreadTimerMap().clear();
 #else
-    /* Cancel the process-wide interval timer. */
-    struct itimerval zero;
-    memset(&zero, 0, sizeof(struct itimerval));
-    setitimer(TAU_ITIMER_TYPE, &zero, NULL);
+    if (sig_installed) {
+        /* Cancel the process-wide interval timer. */
+        struct itimerval zero;
+        memset(&zero, 0, sizeof(struct itimerval));
+        setitimer(TAU_ITIMER_TYPE, &zero, NULL);
+    }
 #endif
 }
 
