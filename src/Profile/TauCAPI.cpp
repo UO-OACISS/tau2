@@ -2696,10 +2696,17 @@ public:
 
 atomic<int> pure_context_userevent_map_t::num_threads{0};
 
+static pure_context_userevent_map_t & ThePureContextUserEventMap()
+{
+  static pure_context_userevent_map_t pureMap;
+  return pureMap;
+}
+
 TauContextUserEvent * Tau_find_context_userevent_internal(const char* name)
 {
+    TauInternalFunctionGuard protects_this_function;
     static std::mutex mtx;
-    static pure_context_userevent_map_t pureMap;
+    pure_context_userevent_map_t & pureMap = ThePureContextUserEventMap();
     // Trivial TLS bool: no destructor, so its storage outlives my_pureMap's
     // non-trivial TLS destructor. Set to true by ~pure_context_userevent_map_t.
     static thread_local bool my_pureMapDestroyed = false;
@@ -2709,7 +2716,6 @@ TauContextUserEvent * Tau_find_context_userevent_internal(const char* name)
     // bool is trivially destructible so no destructor is registered for _initCtx.
     [[maybe_unused]] static thread_local bool _initCtx =
         (my_pureMap.destroyed_flag = &my_pureMapDestroyed, true);
-    TauInternalFunctionGuard protects_this_function;
     TauContextUserEvent *ue = nullptr;
     std::string tmp{name};
     if (!my_pureMapDestroyed) {
@@ -2759,15 +2765,21 @@ public:
 
 atomic<int> pure_userevent_map_t::num_threads{0};
 
+static pure_userevent_map_t & ThePureUserEventMap()
+{
+  static pure_userevent_map_t pureUserEventAtomicMap;
+  return pureUserEventAtomicMap;
+}
+
 TauUserEvent * Tau_find_userevent_internal(const char* name) {
+    TauInternalFunctionGuard protects_this_function;
     static std::mutex mtx;
-    static pure_userevent_map_t pureUserEventAtomicMap;
+    pure_userevent_map_t & pureUserEventAtomicMap = ThePureUserEventMap();
     // Trivial TLS bool: outlives the non-trivial my_pureUserEventAtomicMap in teardown.
     static thread_local bool my_pureUserEventMapDestroyed = false;
     static thread_local pure_userevent_map_t my_pureUserEventAtomicMap;
     [[maybe_unused]] static thread_local bool _initUE =
         (my_pureUserEventAtomicMap.destroyed_flag = &my_pureUserEventMapDestroyed, true);
-    TauInternalFunctionGuard protects_this_function;
     TauUserEvent *ue = nullptr;
     std::string tmp{name};
     if (!my_pureUserEventMapDestroyed) {
@@ -2792,6 +2804,17 @@ TauUserEvent * Tau_find_userevent_internal(const char* name) {
         my_pureUserEventAtomicMap[tmp] = ue;
     }
     return ue;
+}
+
+extern "C" void Tau_userevent_initialize(void) {
+    // Pre-initialize core user-event maps under insideTAU before the memory
+    // wrapper is armed so first-time event lookup during a wrapped allocation
+    // does not call __cxa_atexit while glibc holds __exit_funcs_lock.
+    TauInternalFunctionGuard protects_this_function;
+    (void)tau::TheEventDB().size();
+    tau::TauContextUserEvent::InitializeContextEventMap();
+    (void)ThePureUserEventMap().size();
+    (void)ThePureContextUserEventMap().size();
 }
 
 extern "C" void * Tau_get_userevent(char const * name) {

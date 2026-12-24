@@ -102,6 +102,7 @@ extern "C" char *strsignal(int sig);
 #endif /* TAU_STRSIGNAL_OK */
 
 extern "C" void Tau_stack_initialization();
+extern "C" void Tau_userevent_initialize(void);
 extern "C" int Tau_compensate_initialization();
 extern "C" int Tau_profiler_initialization();
 extern "C" void Tau_profile_exit_all_threads();
@@ -851,6 +852,7 @@ extern "C" int Tau_init_initializeTAU()
   }
 #endif
 
+  Tau_userevent_initialize();
   Tau_memory_wrapper_enable();
 
 #ifdef TAU_ANDROID

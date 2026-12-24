@@ -198,6 +198,9 @@ public:
     return __allocation_map();
   }
 
+  // Pre-initialize internal memory-event lookup maps before wrapping is armed
+  static void InitEventMaps();
+
   // Total bytes allocated
   static size_t BytesAllocated() {
     return __bytes_allocated().load(std::memory_order_relaxed);
@@ -300,11 +303,6 @@ public:
     ugap_addr(NULL), ugap_size(0),
     tracked(false), allocated(false), leak_reported(false)
   {
-    // Initialize leak event map early on since Intel 12.x compilers
-    // can't construct tr1::hash_map from exit()
-    static leak_event_map_t & leak_event_map = __leak_event_map();
-	// use the static object, so the compiler doesn't complain
-	(void)leak_event_map.size();
   }
 
   // True if ptr is in the range tracked by this allocation

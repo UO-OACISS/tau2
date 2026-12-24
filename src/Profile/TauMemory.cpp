@@ -265,11 +265,43 @@ TauAllocation::allocation_map_t & TauAllocation::__allocation_map()
 
 //////////////////////////////////////////////////////////////////////
 // Read/write leak event map
+// Immortal heap-allocated map: avoids registering a __cxa_atexit
+// destructor during wrapped allocations (which can deadlock on glibc's
+// __exit_funcs_lock) and avoids exit-time static construction hazards.
 //////////////////////////////////////////////////////////////////////
 TauAllocation::leak_event_map_t & TauAllocation::__leak_event_map()
 {
-  static leak_event_map_t leak_event_map;
-  return leak_event_map;
+  static leak_event_map_t * leak_event_map = new leak_event_map_t();
+  return *leak_event_map;
+}
+
+/* Immortal lookup caches for per-location memory events: raw pointers have
+ * trivial destructors so first use never invokes __cxa_atexit during a
+ * wrapped allocation (and never races static destruction at exit). */
+static TauAllocation::event_map_t & AllocEventMap()
+{
+  static TauAllocation::event_map_t * m = new TauAllocation::event_map_t();
+  return *m;
+}
+
+static TauAllocation::event_map_t & DeallocEventMap()
+{
+  static TauAllocation::event_map_t * m = new TauAllocation::event_map_t();
+  return *m;
+}
+
+static TauAllocation::event_map_t & ErrorEventMap()
+{
+  static TauAllocation::event_map_t * m = new TauAllocation::event_map_t();
+  return *m;
+}
+
+void TauAllocation::InitEventMaps()
+{
+  (void)AllocEventMap().size();
+  (void)DeallocEventMap().size();
+  (void)ErrorEventMap().size();
+  (void)__leak_event_map().size();
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1365,7 +1397,7 @@ void TauAllocation::TriggerAllocationEvent(size_t size, char const * filename, i
   }
 
   if (!event) {
-    static event_map_t event_map;
+    event_map_t & event_map = AllocEventMap();
     unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
 
     // Use event_mtx (ordered before LockDB()) rather than mtx so constructing
@@ -1415,7 +1447,7 @@ void TauAllocation::TriggerDeallocationEvent(size_t size, char const * filename,
   }
 
   if (!e) {
-    static event_map_t event_map;
+    event_map_t & event_map = DeallocEventMap();
     unsigned long file_hash = is_unknown ? 0UL : LocationHash(lineno, filename);
 
     // Use event_mtx (ordered before LockDB()) rather than mtx; see TriggerAllocationEvent().
@@ -1452,7 +1484,7 @@ void TauAllocation::TriggerDeallocationEvent(size_t size, char const * filename,
 //////////////////////////////////////////////////////////////////////
 void TauAllocation::TriggerErrorEvent(char const * descript, char const * filename, int lineno)
 {
-  static event_map_t event_map;
+  event_map_t & event_map = ErrorEventMap();
 
   unsigned long file_hash = LocationHash(lineno, filename);
   TauContextUserEvent * e;
@@ -1578,10 +1610,11 @@ void Tau_memory_initialize(void)
 {
   TauInternalFunctionGuard protects_this_function;
 
-  // Trigger the map's constructor
+  // Trigger allocation and event map construction before the memory wrapper
+  // is armed so wrapped allocations never perform first-time static init.
   static TauAllocation::allocation_map_t const & alloc = TauAllocation::AllocationMap();
-  // use the map to prevent compiler warnings about unused variables
-  alloc.size();
+  (void)alloc.size();
+  TauAllocation::InitEventMaps();
 
   atexit(Tau_memory_wrapper_disable);
 }
@@ -2483,11 +2516,7 @@ else {
 }
 
 const char * get_status_file() {
-    std::stringstream ss;
-    //ss << "/proc/" << RtsLayer::getPid() << "/status";
-    ss << "/proc/self/status";
-    static std::string filename(ss.str());
-    return filename.c_str();
+  return "/proc/self/status";
 }
 
 //////////////////////////////////////////////////////////////////////

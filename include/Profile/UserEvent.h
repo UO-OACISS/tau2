@@ -452,6 +452,9 @@ public:
   }
   void TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double timestamp, int use_ts);
 
+  // Pre-initialize the context-event lookup map before memory wrapping is armed
+  static void InitializeContextEventMap();
+
 private:
 
   void FormulateContextComparisonArray(Profiler * current, long * comparison);

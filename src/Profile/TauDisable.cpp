@@ -601,6 +601,10 @@ void Tau_stop_top_level_timer_if_necessary(void)
 {
 }
 
+void Tau_userevent_initialize(void)
+{
+}
+
 void Tau_profile_c_timer(void **ptr, char *fname, char *type, TauGroup_t group, char *group_name)
 {
 }

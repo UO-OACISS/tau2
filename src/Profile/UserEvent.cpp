@@ -530,18 +530,29 @@ std::string TauContextUserEvent::FormulateContextNameString(Profiler * in_curren
   }
 }
 
+static ContextEventMap & TheContextEventMap()
+{
+  static ContextEventMap contextMap;
+  return contextMap;
+}
+
+void TauContextUserEvent::InitializeContextEventMap()
+{
+  (void)TheContextEventMap().size();
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // Trigger the context event
 ////////////////////////////////////////////////////////////////////////////
 void TauContextUserEvent::TriggerEvent(TAU_EVENT_DATATYPE data, int tid, double timestamp, int use_ts)
 {
-  static ContextEventMap contextMap;
   if (!Tau_global_getLightsOut()) {
 
-    // Protect TAU from itself
+    // Protect TAU from itself before touching static event maps
     TauInternalFunctionGuard protects_this_function;
 
     if (contextEnabled) {
+      ContextEventMap & contextMap = TheContextEventMap();
       Profiler * current = TauInternal_CurrentProfiler(tid);
       if (current) {
         //printf("**** Looking for : %p %s\n", current, FormulateContextNameString(current).c_str()); fflush(stdout);
